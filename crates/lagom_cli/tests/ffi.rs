@@ -4,10 +4,9 @@
 //! The C boundary (17.2, the M3 FFI gate's front half): declarations parse and
 //! check, a call runs through the interpreter's dlopen/dlsym bridge, the
 //! `unsafe because` gate is enforced, and the formatter preserves the block.
-//! Native builds link scalar C calls directly; C-string calls are refused
-//! with a pointer to `lagom run`, which marshals them. The SQLite case is the
-//! gate's real library; it is skipped only where the machine has no
-//! libsqlite3, and says so.
+//! Native builds link C calls directly and marshal C strings. The SQLite
+//! case is the gate's real library; it is skipped only where the machine has
+//! no libsqlite3, and says so.
 
 use std::fs;
 use std::path::PathBuf;
@@ -162,10 +161,11 @@ unsafe because calling libm for cosine
     assert!(printed.trim().starts_with('1'), "cos 0.0 natively:\n{printed}");
 }
 
-/// C strings need the interpreter's marshalling, so the native backend says
-/// so instead of building an object with an unresolved/incorrect call.
+/// C strings cross the native ABI too: a text argument becomes a temporary
+/// NUL-terminated copy, and a returned `char *` is copied back into Lagom
+/// text. SQLite's source id is the real library's string.
 #[test]
-fn native_build_refuses_c_string_calls() {
+fn native_build_runs_c_string_calls() {
     let src = r#"from the C library "libsqlite3"
   function sqlite source
     is called "sqlite3_sourceid"
@@ -187,10 +187,15 @@ unsafe because reading the SQLite source id
         out.to_str().unwrap(),
     ]);
     let _ = fs::remove_file(&path);
+    assert_eq!(code, 0, "the C string call must link:\n{text}");
+    let run = Command::new(&out).output().expect("run the built binary");
     let _ = fs::remove_file(&out);
-    assert_eq!(code, 1, "native string FFI is not implemented yet:\n{text}");
-    assert!(text.contains("C string"), "{text}");
-    assert!(!text.contains("compiler bug"), "{text}");
+    let printed = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(run.status.code(), Some(0), "{printed}");
+    assert!(
+        printed.trim().len() > 20,
+        "sqlite3_sourceid natively:\n{printed}"
+    );
 }
 
 /// The gate's project: `validation/ffi_sqlite.lagom` runs against the real

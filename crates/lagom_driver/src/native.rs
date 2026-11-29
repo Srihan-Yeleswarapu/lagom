@@ -43,13 +43,6 @@ pub fn compile_object(src: &str, dev: bool, no_pdb: bool) -> Result<CompiledObje
             lagom_mir::LomConfig::RELEASE
         },
     );
-    // 17.2: scalar C calls link directly. The string bridge needs runtime
-    // marshalling, so those calls stay on the interpreter for now.
-    if let Some(callee) = fe.mir.first_unsupported_foreign_call() {
-        return Err(FrontendError::Tool(format!(
-            "`{callee}` passes or returns a C string; native string FFI lands after the scalar bridge. Run this program with `lagom run` (the interpreter marshals C strings)."
-        )));
-    }
     let link_libraries: Vec<String> = if fe.mir.first_foreign_call().is_some() {
         let mut libs: Vec<String> = fe
             .mir

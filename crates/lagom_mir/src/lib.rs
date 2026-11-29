@@ -73,6 +73,14 @@ impl MirForeign {
         matches!(self.ret, Type::CDecimal)
     }
 
+    pub fn param_is_string(&self, i: usize) -> bool {
+        matches!(self.params.get(i), Some(Type::CString))
+    }
+
+    pub fn ret_is_string(&self) -> bool {
+        matches!(self.ret, Type::CString)
+    }
+
     /// C strings need the interpreter's marshalling in this build; the
     /// native scalar bridge cannot pass or return them yet.
     pub fn has_string_surface(&self) -> bool {

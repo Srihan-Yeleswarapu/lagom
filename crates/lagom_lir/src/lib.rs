@@ -141,7 +141,9 @@ pub enum LirInstr {
         symbol: String,
         args: Vec<LirOperand>,
         arg_decimals: Vec<bool>,
+        arg_strings: Vec<bool>,
         ret_decimal: bool,
+        ret_string: bool,
         line: i64,
     },
     /// `dest = iface <I> <m>(receiver, args…)` (12.3/10.6): vtable dispatch
@@ -310,7 +312,9 @@ pub fn lower(prog: &MirProgram, dev: bool) -> LirProgram {
                 ForeignSig {
                     symbol: f.symbol.clone(),
                     arg_decimals: (0..f.params.len()).map(|i| f.param_is_decimal(i)).collect(),
+                    arg_strings: (0..f.params.len()).map(|i| f.param_is_string(i)).collect(),
                     ret_decimal: f.ret_is_decimal(),
+                    ret_string: f.ret_is_string(),
                 },
             )
         })
@@ -378,7 +382,9 @@ impl Interner {
 struct ForeignSig {
     symbol: String,
     arg_decimals: Vec<bool>,
+    arg_strings: Vec<bool>,
     ret_decimal: bool,
+    ret_string: bool,
 }
 
 fn lower_function(
@@ -506,7 +512,9 @@ fn lower_instr(
                 symbol: f.symbol.clone(),
                 args: args.iter().map(|a| lower_operand(a, inr)).collect(),
                 arg_decimals: f.arg_decimals.clone(),
+                arg_strings: f.arg_strings.clone(),
                 ret_decimal: f.ret_decimal,
+                ret_string: f.ret_string,
                 line: line_of(span),
             });
         }

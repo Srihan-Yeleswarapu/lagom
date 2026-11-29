@@ -214,6 +214,9 @@ struct RtFns {
     ask: FuncId,
     clone: FuncId,
     const_text: FuncId,
+    cstring_from_text: FuncId,
+    cstring_free: FuncId,
+    text_from_cstring: FuncId,
     binop: FuncId,
     unop: FuncId,
     convert: FuncId,
@@ -295,6 +298,10 @@ impl RtFns {
             ask: imp(module, "rt_ask", 4, 1),
             clone: imp(module, "rt_clone", 3, 1),
             const_text: imp(module, "rt_const_text", 3, 1),
+            // 17.2: native C-string marshalling (text is a boxed Rc<String>).
+            cstring_from_text: imp(module, "rt_cstring_from_text", 1, 1),
+            cstring_free: imp(module, "rt_cstring_free", 1, 0),
+            text_from_cstring: imp(module, "rt_text_from_cstring", 2, 1),
             binop: imp(module, "rt_binop", 7, 1),
             unop: imp(module, "rt_unop", 5, 1),
             convert: imp(module, "rt_convert", 4, 1),
@@ -993,7 +1000,16 @@ impl<'a> Backend<'a> {
                 fb.switch_to_block(on_ok);
                 self.store_pair(fb, st, *dest, (t, p));
             }
-            LirInstr::CallForeign { dest, symbol, args, arg_decimals, ret_decimal, .. } => {
+            LirInstr::CallForeign {
+                dest,
+                symbol,
+                args,
+                arg_decimals,
+                arg_strings,
+                ret_decimal,
+                ret_string,
+                ..
+            } => {
                 // 17.2: a direct C call. The declared library is linked by the
                 // driver; here the symbol is just an external function whose
                 // Cranelift signature is the C signature (i64/f64).
@@ -1009,8 +1025,21 @@ impl<'a> Backend<'a> {
                     .unwrap_or_else(|e| panic!("declaring C function `{symbol}`: {e}"));
                 let fref = self.module.declare_func_in_func(id, fb.func);
                 let mut call_args = Vec::with_capacity(args.len());
-                for (a, dec) in args.iter().zip(arg_decimals) {
+                let mut string_ptrs = Vec::new();
+                for ((a, dec), is_string) in args.iter().zip(arg_decimals).zip(arg_strings) {
                     let (tag, payload) = self.operand(fb, st, pad, a);
+                    if *is_string {
+                        // Make a NUL-terminated copy the C call may read; it
+                        // is freed as soon as the call returns.
+                        let fref = self
+                            .module
+                            .declare_func_in_func(self.rt.cstring_from_text, fb.func);
+                        let call = fb.ins().call(fref, &[payload]);
+                        let ptr = fb.inst_results(call)[0];
+                        string_ptrs.push(ptr);
+                        call_args.push(ptr);
+                        continue;
+                    }
                     call_args.push(if *dec {
                         // The declared parameter is `C decimal`. A Lagom
                         // decimal's payload is its f64 bits; a Lagom number
@@ -1026,15 +1055,34 @@ impl<'a> Backend<'a> {
                 }
                 let call = fb.ins().call(fref, &call_args);
                 let result = fb.inst_results(call)[0];
-                let (tag, payload) = if *ret_decimal {
-                    let tag = fb.ins().iconst(I64, 1);
-                    let payload = fb.ins().bitcast(I64, MemFlags::new(), result);
-                    (tag, payload)
+                if *ret_string {
+                    let out = fb.ins().stack_addr(I64, st.out_slot, 0);
+                    let fref = self
+                        .module
+                        .declare_func_in_func(self.rt.text_from_cstring, fb.func);
+                    fb.ins().call(fref, &[out, result]);
+                    let tag = fb.ins().stack_load(I64, st.out_slot, 0);
+                    let payload = fb.ins().stack_load(I64, st.out_slot, 8);
+                    self.store_pair(fb, st, *dest, (tag, payload));
                 } else {
-                    let tag = fb.ins().iconst(I64, 0);
-                    (tag, result)
-                };
-                self.store_pair(fb, st, *dest, (tag, payload));
+                    let (tag, payload) = if *ret_decimal {
+                        let tag = fb.ins().iconst(I64, 1);
+                        let payload = fb.ins().bitcast(I64, MemFlags::new(), result);
+                        (tag, payload)
+                    } else {
+                        let tag = fb.ins().iconst(I64, 0);
+                        (tag, result)
+                    };
+                    self.store_pair(fb, st, *dest, (tag, payload));
+                }
+                // Free the argument copies only after the result is copied:
+                // a C function may legally return a pointer into its input.
+                for ptr in string_ptrs {
+                    let fref = self
+                        .module
+                        .declare_func_in_func(self.rt.cstring_free, fb.func);
+                    fb.ins().call(fref, &[ptr]);
+                }
             }
             LirInstr::CallIface { dest, iface, method, args, line } => {
                 // 12.3/10.6 vtable dispatch: pack the (tag, payload) pairs into

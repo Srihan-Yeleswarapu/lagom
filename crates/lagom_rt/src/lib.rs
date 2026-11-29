@@ -55,7 +55,9 @@
 
 use lagom_mir::{failure_report, BinOp as MirBinOp, EventRing, LomEvent};
 use std::cell::RefCell;
+use std::ffi::{CStr, CString};
 use std::io::Write as _;
+use std::os::raw::c_char;
 use std::rc::Rc;
 use std::sync::Mutex;
 
@@ -461,6 +463,48 @@ pub unsafe extern "C" fn rt_const_text(out: *mut i64, ptr: *const u8, len: i64) 
 // Arithmetic and comparison (S-1/S-3, D-10) — the binop table, mirrored from
 // the interpreter exactly (differential parity is a test)
 // ---------------------------------------------------------------------------
+
+/// 17.2: a text argument as a NUL-terminated copy for a C call. The caller
+/// frees it with [`rt_cstring_free`] immediately after the call.
+/// # Safety
+/// `pay` must be a live text box pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rt_cstring_from_text(pay: i64) -> i64 {
+    let Value::Text(s) = deref_value(pay) else {
+        rt_panic("internal: a C string argument was not text.")
+    };
+    match CString::new(s.as_bytes()) {
+        Ok(c) => c.into_raw() as i64,
+        Err(_) => rt_panic("a text value passed to C contains a NUL byte."),
+    }
+}
+
+/// Free a copy made by [`rt_cstring_from_text`].
+/// # Safety
+/// `ptr` must be 0 or a pointer returned by `rt_cstring_from_text`.
+#[no_mangle]
+pub unsafe extern "C" fn rt_cstring_free(ptr: i64) {
+    if ptr != 0 {
+        drop(CString::from_raw(ptr as *mut c_char));
+    }
+}
+
+/// 17.2: a C string result as Lagom text (copied; the C library keeps its
+/// storage). A null result is a runtime failure — there is no text to make.
+/// # Safety
+/// `out` must point at 16 writable bytes; `ptr` must be null or NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn rt_text_from_cstring(out: *mut i64, ptr: i64) -> i64 {
+    if ptr == 0 {
+        rt_panic("a C function returned a null string.");
+    }
+    let s = CStr::from_ptr(ptr as *const c_char)
+        .to_string_lossy()
+        .into_owned();
+    *out = Value::TAG_TEXT;
+    *out.add(1) = box_value(Value::Text(Rc::new(s)));
+    0
+}
 
 /// `op` is the `MirBinOp` discriminant; `line` feeds the trap messages.
 /// # Safety

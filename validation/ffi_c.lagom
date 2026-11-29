@@ -1,8 +1,7 @@
 ## The C boundary (17.2): foreign declarations, C scalar types, and the
-## `unsafe because` gate. These scalar calls lower natively (direct external
-## calls, with the declared library linked); C string calls run on the
-## interpreter's dlopen/dlsym bridge instead, because they need runtime
-## marshalling.
+## `unsafe because` gate. These calls lower natively (direct external calls,
+## with the declared library linked); `lagom run --trace` exercises the same
+## program through the interpreter's dlopen/dlsym bridge.
 
 from the C library "libc"
     function labs
