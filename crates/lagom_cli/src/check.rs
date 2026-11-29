@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Srihan Yeleswarapu.
+// Source available under the Lagom License (LICENSE.md).
+
 //! `lagom check` — parse and check; show diagnostics, human or machine.
 //!
 //! The human form is the teaching rendering (00 §26.2). `--json` emits the

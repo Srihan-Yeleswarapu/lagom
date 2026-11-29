@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Srihan Yeleswarapu.
+// Source available under the Lagom License (LICENSE.md).
+
 //! The `lagom lsp` end-to-end contract, spoken over real stdio: the framing
 //! (`Content-Length`) matters as much as the JSON, so the test drives the
 //! binary with raw bytes exactly like the editor client does — initialize,

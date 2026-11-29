@@ -272,14 +272,14 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "lagom_ast"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "lagom_diagnostics",
 ]
 
 [[package]]
 name = "lagom_cli"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "lagom_ast",
  "lagom_diagnostics",
@@ -295,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "lagom_codegen"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "cranelift",
  "cranelift-module",
@@ -314,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "lagom_diagnostics"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "lagom_parser",
  "lagom_sema",
@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "lagom_driver"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "lagom_codegen",
  "lagom_diagnostics",
@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "lagom_hir"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "lagom_ast",
  "lagom_diagnostics",
@@ -346,7 +346,7 @@ dependencies = [
 
 [[package]]
 name = "lagom_interp"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "lagom_diagnostics",
  "lagom_hir",
@@ -357,14 +357,14 @@ dependencies = [
 
 [[package]]
 name = "lagom_lexer"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "lagom_diagnostics",
 ]
 
 [[package]]
 name = "lagom_lir"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "lagom_diagnostics",
  "lagom_hir",
@@ -375,7 +375,7 @@ dependencies = [
 
 [[package]]
 name = "lagom_lom"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "lagom_hir",
  "lagom_mir",
@@ -385,7 +385,7 @@ dependencies = [
 
 [[package]]
 name = "lagom_mir"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "lagom_diagnostics",
  "lagom_hir",
@@ -395,7 +395,7 @@ dependencies = [
 
 [[package]]
 name = "lagom_parser"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "lagom_ast",
  "lagom_diagnostics",
@@ -404,14 +404,14 @@ dependencies = [
 
 [[package]]
 name = "lagom_rt"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "lagom_mir",
 ]
 
 [[package]]
 name = "lagom_sema"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "lagom_ast",
  "lagom_diagnostics",
@@ -420,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "lagom_web"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "lagom_diagnostics",
  "lagom_hir",

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Srihan Yeleswarapu.
+// Source available under the Lagom License (LICENSE.md).
+
 //! The M2 validation gate (docs/10-roadmap.md): "a small HTTP client+server
 //! project passes validation". `validation/http_server.lagom` and
 //! `validation/http_client.lagom` run as real processes and runs, and every

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Srihan Yeleswarapu.
+// Source available under the Lagom License (LICENSE.md).
+
 //! The browser face of the Lagom compiler and teaching interpreter.
 //!
 //! Everything here runs in-process: `check` and `run` take Lagom source as a

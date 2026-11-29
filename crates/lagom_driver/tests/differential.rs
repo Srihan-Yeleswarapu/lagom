@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Srihan Yeleswarapu.
+// Source available under the Lagom License (LICENSE.md).
+
 //! Differential backend testing, live (docs/10-roadmap.md M2 gate; doc 08
 //! §10 "differential backend testing from M2"). Every validation project —
 //! the corpus the milestones are gated on — runs through BOTH backends: the

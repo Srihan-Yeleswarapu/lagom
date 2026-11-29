@@ -1,15 +1,19 @@
 #!/bin/sh
+# Copyright (c) 2026 Srihan Yeleswarapu.
+# The Lagom License (LICENSE.md) travels with the installer and with the
+# package it unpacks; installing Lagom does not change its terms.
 # ---install.sh-help-start--- (the `--help` output is exactly this block)
 # ---------------------------------------------------------------------------
 # Lagom installer & uninstaller (macOS + Linux; Windows uses the release zip).
 #
 #   sh install.sh                          install the latest release
-#   sh install.sh --version v0.1.1         install a pinned release
+#   sh install.sh --version v0.2.0         install a pinned release
 #   sh install.sh --dir ~/.lagom           install somewhere specific
 #   sh install.sh --uninstall              remove it again (folder + PATH line)
 #
-# One line from the release page does the same as this file (when the repo
-# is public):  curl -fsSL <raw install.sh URL> | sh
+# This script ships as a release asset: download install.sh from any
+# release page's Assets section and run `sh install.sh` — no clone.
+# (When the repo is public, curl -fsSL <raw install.sh URL> | sh works too.)
 #
 # What it does: pick the package for your OS, verify its sha256, unpack to
 # ~/.lagom, sanity-check the binary (mach-O/ELF header, `lagom version`),
@@ -35,7 +39,7 @@ UNINSTALL=0
 # ---------------------------------------------------------------- arguments
 while [ $# -gt 0 ]; do
     case "$1" in
-        --version)  [ $# -ge 2 ] || { echo "error: --version needs a value (e.g. v0.1.1)" >&2; exit 2; }
+        --version)  [ $# -ge 2 ] || { echo "error: --version needs a value (e.g. v0.2.0)" >&2; exit 2; }
                     VERSION="$2"; shift 2 ;;
         --dir)      [ $# -ge 2 ] || { echo "error: --dir needs a value" >&2; exit 2; }
                     DIR="$2"; shift 2 ;;
@@ -85,9 +89,17 @@ case "$ARCH" in
 esac
 
 # ------------------------------------------------------------- get a release
+# Resolve "latest" once, up front: gh takes a TAG, not the word "latest"
+# (which would fail with "release not found"), and the API works authed
+# even on a private repo. curl-only users resolve inside fetch instead.
+if [ -z "$VERSION" ] && command -v gh >/dev/null 2>&1; then
+    VERSION="$(gh api "repos/$REPO/releases/latest" --jq .tag_name 2>/dev/null)" || VERSION=""
+fi
+
 fetch() { # fetch <remote-url> <local-path>  via gh (private repos) or curl
     if command -v gh >/dev/null 2>&1 \
-       && gh release download "${VERSION:-latest}" -R "$REPO" -p "$1" -O "$2" --clobber 2>/dev/null; then
+       && [ -n "$VERSION" ] \
+       && gh release download "$VERSION" -R "$REPO" -p "$1" -O "$2" --clobber 2>/dev/null; then
         return 0
     fi
     if command -v curl >/dev/null 2>&1; then
@@ -156,7 +168,8 @@ if ! "$DIR/lagom" version >/dev/null 2>&1; then
     fi
     "$DIR/lagom" version >/dev/null 2>&1 || { echo "error: installed but '$DIR/lagom version' would not run — see the release page's Troubleshooting." >&2; exit 1; }
 fi
-echo "==> installed to $DIR ($("$DIR/lagom" version))" >&2
+# head -n 1: the version output now carries the copyright line; the summary stays one line.
+echo "==> installed to $DIR ($("$DIR/lagom" version | head -n 1))" >&2
 
 # -------------------------------------------------------------- PATH setup
 PATH_LINE="export PATH=\"\$PATH:$DIR\""

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Srihan Yeleswarapu.
+// Source available under the Lagom License (LICENSE.md).
+
 //! The `lagom check --json` editor contract: an editor surfaces the
 //! compiler's teaching diagnostics — it must never have to parse the human
 //! rendering to learn what failed, and the pass/fail must live in the exit

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Srihan Yeleswarapu.
+// Source available under the Lagom License (LICENSE.md).
+
 //! The package workflow (00 §20.2's `lagom add`, doc 09 §8): a project
 //! records its dependencies in `Lagom.toml`, pins resolved versions in
 //! `Lagom.lock`, and `lagom build`/`lagom run` merge each dependency's
@@ -29,6 +32,12 @@
 //!
 //! `.lagom/` is machine-local (like `target/`), always regenerated from
 //! the lock — it must not be committed.
+//!
+//! `lagom add` validates before writing: flags, stray extra arguments, a
+//! path that names nothing (or a file), and a directory without a
+//! `Lagom.toml` all fail loudly with a fix, leaving `Lagom.toml` and
+//! `Lagom.lock` untouched. The one-arg path form (`lagom add ../helpers`)
+//! takes the dependency's name from that manifest.
 
 use std::path::{Path, PathBuf};
 
@@ -152,41 +161,101 @@ fn dep(name: &str, source: &str) -> Dependency {
     Dependency { name: name.to_string(), source: source.to_string() }
 }
 
-/// Read (or synthesize) the manifest and add one dependency. A `path` that
-/// exists is recorded verbatim; a git source is cloned and pinned;
-/// anything else is treated as a registry version.
+/// Read (or synthesize) the manifest and add one dependency.
+///
+/// Arguments are validated before anything is written, so a bad invocation
+/// never creates or touches a manifest: flags are rejected (recorded as-is
+/// they would become a dependency no build could vendor), a path source must
+/// be an existing package directory (one with a `Lagom.toml` — the manifest's
+/// `[package] name` is the key every build merges under), and the one-arg
+/// path form names the dependency from that manifest instead of trusting the
+/// raw argument.
+///
+/// Then the shape of the source decides the work: a git location is cloned
+/// and pinned, a path is recorded and vendored in place, and anything else
+/// is a registry version recorded now and fetched by the registry (M3).
 pub fn cmd_add(rest: &[String]) -> CliResult {
-    let Some(name) = rest.first() else {
+    if let Some(flag) = rest.iter().find(|a| a.starts_with('-')) {
+        return Err(CliError::Message(format!(
+            "`lagom add` takes no flags — `{flag}` would be recorded as a dependency named `{flag}`, which no build could ever vendor.\n\
+             Command-level flags belong before the command: try `lagom --help` (or `lagom help`).\n\
+             To record a dependency: `lagom add <name> <path|version>`."
+        )));
+    }
+    let Some(name_arg) = rest.first() else {
         return Err(CliError::Message(
             "usage: lagom add <package> <path | git+<url> | owner/repo | version>".into(),
         ));
     };
-    let requested = rest
-        .get(1)
-        .cloned()
-        .unwrap_or_else(|| "0.1.0".to_string());
+    if rest.len() > 2 {
+        return Err(CliError::Message(format!(
+            "too many arguments: `lagom add` records one dependency as `<name> <path|version>` — got {}.\n\
+             Add the dependencies one at a time.",
+            rest.len()
+        )));
+    }
+    // Decide what was meant. A first argument that is a directory is the
+    // one-arg path form: the package's own manifest names the dependency.
+    // Anything else is `<name> <path|version>` or a bare registry version.
+    let (name, requested) = if rest.len() == 1 && Path::new(name_arg).is_dir() {
+        let dir = Path::new(name_arg);
+        let pkg = manifest_name(dir).ok_or_else(|| missing_manifest(dir))?;
+        (pkg, name_arg.clone())
+    } else {
+        let name = name_arg.clone();
+        let requested = rest.get(1).cloned().unwrap_or_else(|| "0.1.0".to_string());
+        // A source that names something on disk must be a vendorable package
+        // directory — recording anything else would merge to nothing. A git
+        // location or a GitHub `owner/repo` is not a path even though it
+        // carries slashes; a separator-carrying source that names nothing on
+        // disk is a typo'd path, not a version.
+        let dir = Path::new(&requested);
+        if dir.exists() {
+            if !dir.is_dir() {
+                return Err(CliError::Message(format!(
+                    "`{}` is a file, not a package directory — a path dependency vendors a directory of `.lagom` sources.\n\
+                     Pass the directory that holds them: `lagom add {name} <dir>`.",
+                    requested
+                )));
+            }
+            manifest_name(dir).ok_or_else(|| missing_manifest(dir))?;
+        } else {
+            // A source that reads as a path (`../lib`, `/abs/lib`, `a\b`) is
+            // one even when it also parses as `owner/repo`; only a bare
+            // two-part name is eligible for the GitHub shorthand.
+            let path_like = requested.starts_with('.')
+                || requested.starts_with('/')
+                || requested.contains('\\')
+                || (requested.contains('/') && github_shorthand(&requested).is_none());
+            if path_like && !is_git_source(&requested) {
+                return Err(CliError::Message(format!(
+                    "no such directory: `{requested}` — a path dependency must name a directory that exists, or every build would merge from nothing.\n\
+                     If `{name}` is a registry package, record its version instead: `lagom add {name} 0.1.0`."
+                )));
+            }
+        }
+        (name, requested)
+    };
     upsert_manifest()?;
 
     if is_git_source(&requested) {
-        let pinned = add_git(name, &requested)?;
-        refresh_lock(name, Some(pinned))?;
-    } else if !Path::new(&requested).exists() {
-        if let Some(url) = github_shorthand(&requested) {
-            println!("(no `{requested}` directory here — treating it as the GitHub package {url})");
-            let pinned = add_git(name, &format!("git+{url}"))?;
-            refresh_lock(name, Some(pinned))?;
-        } else {
-            // Registry version: recorded, locked to the given version, to be
-            // fetched by the registry (M3).
-            record(name, &requested)?;
-            println!("added {name} ({requested}) to {MANIFEST}");
-            refresh_lock(name, Some(dep(name, &requested)))?;
-        }
-    } else {
+        let pinned = add_git(&name, &requested)?;
+        refresh_lock(&name, Some(pinned))?;
+    } else if Path::new(&requested).exists() {
         // Path dependency, recorded and vendored in place.
-        record(name, &requested)?;
+        _ = record(&name, &requested)?;
         println!("added {name} ({requested}) to {MANIFEST}");
-        refresh_lock(name, Some(dep(name, &requested)))?;
+        refresh_lock(&name, Some(dep(&name, &requested)))?;
+    } else if let Some(url) = github_shorthand(&requested) {
+        println!("(no `{requested}` directory here — treating it as the GitHub package {url})");
+        let pinned = add_git(&name, &format!("git+{url}"))?;
+        refresh_lock(&name, Some(pinned))?;
+    } else {
+        // Registry version: recorded, locked to the given version, to be
+        // fetched by the registry (M3).
+        _ = record(&name, &requested)?;
+        println!("added {name} ({requested}) to {MANIFEST}");
+        refresh_lock(&name, Some(dep(&name, &requested)))?;
     }
     Ok(())
 }
@@ -251,6 +320,55 @@ fn refresh_lock(name: &str, entry: Option<Dependency>) -> Result<Vec<Dependency>
     Ok(lock)
 }
 
+/// The `[package] name` of the manifest in `dir`, if there is a declared one.
+fn manifest_name(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(MANIFEST)).ok()?;
+    let mut in_pkg = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line == "[package]" {
+            in_pkg = true;
+            continue;
+        }
+        if line.starts_with('[') {
+            in_pkg = false;
+            continue;
+        }
+        if in_pkg {
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim() == "name" {
+                    let value = value.trim().trim_matches('"').trim();
+                    if !value.is_empty() {
+                        return Some(value.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A directory cannot be vendored: it has no manifest, so no declared name
+/// exists to record the dependency under. The fix creates one.
+fn missing_manifest(dir: &Path) -> CliError {
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "package".to_string());
+    CliError::Message(format!(
+        "`{}` has no {MANIFEST} manifest, so the package declares no name — vendoring it would merge sources under a key nobody declared.\n\
+         Create the manifest in that directory first:\n\
+         \n\
+             [package]\n\
+             name = \"{name}\"\n\
+         \n\
+             [dependencies]\n\
+         \n\
+         then re-run this command.",
+        dir.display()
+    ))
+}
+
 /// Remove one dependency from the manifest (and the lock, and its vendored
 /// clone under `.lagom/` when it was a git dependency). Other pins survive.
 pub fn cmd_remove(rest: &[String]) -> CliResult {
@@ -306,11 +424,16 @@ fn write_dependencies(deps: &[Dependency]) -> CliResult {
             written = true;
             continue;
         }
-        if in_deps && (trimmed.is_empty() || trimmed.starts_with('[') || trimmed.contains('=')) {
+        // A new table header ends the dependencies table; dep lines and
+        // blank lines inside the table are replaced wholesale by the new
+        // set (consuming only the first line here used to re-append every
+        // later dep line, duplicating keys on the second `add`).
+        if in_deps && trimmed.starts_with('[') {
             in_deps = false;
-            if trimmed.starts_with('[') {
-                out.push(line.to_string());
-            }
+            out.push(line.to_string());
+            continue;
+        }
+        if in_deps && (trimmed.is_empty() || trimmed.contains('=')) {
             continue;
         }
         out.push(line.to_string());

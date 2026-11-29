@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Srihan Yeleswarapu.
+// Source available under the Lagom License (LICENSE.md).
+
 //! `lagom lsp` — the language server for editors (00 §26.4, doc 09 §4, M2).
 //!
 //! A stdio JSON-RPC process speaking the LSP subset the teaching story

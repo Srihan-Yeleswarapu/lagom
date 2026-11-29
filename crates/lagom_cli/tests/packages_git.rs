@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Srihan Yeleswarapu.
+// Source available under the Lagom License (LICENSE.md).
+
 //! The package manager's end-to-end gate (docs/10-roadmap.md, M2): "a real
 //! package published end-to-end". A library is "published" as a git
 //! repository; a consumer project `lagom add`s it, the manifest records the

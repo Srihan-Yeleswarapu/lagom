@@ -49,49 +49,44 @@ The surface syntax is word-based and reads like structured English, but it is a 
 | [11 — Design review](docs/11-design-review.md) | Adversarial architecture review: 24 issue cards, stress tests, contradiction matrix, KEEP/MODIFY/INVESTIGATE/REJECT verdicts — **approved fixes applied** (grammar unified with additive-level args, method calls without dots, equality/send/locking semantics, text↔number, comptime staging, the Lagom Observability Model; decisions D-30…D-39) |
 | [12 — Consistency pass](docs/12-consistency-pass.md) | Post-fix re-review of the changed areas: checklist results, every applied change classified (contradiction fix / clarification / wording), zero new design decisions — **architecture frozen for M0** |
 
+## License
+
+Lagom is **source-available**, not open-source — see [LICENSE.md](LICENSE.md).
+
+- **You may:** view the source, use the compiler and tools to build and run your own Lagom programs (your `.lagom` files are entirely yours), and keep private backups.
+- **You may not, without written permission:** modify the compiler or its tooling, redistribute it (source or binary, including public forks with changes), or present it as your own work.
+
+Copyright © 2026 Srihan Yeleswarapu. Permission requests: srihan.yeleswarapu@gmail.com.
+
 Docs 01–10 are phase stubs by design: they scope what each specification must contain, bind the decisions already made in 00, and record open questions with decision dates. They fill in as each phase matures.
 
 ## Installing
 
-### macOS & Linux — one command
+Install from the [**latest release**](https://github.com/Srihan-Yeleswarapu/lagom/releases/latest): Windows grabs the zip below; macOS and Linux grab one file — **`install.sh`** — from the same page's **Assets** and run it. The release page gives you the exact steps for each OS — verify, unpack, run the day-one flow, and (optionally) add it to PATH. Everything is built and machine-verified by CI before the release publishes.
 
-From a clone of this repo:
+| File | For |
+|---|---|
+| `lagom-Windows.zip` | Windows 10/11 (x64) |
+| `lagom-Linux.tar.gz` | Linux (x64) |
+| `lagom-macOS.tar.gz` | macOS (Apple Silicon) |
 
-```
-sh install.sh
-```
+On macOS and Linux, this is the whole install:
 
-(or straight from the browser, once the repo is public:
-`curl -fsSL https://raw.githubusercontent.com/Srihan-Yeleswarapu/lagom/main/install.sh | sh`)
+1. On the release page, scroll down to the **Assets** file list (just below the release notes) and click **`install.sh`** — it downloads to your **Downloads** folder.
+2. Open the **Terminal** app: on macOS press **⌘ + Space**, type `Terminal`, press Enter (on Linux: **Ctrl + Alt + T**).
+3. Type `sh ` (with a space after it), **don't press Enter yet**, then drag `install.sh` from Downloads into the Terminal window — its path appears by itself — and press Enter.
+4. You should see `==> sha256 OK`, then `==> installed to ~/.lagom (lagom …)`.
+5. Close Terminal, open it again, and try `lagom version`.
 
-The script picks the package for your OS **and CPU architecture**, verifies its sha256, sanity-checks the binary, installs to `~/.lagom`, and adds one PATH line to your shell config — idempotently, so re-running is safe. Options:
+No clone, no Rust, no account needed — the script picks the right package for your CPU, verifies its checksum, installs to `~/.lagom`, and adds one PATH line to your shell config, idempotently. `sh install.sh --uninstall` reverses it; `sh install.sh --version vX.Y.Z` pins a release; `--dir` chooses another folder.
 
-```
-sh install.sh --version v0.1.1   # pin a release instead of the latest
-sh install.sh --dir ~/.lagom     # install somewhere specific (default: ~/.lagom)
-sh install.sh --uninstall        # remove everything again (folder + PATH line)
-```
-
-**Requirements:** none to run `check`, `fmt`, `play`, `test`, and `run --trace` (the interpreter needs no toolchain). The first native `lagom run`/`lagom build` rebuilds the bundled runtime once, which needs any Rust toolchain (`brew install rust`, or [rustup](https://rustup.rs)); after that one-time rebuild, no toolchain is needed. macOS builds are Apple Silicon; on an Intel Mac, build from source (below).
-
-### Windows
-
-1. Download `lagom-Windows.zip` (plus `sha256sums.txt`) from the [latest release](https://github.com/Srihan-Yeleswarapu/lagom/releases/latest) and verify: `sha256sum -c sha256sums.txt` (in the download folder).
-2. Unpack somewhere stable, e.g. `C:\Users\you\lagom` (keep `lagom.exe` and its `lib` folder together):
-   ```powershell
-   Expand-Archive lagom-Windows.zip -DestinationPath ~\lagom
-   ```
-3. To type plain `lagom` from anywhere, add that folder to PATH **with the GUI** (Win → "edit environment variables for your account" → *Path* → Edit → New → paste → OK), then reopen the terminal. Skip guides that say `setx` — it can truncate your PATH.
-
-If Windows flags the download: File Properties → **Unblock** → OK (normal for unsigned tools).
-
-### From a checkout (any OS)
+### From source (any OS)
 
 ```
 cargo install --path crates/lagom_cli
 ```
 
-This builds the compiler and puts `lagom` on your PATH (removal: `cargo uninstall lagom`).
+This builds the compiler from this checkout and puts `lagom` on your PATH (removal: `cargo uninstall lagom`).
 
 ### After installing — day one
 
@@ -113,6 +108,7 @@ lagom run
 | `lagom check [file]` | parse and check; show diagnostics |
 | `lagom fmt [file] [--write]` | canonically format (print, or rewrite with `--write`) |
 | `lagom explain <code>` | the teaching write-up for an error code |
+| `lagom license` | print the license terms (the Lagom License) |
 | `lagom words` | the reserved words |
 | `lagom play` | the REPL — evaluate line by line, teaching mode shows each new binding with its type |
 | `lagom doc [file]` | render `##` doc comments to markdown; `--check` verifies `>>>` examples |
