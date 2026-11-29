@@ -22,10 +22,12 @@ function command parts
   make changing index equal to 0
   make changing quoted equal to false
   make changing token equal to ""
+  make changing started equal to false
   make changing tokens equal to ""
   repeat while index is less than size of line
     make ch equal to line at index
     if ch is equal to "\\"
+      set started to true
       make following equal to index + 1
       if following is less than size of line
         make code equal to line at following
@@ -43,6 +45,7 @@ function command parts
       otherwise
         set token to "{token}{ch}"
     otherwise if ch is equal to "\""
+      set started to true
       if quoted
         set quoted to false
       otherwise
@@ -50,18 +53,20 @@ function command parts
     otherwise
       if ch is equal to " "
         if quoted is equal to false
-          if size of token is greater than 0
+          if started
             make changing joined equal to token
             if size of tokens is greater than 0
               set joined to "{tokens}\r{token}"
             set tokens to joined
             set token to ""
+            set started to false
         otherwise
           set token to "{token}{ch}"
       otherwise
         set token to "{token}{ch}"
+        set started to true
     increase index by 1
-  if size of token is greater than 0
+  if started
     make changing tail equal to token
     if size of tokens is greater than 0
       set tail to "{tokens}\r{token}"

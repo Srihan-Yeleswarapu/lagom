@@ -39,8 +39,12 @@ fn run(trace: bool) -> (i32, String, String) {
 }
 
 fn run_with(script: &str, trace: bool) -> (i32, String, String) {
+    run_with_store("ana\t11\nbo\t12\n", script, trace)
+}
+
+fn run_with_store(store: &str, script: &str, trace: bool) -> (i32, String, String) {
     let dir = temp(if trace { "trace" } else { "native" });
-    fs::write(dir.join("database_store.txt"), "ana\t11\nbo\t12\n").unwrap();
+    fs::write(dir.join("database_store.txt"), store).unwrap();
     fs::write(dir.join("database_script.txt"), script).unwrap();
     let exe = env!("CARGO_BIN_EXE_lagom");
     let mut cmd = Command::new(exe);
@@ -105,6 +109,25 @@ fn database_counts_and_clears_rows() {
     assert_eq!(code, 0, "{text}");
     assert_eq!(text, "loaded 2 rows\ncount: 2\ncleared\ncount: 0\nsaved\n");
     assert_eq!(saved, "");
+}
+
+#[test]
+fn database_stores_and_reloads_an_empty_value() {
+    let expected = "loaded 2 rows\nset empty\nempty=\nrows:\n  ana=11\n  bo=12\n  empty=\nsaved\n";
+    let stored = "ana\t11\nbo\t12\nempty\t";
+    for trace in [false, true] {
+        let (code, text, saved) = run_with("set empty \"\"\nget empty\nlist\n", trace);
+        assert_eq!(code, 0, "{text}");
+        let visible = text.split("---- trace ----").next().unwrap().trim_end();
+        assert_eq!(visible, expected.trim_end(), "trace={trace}");
+        assert_eq!(saved, stored, "trace={trace}");
+
+        let (code, text, saved) = run_with_store(&saved, "get empty\n", trace);
+        assert_eq!(code, 0, "{text}");
+        let visible = text.split("---- trace ----").next().unwrap().trim_end();
+        assert_eq!(visible, "loaded 3 rows\nempty=\nsaved", "trace={trace}");
+        assert_eq!(saved, stored, "trace={trace}");
+    }
 }
 
 #[test]
