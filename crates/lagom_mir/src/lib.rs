@@ -2508,7 +2508,30 @@ fn collect_free_stmt(kind: &lagom_hir::HirStmtKind, bound: &[String], out: &mut 
             walk_stmts(body, bound, out);
         }
         S::Return { value } | S::Fail { message: value } => collect_free(&value.kind, bound, out),
-        S::Attempt { inner, .. } => collect_free(&inner.kind, bound, out),
+        S::Attempt { inner, tail } => {
+            collect_free(&inner.kind, bound, out);
+            // 13.1's handlers are part of the statement: a name used ONLY in
+            // `if it fails then …` / `otherwise …` is still a capture of an
+            // enclosing lambda (the concurrent-server task counts its
+            // requests from inside the success arm).
+            match tail {
+                Some(lagom_hir::HirAttemptTail::IfItFails { then_block, otherwise }) => {
+                    walk_stmts(then_block, bound, out);
+                    if let Some(otherwise) = otherwise {
+                        walk_stmts(otherwise, bound, out);
+                    }
+                }
+                Some(lagom_hir::HirAttemptTail::As { name, block, otherwise, .. }) => {
+                    let mut inner_bound = bound.to_vec();
+                    inner_bound.push(name.clone());
+                    walk_stmts(block, &inner_bound, out);
+                    if let Some(otherwise) = otherwise {
+                        walk_stmts(otherwise, bound, out);
+                    }
+                }
+                Some(lagom_hir::HirAttemptTail::Propagate) | None => {}
+            }
+        }
         S::Check { expr, cmp } => {
             collect_free(&expr.kind, bound, out);
             if let Some((_, l, r)) = cmp {
