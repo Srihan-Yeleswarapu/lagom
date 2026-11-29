@@ -100,6 +100,14 @@ fn database_rolls_back_the_whole_script_on_an_unknown_command() {
 }
 
 #[test]
+fn database_counts_and_clears_rows() {
+    let (code, text, saved) = run_with("count\nclear\ncount\n", false);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(text, "loaded 2 rows\ncount: 2\ncleared\ncount: 0\nsaved\n");
+    assert_eq!(saved, "");
+}
+
+#[test]
 fn database_interpreter_matches_native() {
     let (code, text, saved) = run(true);
     assert_eq!(code, 0, "{text}");

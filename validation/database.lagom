@@ -82,7 +82,13 @@ otherwise
       if size of command is greater than 0
         make parts equal to command parts of command
         make count equal to size of parts
-        if count is equal to 1 and parts at 0 is equal to "list"
+        if count is equal to 1 and parts at 0 is equal to "count"
+          make total equal to (size of data) - 1
+          say "count: {total}"
+        otherwise if count is equal to 1 and parts at 0 is equal to "clear"
+          set data to a map from "" to ""
+          say "cleared"
+        otherwise if count is equal to 1 and parts at 0 is equal to "list"
           say "rows:"
           repeat for each entry in data
             match entry
