@@ -77,6 +77,20 @@ pub enum HirItem {
     /// A top-level statement. The driver concatenates these into the program
     /// entry at M0 (§19.1's script model).
     Main(HirStmt),
+    /// 16.2: a compile-time region lowered to a zero-parameter body. It is
+    /// evaluated during compilation and never runs at program start.
+    Comptime(HirComptime),
+}
+
+/// One `at compile time` region (16.2). `exports` names the bindings whose
+/// values are embedded into the program as constants; their runtime slots
+/// are declared by placeholder `Bind`s emitted alongside this item.
+#[derive(Debug, Clone)]
+pub struct HirComptime {
+    pub name: String,
+    pub body: Vec<HirStmt>,
+    pub exports: Vec<(String, Type)>,
+    pub span: Span,
 }
 
 /// A kind (7.12): name + variants in declaration order.
@@ -459,6 +473,7 @@ pub fn lower(program: CheckedProgram) -> HirProgram {
     let mut items = Vec::new();
     let mut deinits: Vec<(String, String)> = Vec::new();
     let mut foreign: Vec<HirForeign> = Vec::new();
+    let mut comptime_seq = 0usize;
     for item in program.items {
         match item {
             CheckedItem::Use { module, span } => items.push(HirItem::Use { module, span }),
@@ -497,6 +512,46 @@ pub fn lower(program: CheckedProgram) -> HirProgram {
                         ret: f.ret,
                     });
                 }
+            }
+            CheckedItem::Comptime { functions, body, exports, span } => {
+                // The region's functions are ordinary functions.
+                for f in functions {
+                    items.push(HirItem::Function(lx.function(f)));
+                }
+                // One placeholder bind per exported name: the driver replaces
+                // its value with the compile-time constant after evaluation.
+                // The local (and its type) must exist in main's scope either
+                // way, because runtime code reads the name.
+                for (name, ty) in &exports {
+                    let value = HirExpr {
+                        kind: match ty {
+                            Type::Number | Type::NumericLit => HirExprKind::Int(0),
+                            Type::Decimal => HirExprKind::Float(0.0),
+                            Type::Text => HirExprKind::Text(String::new()),
+                            Type::Boolean => HirExprKind::Bool(false),
+                            // sema refuses every other export type (E0409).
+                            _ => HirExprKind::Int(0),
+                        },
+                        ty: ty.clone(),
+                        span,
+                    };
+                    items.push(HirItem::Main(HirStmt {
+                        kind: HirStmtKind::Bind {
+                            mutable: false,
+                            name: name.clone(),
+                            name_span: span,
+                            value,
+                        },
+                        span,
+                    }));
+                }
+                comptime_seq += 1;
+                items.push(HirItem::Comptime(HirComptime {
+                    name: format!("%comptime {comptime_seq}"),
+                    body: body.into_iter().map(|s| lx.stmt(s)).collect(),
+                    exports,
+                    span,
+                }));
             }
             CheckedItem::Kind(k) => items.push(HirItem::Kind(HirKind { name: k.name, variants: k.variants })),
             CheckedItem::Stmt(s) => items.push(HirItem::Main(lx.stmt(s))),

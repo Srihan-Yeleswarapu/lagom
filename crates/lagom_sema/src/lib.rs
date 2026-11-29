@@ -106,6 +106,15 @@ pub enum CheckedItem {
         library: String,
         functions: Vec<CheckedForeign>,
     },
+    /// 16.2: an `at compile time` region. Its functions are ordinary
+    /// functions; its body runs during compilation, and the `exports` become
+    /// embedded constants (M3 value-level scope: scalar/text/boolean).
+    Comptime {
+        functions: Vec<CheckedFunction>,
+        body: Vec<CheckedStmt>,
+        exports: Vec<(String, Type)>,
+        span: Span,
+    },
     /// `kind` (7.12) — carried to HIR as the variant table.
     Kind(CheckedKind),
     Test(CheckedFunction),
@@ -908,6 +917,14 @@ impl<'a> Checker<'a> {
                 // resolve) plus the symbol table the unsafe rule and the
                 // backend use.
                 ast::Item::CLibrary(c) => self.register_foreign(c),
+                // 16.2: functions declared in a comptime region are ordinary
+                // callables (the region may call them, and so may runtime
+                // code).
+                ast::Item::Comptime(c) => {
+                    for f in &c.functions {
+                        self.register_function_sig(f);
+                    }
+                }
                 ast::Item::Class(c) => {
                     // Methods are registered as the receiver-first functions
                     // they were parsed into (R-2) — `method <class> <name>`.
@@ -978,6 +995,63 @@ impl<'a> Checker<'a> {
                 ast::Item::Function(f) => items.push(CheckedItem::Function(self.check_function(f))),
                 // 17.2: the C block has no body to check; its signatures ride
                 // to HIR/MIR so calls lower to foreign calls.
+                ast::Item::Comptime(c) => {
+                    let mut functions = Vec::new();
+                    for f in &c.functions {
+                        functions.push(self.check_function(f));
+                    }
+                    self.current_body = Body::Top;
+                    let mut body = Vec::new();
+                    let mut exports = Vec::new();
+                    for s in &c.body {
+                        let checked = self.check_stmt(s);
+                        if let CheckedStmtKind::Make { name, value, .. } = &checked.kind {
+                            let ty = value.ty.clone();
+                            match ty {
+                                // A numeric literal is a number at the value
+                                // level; export the concrete type.
+                                Type::NumericLit => exports.push((name.clone(), Type::Number)),
+                                Type::Number | Type::Decimal | Type::Text | Type::Boolean => {
+                                    exports.push((name.clone(), ty))
+                                }
+                                Type::Error => self.diags.push(
+                                    Diagnostic::error(
+                                        "E0411",
+                                        format!(
+                                            "The type of `{name}` is unknown, so it cannot be embedded."
+                                        ),
+                                        checked.span,
+                                    )
+                                    .with_explanation(
+                                        "A compile-time constant needs a known type. A call to a function whose return type is inferred (no `returns` clause) is the usual cause: add the clause, or bind a value whose type is explicit.",
+                                    )
+                                    .with_fix("add `returns a number` to the function this calls"),
+                                ),
+                                _ => self.diags.push(
+                                    Diagnostic::error(
+                                        "E0409",
+                                        format!(
+                                            "`{name}` is {} — only a number, decimal, text, or boolean can leave an `at compile time` region in this build.",
+                                            ty.display()
+                                        ),
+                                        checked.span,
+                                    )
+                                    .with_explanation(
+                                        "Value-level comptime at M3 embeds scalar constants; list and map tables need the constant-pool slice that follows. Keep the computed table inside the region for now, or export its scalars.",
+                                    )
+                                    .with_fix("make limit equal to a computed number"),
+                                ),
+                            }
+                        }
+                        body.push(checked);
+                    }
+                    items.push(CheckedItem::Comptime {
+                        functions,
+                        body,
+                        exports,
+                        span: c.span,
+                    });
+                }
                 ast::Item::CLibrary(c) => {
                     let functions: Vec<CheckedForeign> = c
                         .functions

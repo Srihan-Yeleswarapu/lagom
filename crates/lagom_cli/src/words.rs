@@ -36,6 +36,9 @@ declarations & statements
 C boundary (17.2)
   from the C library  C library  C number  C decimal  C string
 
+compile time (16.2)
+  at compile time
+
 expressions
   and  or  not  is
   is equal to  is not equal to  is greater than  is less than

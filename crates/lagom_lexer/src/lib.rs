@@ -140,6 +140,8 @@ pub enum Kw {
     CString,
     /// `C library` (17.2) — the FFI declaration block's head.
     CLibrary,
+    /// `at compile time` (16.2) — a compile-time evaluation region.
+    AtCompileTime,
 
     // expressions
     And,
@@ -620,6 +622,8 @@ const PHRASES: &[&[&str]] = &[
     &["greater", "than"],
     &["less", "than"],
     &["equal", "to"],
+    // 16.2: value-level comptime (longest match before the `at` phrases).
+    &["at", "compile", "time"],
     &["at", "least"],
     &["at", "most"],
     &["remainder", "of"],
@@ -743,6 +747,7 @@ fn phrase_kw(phrase: &[&str]) -> Kw {
         ["greater", "than"] => CmpGreaterThan,
         ["less", "than"] => CmpLessThan,
         ["equal", "to"] => EqualTo,
+        ["at", "compile", "time"] => AtCompileTime,
         ["at", "least"] => CmpAtLeast,
         ["at", "most"] => CmpAtMost,
         ["divided", "evenly", "by"] => DividedEvenlyBy,

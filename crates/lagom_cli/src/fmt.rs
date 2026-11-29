@@ -163,6 +163,24 @@ fn format_item(out: &mut String, item: &Item) {
                 ));
             }
         }
+        Item::Comptime(c) => {
+            // 16.2: header, then the region's functions and statements one
+            // indent deeper. Rendering to a buffer keeps their own nested
+            // indentation relative.
+            out.push_str("at compile time\n");
+            let mut inner = String::new();
+            for f in &c.functions {
+                format_function(&mut inner, f);
+            }
+            for s in &c.body {
+                format_stmt_indented(&mut inner, s, 0);
+            }
+            for line in inner.lines() {
+                out.push_str(INDENT);
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
         Item::Use(u) => match &u.imports {
             Some(names) => {
                 let list = names

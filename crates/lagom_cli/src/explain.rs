@@ -63,6 +63,24 @@ pub fn lookup(code: &str) -> Option<String> {
             "unsafe because calling libc for the absolute value",
             "The C boundary (17.2)",
         ),
+        "E0409" => (
+            "This compile-time value cannot leave its region yet.",
+            "Value-level comptime at M3 embeds number, decimal, text, and boolean constants into the program. Lists, maps, structs, and class instances are computed but not yet embeddable, so the region cannot export them. Keep the table inside the region, or export the scalars that describe it.",
+            "at compile time\n    make limit equal to 100",
+            "Compile-time evaluation (16.2)",
+        ),
+        "E0411" => (
+            "This compile-time constant's type is unknown.",
+            "Embedding a constant needs a known type. The usual cause is a call to a function that infers its return from `gives back` without a `returns` clause: the checker keeps that type permissive, so the compile-time boundary cannot embed it. Add the explicit `returns` clause.",
+            "returns a number",
+            "Compile-time evaluation (16.2)",
+        ),
+        "E0410" => (
+            "An `at compile time` region failed.",
+            "Compile-time work runs while the program is being built, so a failure there stops the build: the constants it was meant to produce do not exist. Fix the failing computation (or handle the failure inside the region) and build again.",
+            "at compile time\n    make limit equal to compute the limit",
+            "Compile-time evaluation (16.2)",
+        ),
         "E0330" => (
             "A name can only mean one thing.",
             "You made the same name twice. If you need a second value, pick a different name; if you want to change the value, make the first one `changing` and use `set`.",

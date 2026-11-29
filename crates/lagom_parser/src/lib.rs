@@ -14,10 +14,10 @@
 
 use lagom_ast as ast;
 use lagom_ast::{
-    Arg, AttemptTail, BinOp, Block, CLibraryDecl, CallExpr, ClassDecl, Expr, FieldDecl, ForeignFunction,
-    FunctionDecl, InterfaceDecl, InterpPart, KindDecl, LambdaBody, Name, Param, ParamMode, Pattern,
-    PatternLiteral, Prep, Program, Repeat, Stmt, StructureDecl, Target, TestDecl, TypeExpr, UseDecl,
-    VariantDecl,
+    Arg, AttemptTail, BinOp, Block, CLibraryDecl, CallExpr, ClassDecl, ComptimeDecl, Expr, FieldDecl,
+    ForeignFunction, FunctionDecl, InterfaceDecl, InterpPart, KindDecl, LambdaBody, Name, Param,
+    ParamMode, Pattern, PatternLiteral, Prep, Program, Repeat, Stmt, StructureDecl, Target, TestDecl,
+    TypeExpr, UseDecl, VariantDecl,
 };
 use lagom_diagnostics::{Diagnostic, Span};
 use lagom_lexer::{lex, Item, Kw, Tok};
@@ -228,6 +228,11 @@ impl<'src> Parser<'src> {
                 // 17.2: `from the C library "name"` — the FFI block.
                 Item::Kw(Kw::From) => match self.c_library_decl() {
                     Ok(c) => items.push(AstItem::CLibrary(c)),
+                    Err(()) => self.skip_decl(),
+                },
+                // 16.2: `at compile time` — a value-level comptime region.
+                Item::Kw(Kw::AtCompileTime) => match self.comptime_decl() {
+                    Ok(c) => items.push(AstItem::Comptime(c)),
                     Err(()) => self.skip_decl(),
                 },
                 _ => match self.statement() {
@@ -609,6 +614,59 @@ impl<'src> Parser<'src> {
         self.end_of_line("the `takes` clause")?;
         let span = start.to(name.span);
         Ok(Param { name, ty, mode, span })
+    }
+
+    /// `at compile time` (16.2): an indented block of statements and function
+    /// declarations the compiler evaluates before the program exists.
+    fn comptime_decl(&mut self) -> PResult<ComptimeDecl> {
+        let start = self.expect_kw(Kw::AtCompileTime, "`at compile time`")?;
+        self.end_of_line("the `at compile time` header")?;
+        self.eat_newline_before_indent();
+        let Some(_) = self.eat_tok(&Tok::Indent) else {
+            let (_, span) = self.peek();
+            self.errors.push(
+                Diagnostic::error(
+                    "E0202",
+                    "`at compile time` needs its work indented under the header.",
+                    span,
+                )
+                .with_fix("at compile time\n    make table equal to build the table"),
+            );
+            return Err(());
+        };
+        let mut functions = Vec::new();
+        let mut body = Vec::new();
+        loop {
+            if self.at_eof() {
+                break;
+            }
+            if self.at_dedent() {
+                self.bump();
+                break;
+            }
+            if self.at_newline() {
+                self.bump();
+                continue;
+            }
+            if self.peek_kw() == Some(Kw::Function) {
+                match self.function_decl() {
+                    Ok(f) => functions.push(f),
+                    Err(()) => self.skip_to_line_end(),
+                }
+            } else {
+                match self.statement() {
+                    Ok(Some(s)) => body.push(s),
+                    Ok(None) => {}
+                    Err(()) => self.skip_to_line_end(),
+                }
+            }
+        }
+        let end = functions.last().map(|f| f.name.span).unwrap_or(start);
+        Ok(ComptimeDecl {
+            functions,
+            body,
+            span: start.to(end),
+        })
     }
 
     /// `from the C library "name"` (17.2): an indented block of foreign
@@ -3503,6 +3561,7 @@ fn kw_text(kw: Kw) -> &'static str {
         CNumber => "C number",
         CDecimal => "C decimal",
         CString => "C string",
+        AtCompileTime => "at compile time",
         CLibrary => "C library",
         AChannelOf => "a channel of",
         Kind => "kind",

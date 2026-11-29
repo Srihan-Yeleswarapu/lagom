@@ -35,7 +35,19 @@ pub enum Item {
     Use(UseDecl),
     /// `from the C library "libsqlite3"` (17.2): foreign declarations.
     CLibrary(CLibraryDecl),
+    /// `at compile time` (16.2): a value-level compile-time region.
+    Comptime(ComptimeDecl),
     Stmt(Stmt),
+}
+
+/// A compile-time region (16.2): statements the compiler evaluates, plus
+/// functions it may call during evaluation (they also remain callable at
+/// runtime). Bindings that leave the region become compile-time constants.
+#[derive(Debug)]
+pub struct ComptimeDecl {
+    pub functions: Vec<FunctionDecl>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
 }
 
 /// A C-library declaration block (17.2): the library's linker name plus the

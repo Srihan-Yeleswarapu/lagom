@@ -135,7 +135,8 @@ say doubled
         let probe_free = prog.items.iter().all(|i| match i {
             lagom_mir::MirItem::Function(f)
             | lagom_mir::MirItem::Main(f)
-            | lagom_mir::MirItem::Test(f) => f
+            | lagom_mir::MirItem::Test(f)
+            | lagom_mir::MirItem::Comptime(f) => f
                 .blocks
                 .iter()
                 .all(|b| b.instrs.iter().all(|ins| !lagom_mir::is_event(ins))),

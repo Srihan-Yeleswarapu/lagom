@@ -14,6 +14,7 @@
 //! This file is the public face: it re-exports the surface the CLI and the
 //! tests use, so the module split is internal structure, not API churn.
 
+mod comptime;
 mod interp;
 mod native;
 mod pipeline;

@@ -96,7 +96,10 @@ impl MirProgram {
             self.foreign.iter().map(|f| f.name.as_str()).collect();
         for item in &self.items {
             let f = match item {
-                MirItem::Main(f) | MirItem::Function(f) | MirItem::Test(f) => f,
+                MirItem::Main(f)
+                | MirItem::Function(f)
+                | MirItem::Test(f)
+                | MirItem::Comptime(f) => f,
             };
             for block in &f.blocks {
                 for instr in &block.instrs {
@@ -125,7 +128,10 @@ impl MirProgram {
         }
         for item in &self.items {
             let f = match item {
-                MirItem::Main(f) | MirItem::Function(f) | MirItem::Test(f) => f,
+                MirItem::Main(f)
+                | MirItem::Function(f)
+                | MirItem::Test(f)
+                | MirItem::Comptime(f) => f,
             };
             for block in &f.blocks {
                 for instr in &block.instrs {
@@ -166,6 +172,10 @@ pub enum MirItem {
     Function(MirFunction),
     /// A test body, zero parameters (the test runner calls each).
     Test(MirFunction),
+    /// 16.2: an `at compile time` body. The driver evaluates it during
+    /// compilation; it never runs at program start, so the native backend and
+    /// LIR skip it.
+    Comptime(MirFunction),
 }
 
 /// The capability set (§22.2: capabilities are explicit on functions). M0 has
@@ -623,6 +633,14 @@ pub fn lower(program: lagom_hir::HirProgram) -> MirProgram {
             lagom_hir::HirItem::Test(f) => {
                 let (mf, mut lambdas) = lower_function(f, false, &fn_names);
                 items.push(MirItem::Test(mf));
+                pending.append(&mut lambdas);
+            }
+            lagom_hir::HirItem::Comptime(c) => {
+                let (mut mf, mut lambdas) = lower_script(c.body, &fn_names);
+                mf.name = c.name;
+                mf.is_entry = false;
+                mf.span = c.span;
+                items.push(MirItem::Comptime(mf));
                 pending.append(&mut lambdas);
             }
             lagom_hir::HirItem::Main(stmt) => script.push(stmt),
@@ -2744,7 +2762,10 @@ pub fn instrument(prog: &mut MirProgram, cfg: LomConfig) -> usize {
             // and emit nothing — "release builds are silent".
             for item in &mut prog.items {
                 let f = match item {
-                    MirItem::Main(f) | MirItem::Function(f) | MirItem::Test(f) => f,
+                    MirItem::Main(f)
+                | MirItem::Function(f)
+                | MirItem::Test(f)
+                | MirItem::Comptime(f) => f,
                 };
                 for b in &mut f.blocks {
                     b.instrs.retain(|i| !is_event(i));
@@ -2756,7 +2777,10 @@ pub fn instrument(prog: &mut MirProgram, cfg: LomConfig) -> usize {
             let mut added = 0;
             for item in &mut prog.items {
                 let f = match item {
-                    MirItem::Main(f) | MirItem::Function(f) | MirItem::Test(f) => f,
+                    MirItem::Main(f)
+                | MirItem::Function(f)
+                | MirItem::Test(f)
+                | MirItem::Comptime(f) => f,
                 };
                 // Function entry: snapshot the parameters (entries have none).
                 if !f.params.is_empty() {
@@ -3075,7 +3099,10 @@ pub fn trace_report(ring: &EventRing, ended: &TraceEnd, src: &str) -> TraceRepor
 pub fn verify(prog: &MirProgram) -> Result<(), String> {
     for item in &prog.items {
         let f = match item {
-            MirItem::Main(f) | MirItem::Function(f) | MirItem::Test(f) => f,
+            MirItem::Main(f)
+            | MirItem::Function(f)
+            | MirItem::Test(f)
+            | MirItem::Comptime(f) => f,
         };
         if f.blocks.is_empty() {
             return Err(format!("`{}` has no blocks", f.name));
@@ -3494,7 +3521,10 @@ mod tests {
             .iter()
             .map(|item| {
                 let f = match item {
-                    MirItem::Main(f) | MirItem::Function(f) | MirItem::Test(f) => f,
+                    MirItem::Main(f)
+                | MirItem::Function(f)
+                | MirItem::Test(f)
+                | MirItem::Comptime(f) => f,
                 };
                 f.blocks
                     .iter()

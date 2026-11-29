@@ -325,7 +325,7 @@ pub fn lower(prog: &MirProgram, dev: bool) -> LirProgram {
             lagom_mir::MirItem::Main(f) | lagom_mir::MirItem::Function(f) => {
                 functions.push(lower_function(f, dev, &mut inr, &foreign))
             }
-            lagom_mir::MirItem::Test(_) => {}
+            lagom_mir::MirItem::Test(_) | lagom_mir::MirItem::Comptime(_) => {}
         }
     }
 

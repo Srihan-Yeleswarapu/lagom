@@ -1,0 +1,12 @@
+## Value-level comptime (16.2): the region's function computes a constant
+## while the program is being built; the runtime reads the embedded value.
+
+at compile time
+    function triple
+        takes a number called n
+        returns a number
+        gives back n * 3
+
+    make limit equal to triple 14
+
+say limit

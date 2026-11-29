@@ -335,6 +335,9 @@ pub struct Interp {
     /// a rooted object's last reference would never disappear and its
     /// finalizer would never run. Empty outside a run.
     entry_scope: Vec<(String, Type, String)>,
+    /// The same final bindings' actual values (26.4's REPL shows the printed
+    /// form; comptime needs the value itself to embed it).
+    entry_values: Vec<(String, Value)>,
     /// 10.4 finalizers: class name → the `deinit <class>` function.
     deinits: HashMap<String, String>,
     /// 17.2: foreign display name → its library/symbol/signature. Calls to
@@ -411,6 +414,7 @@ impl Interp {
             net: NetRegistry::default(),
             struct_fields,
             entry_scope: Vec::new(),
+            entry_values: Vec::new(),
             deinits,
             iface_dispatch,
             foreign: prog
@@ -437,6 +441,12 @@ impl Interp {
     /// REPL data). Printed, not live: see the field docs.
     pub fn entry_scope(&self) -> &[(String, Type, String)] {
         &self.entry_scope
+    }
+
+    /// The entry frame's final named bindings as values (used by comptime to
+    /// embed what the region computed).
+    pub fn entry_values(&self) -> &[(String, Value)] {
+        &self.entry_values
     }
 
     /// Run the script body (§19.1) to completion, or to the first unhandled
@@ -705,6 +715,18 @@ impl Interp {
                                     .unwrap_or(Value::Nothing)
                                     .format();
                                 (l.name.clone(), l.ty.clone(), lv)
+                            })
+                            .collect();
+                        self.entry_values = f
+                            .locals
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, l)| !l.name.starts_with('%'))
+                            .map(|(i, l)| {
+                                (
+                                    l.name.clone(),
+                                    locals.get(i).cloned().unwrap_or(Value::Nothing),
+                                )
                             })
                             .collect();
                     }
