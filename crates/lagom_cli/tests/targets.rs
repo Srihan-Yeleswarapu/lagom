@@ -158,22 +158,36 @@ fn darwin_cross_executable_links() {
     assert_eq!(filetype, 2, "not an executable");
 }
 
-/// Rosetta is the only way this host can run an x86_64 macOS binary.
-fn rosetta_available() -> bool {
-    Command::new("arch")
-        .args(["-x86_64", "/usr/bin/true"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+/// Whether this host can execute an x86_64 macOS binary without asking
+/// macOS to install anything. On Apple Silicon that means Rosetta's package
+/// receipt exists; asking `pkgutil` is inert, whereas probing with
+/// `arch -x86_64` makes macOS show the Rosetta installation prompt. The
+/// `oah` directory is not a reliable signal — it can exist with only the
+/// Linux translation files. An Intel Mac runs x86_64 natively.
+fn can_run_x86_64_macos() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    if cfg!(target_arch = "x86_64") {
+        return true;
+    }
+    if cfg!(target_arch = "aarch64") {
+        return Command::new("pkgutil")
+            .args(["--pkg-info", "com.apple.pkg.RosettaUpdateAuto"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+    }
+    false
 }
 
 /// The full cross-compilation proof: build for x86_64 and execute it. Skips
-/// honestly on machines without the target std or a foreign-architecture
-/// runner (this arm64 Mac has no Rosetta).
+/// honestly on machines without the target std or a way to run an Intel
+/// binary (this arm64 Mac has no Rosetta installed).
 #[test]
 fn darwin_cross_executable_runs_on_a_foreign_runner() {
-    if !target_std_installed("x86_64-apple-darwin") || !rosetta_available() {
-        eprintln!("skipping: x86_64 std or a foreign runner is unavailable");
+    if !target_std_installed("x86_64-apple-darwin") || !can_run_x86_64_macos() {
+        eprintln!("skipping: x86_64 std or an x86_64 runner is unavailable");
         return;
     }
     let src = temp("lagom");

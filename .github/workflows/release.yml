@@ -7,7 +7,7 @@ name: release
 #
 # install-test then plays the user: nothing but the downloaded package (no
 # checkout, no Rust toolchain), executing the release page's printed
-# instructions step by step on all three OSes — sha256 verify, unpack, run,
+# instructions step by step on every supported OS — sha256 verify, unpack, run,
 # the day-one flow, the PATH step, and the Uninstall section. Publishing
 # waits for it, so a release only appears once its own install guide has
 # been run by CI.
@@ -27,7 +27,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            artifact: lagom-Linux.tar.gz
+          - os: windows-latest
+            artifact: lagom-Windows.zip
+          - os: macos-latest
+            artifact: lagom-macOS.tar.gz
+          # Intel Macs run a native x86_64 build; Apple Silicon's Rosetta is
+          # only a fallback, never a requirement.
+          - os: macos-15-intel
+            artifact: lagom-macOS-x64.tar.gz
     runs-on: ${{ matrix.os }}
     env:
       # Provenance: every release binary records the exact commit it was
@@ -91,7 +101,7 @@ jobs:
       - name: Zip the staged artifact (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -Path stage/* -DestinationPath lagom-Windows.zip -Force
+        run: Compress-Archive -Path stage/* -DestinationPath ${{ matrix.artifact }} -Force
 
       - name: Stage the artifact (Unix)
         if: runner.os != 'Windows'
@@ -107,16 +117,11 @@ jobs:
             cp crates/$c/src/lib.rs stage/lib/lagom/src/$c/lib.rs
           done
           cp LICENSE.md stage/
-          tar czf lagom-${{ runner.os }}.tar.gz -C stage .
+          tar czf ${{ matrix.artifact }} -C stage .
 
       - name: Checksum the package (sha256)
         shell: bash
-        run: |
-          case "$RUNNER_OS" in
-            Windows) sha256sum lagom-Windows.zip > lagom-Windows.zip.sha256 ;;
-            macOS)   sha256sum lagom-macOS.tar.gz > lagom-macOS.tar.gz.sha256 ;;
-            Linux)   sha256sum lagom-Linux.tar.gz > lagom-Linux.tar.gz.sha256 ;;
-          esac
+        run: sha256sum "${{ matrix.artifact }}" > "${{ matrix.artifact }}.sha256"
 
       - name: Validate the staged artifact
         shell: bash
@@ -126,9 +131,9 @@ jobs:
         run: |
           mkdir clean
           if [ "$RUNNER_OS" = "Windows" ]; then
-            unzip -q lagom-Windows.zip -d clean
+            unzip -q "${{ matrix.artifact }}" -d clean
           else
-            tar xzf lagom-${{ runner.os }}.tar.gz -C clean
+            tar xzf "${{ matrix.artifact }}" -C clean
           fi
           echo "$(pwd)/clean" >> "$GITHUB_PATH"
           LAGOM="$(pwd)/clean/lagom"
@@ -148,10 +153,8 @@ jobs:
         with:
           name: lagom-${{ matrix.os }}
           path: |
-            lagom-Windows.zip
-            lagom-Linux.tar.gz
-            lagom-macOS.tar.gz
-            lagom-*.sha256
+            ${{ matrix.artifact }}
+            ${{ matrix.artifact }}.sha256
           if-no-files-found: error
 
   test:
@@ -222,7 +225,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            artifact: lagom-Linux.tar.gz
+          - os: windows-latest
+            artifact: lagom-Windows.zip
+          - os: macos-latest
+            artifact: lagom-macOS.tar.gz
+          - os: macos-15-intel
+            artifact: lagom-macOS-x64.tar.gz
     runs-on: ${{ matrix.os }}
     steps:
       - name: Download the package for this OS
@@ -232,23 +243,17 @@ jobs:
 
       - name: Verify the download (sha256)
         shell: bash
-        run: |
-          case "$RUNNER_OS" in
-            Windows) PKG=lagom-Windows.zip ;;
-            macOS)   PKG=lagom-macOS.tar.gz ;;
-            Linux)   PKG=lagom-Linux.tar.gz ;;
-          esac
-          sha256sum -c "$PKG.sha256"
+        run: sha256sum -c "${{ matrix.artifact }}.sha256"
 
       - name: Unpack anywhere (keep lagom and lib together)
         shell: bash
         run: |
           mkdir -p "$HOME/lagom"
-          case "$RUNNER_OS" in
-            Windows) unzip -q lagom-Windows.zip -d "$HOME/lagom" ;;
-            macOS)   tar xzf lagom-macOS.tar.gz -C "$HOME/lagom" ;;
-            Linux)   tar xzf lagom-Linux.tar.gz -C "$HOME/lagom" ;;
-          esac
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            unzip -q "${{ matrix.artifact }}" -d "$HOME/lagom"
+          else
+            tar xzf "${{ matrix.artifact }}" -C "$HOME/lagom"
+          fi
           ls "$HOME/lagom"
 
       - name: Run from the folder (before any PATH)
@@ -415,7 +420,7 @@ jobs:
         # `lagom uninstall` against the *published* binary is deliberately
         # not asserted here: the latest release may predate that command
         # (pre-v0.2.0 releases do). The current binary's CLI uninstall is covered by
-        # the install-test job on all three OSes; a published install is
+        # the install-test job on every supported OS; a published install is
         # removed with install.sh --uninstall, which is what this asserts.
         shell: bash
         run: |
@@ -472,8 +477,9 @@ jobs:
     name: publish (GitHub Release)
     # Only a tag publishes. Every package was already machine-validated by
     # the build job's "Validate the staged artifact" step, and install-test
-    # has executed the release page's instructions end to end on all three
-    # OSes — so what lands on the page is proven to work exactly as printed.
+    # has executed the release page's instructions end to end on every
+    # supported OS — so what lands on the page is proven to work exactly as
+    # printed.
     needs: [build, install-test, installer-test]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
@@ -492,7 +498,7 @@ jobs:
       - name: Checksum the packages
         run: |
           cd dist
-          sha256sum lagom-Windows.zip lagom-Linux.tar.gz lagom-macOS.tar.gz > sha256sums.txt
+          sha256sum lagom-Windows.zip lagom-Linux.tar.gz lagom-macOS.tar.gz lagom-macOS-x64.tar.gz > sha256sums.txt
           cat sha256sums.txt
 
       - name: Sign the packages (build provenance attestation)
@@ -507,6 +513,7 @@ jobs:
             dist/lagom-Windows.zip
             dist/lagom-Linux.tar.gz
             dist/lagom-macOS.tar.gz
+            dist/lagom-macOS-x64.tar.gz
 
       - name: Build the release notes
         # Stamp the template with the tag name (the template's __VERSION__
@@ -535,10 +542,10 @@ jobs:
           # Explicit assets: the per-OS *.sha256 files stay out of the page
           # (the combined sha256sums.txt is the one checksum file users see).
           gh release create "$GITHUB_REF_NAME" install.sh LICENSE.md \
-            dist/lagom-Windows.zip dist/lagom-Linux.tar.gz dist/lagom-macOS.tar.gz dist/sha256sums.txt \
+            dist/lagom-Windows.zip dist/lagom-Linux.tar.gz dist/lagom-macOS.tar.gz dist/lagom-macOS-x64.tar.gz dist/sha256sums.txt \
             --repo "$GITHUB_REPOSITORY" \
             --title "Lagom $GITHUB_REF_NAME" \
             --notes-file release-notes.md \
             || gh release upload "$GITHUB_REF_NAME" \
-              dist/lagom-Windows.zip dist/lagom-Linux.tar.gz dist/lagom-macOS.tar.gz dist/sha256sums.txt \
+              dist/lagom-Windows.zip dist/lagom-Linux.tar.gz dist/lagom-macOS.tar.gz dist/lagom-macOS-x64.tar.gz dist/sha256sums.txt \
               install.sh LICENSE.md --clobber --repo "$GITHUB_REPOSITORY"

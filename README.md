@@ -69,6 +69,7 @@ Install from the [**latest release**](https://github.com/Srihan-Yeleswarapu/lago
 | `lagom-Windows.zip` | Windows 10/11 (x64) |
 | `lagom-Linux.tar.gz` | Linux (x64) |
 | `lagom-macOS.tar.gz` | macOS (Apple Silicon) |
+| `lagom-macOS-x64.tar.gz` | macOS (Intel) |
 
 On macOS and Linux, this is the whole install:
 
