@@ -734,6 +734,16 @@ pub fn link_target(
     if let Some(triple) = target {
         link.args(["--target", triple]);
     }
+    // Cross linkers are environment-provided: a musl target can link with
+    // rust-lld and its bundled crt objects (`LAGOM_TARGET_LINKER=rust-lld`,
+    // `LAGOM_TARGET_LINK_SELF_CONTAINED=1`), while a GNU target names its
+    // cross `cc`. The host path is unchanged when neither is set.
+    if let Ok(linker) = std::env::var("LAGOM_TARGET_LINKER") {
+        link.args(["-C", &format!("linker={linker}")]);
+    }
+    if std::env::var("LAGOM_TARGET_LINK_SELF_CONTAINED").is_ok() {
+        link.args(["-C", "link-self-contained=yes"]);
+    }
     let output = link
         .arg(&shim_path)
         .args(["--edition", "2021"])
