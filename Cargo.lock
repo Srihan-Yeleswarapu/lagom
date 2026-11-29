@@ -299,6 +299,7 @@ name = "lagom_codegen"
 version = "0.2.0"
 dependencies = [
  "cranelift",
+ "cranelift-codegen",
  "cranelift-module",
  "cranelift-native",
  "cranelift-object",

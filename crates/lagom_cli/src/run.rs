@@ -78,6 +78,12 @@ pub fn cmd_run(rest: &[String]) -> CliResult {
     // `--trace` runs on the interpreter backend (26.5.3, the teaching mode):
     // LOM probes are live and an unhandled failure prints the failure report.
     // Compile errors still render as student diagnostics, never a panic.
+    if has_flag(rest, "--target") {
+        return Err(CliError::Message(
+            "`lagom run` cannot execute a cross-target binary.\n\nCheck the program with `lagom check`, or emit an object for another target with `lagom build <file> --target <triple> --emit-object -o <file>.o`."
+                .to_string(),
+        ));
+    }
     if has_flag(rest, "--trace") {
         return cmd_run_trace(rest);
     }
@@ -144,23 +150,67 @@ fn cmd_run_trace(rest: &[String]) -> CliResult {
 /// `lagom build [file] [-o out] [--release]` — compile to an executable.
 pub fn cmd_build(rest: &[String]) -> CliResult {
     let req = BuildRequest::parse(rest)?;
+    let target = rest
+        .iter()
+        .position(|a| a == "--target")
+        .map(|i| {
+            rest.get(i + 1).cloned().ok_or_else(|| {
+                CliError::Message("`--target` needs a target triple, e.g. x86_64-unknown-linux-gnu.".to_string())
+            })
+        })
+        .transpose()?;
+    let emit_object = has_flag(rest, "--emit-object");
+    if target.is_some() && !emit_object {
+        return Err(CliError::Message(
+            "Cross-target executables are not supported by this build yet: the native link step needs a Lagom runtime built for the target.\n\nUse `lagom build <file> --target <triple> --emit-object -o <file>.o` to emit the target's object file (23.1's codegen stage)."
+                .to_string(),
+        ));
+    }
 
-    // `-o out` wins; otherwise the binary lands next to the invocation dir.
+    // `-o out` wins; otherwise the binary (or object) lands next to the
+    // invocation dir.
     let out: PathBuf = match rest.iter().position(|a| a == "-o") {
         Some(i) => rest
             .get(i + 1)
             .map(PathBuf::from)
             .ok_or_else(|| CliError::Message("`-o` needs a path".to_string()))?,
-        None => PathBuf::from(if cfg!(windows) {
+        None => PathBuf::from(if emit_object {
+            format!("{}.o", req.stem)
+        } else if cfg!(windows) {
             format!("{}.exe", req.stem)
         } else {
             req.stem
         }),
     };
 
-    let exe =
-        lagom_driver::build_native(&req.src, &out, req.dev, !req.want_pdb)
-            .map_err(|e| render_failure(&req.path, &req.src, &e))?;
+    if emit_object {
+        let compiled = lagom_driver::compile_object_target(
+            &req.src,
+            req.dev,
+            !req.want_pdb,
+            target.as_deref(),
+        )
+        .map_err(|e| render_failure(&req.path, &req.src, &e))?;
+        if let Some(parent) = out.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| CliError::Message(format!("{}: {e}", parent.display())))?;
+            }
+        }
+        std::fs::write(&out, &compiled.object)
+            .map_err(|e| CliError::Message(format!("writing {}: {e}", out.display())))?;
+        println!(
+            "wrote {} ({})",
+            out.display(),
+            target
+                .map(|t| format!("{t} object"))
+                .unwrap_or_else(|| "host object".to_string())
+        );
+        return Ok(());
+    }
+
+    let exe = lagom_driver::build_native(&req.src, &out, req.dev, !req.want_pdb)
+        .map_err(|e| render_failure(&req.path, &req.src, &e))?;
     println!("built {}", exe.display());
     Ok(())
 }

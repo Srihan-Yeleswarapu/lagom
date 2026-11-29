@@ -93,7 +93,13 @@ fn verify_flags() -> &'static settings::Flags {
 /// PDB generation is controlled at the link step via the `/DEBUG:NONE` linker
 /// flag on Windows when `no_pdb = true`; the object backend leaves debug-info
 /// flags at their default on all platforms.
-pub fn compile(lir: &LirProgram, source: &str, dev: bool, _no_pdb: bool) -> Result<Vec<u8>, String> {
+pub fn compile(
+    lir: &LirProgram,
+    source: &str,
+    dev: bool,
+    _no_pdb: bool,
+    target: Option<&str>,
+) -> Result<Vec<u8>, String> {
     let mut sb = settings::builder();
     // Position-independent code: the object is linked by the platform linker
     // on every OS (ELF and Mach-O default to PIE, and the runtime rlib rustc
@@ -101,9 +107,20 @@ pub fn compile(lir: &LirProgram, source: &str, dev: bool, _no_pdb: bool) -> Resu
     // symbols are rejected on Linux/macOS without this.
     let _ = sb.set("is_pic", "true");
     let flags = settings::Flags::new(sb);
-    let isa_builder = cranelift_native::builder().map_err(|why| {
-        format!("this machine's architecture is not supported by the Cranelift backend: {why}")
-    })?;
+    let isa_builder = match target {
+        None => cranelift_native::builder().map_err(|why| {
+            format!("this machine's architecture is not supported by the Cranelift backend: {why}")
+        })?,
+        Some(triple) => {
+            let triple: target_lexicon::Triple = triple.parse().map_err(|e| {
+                format!("`{triple}` is not a target triple: {e}")
+            })?;
+            let name = triple.to_string();
+            cranelift::codegen::isa::lookup(triple).map_err(|e| {
+                format!("the Cranelift backend cannot target `{name}`: {e}")
+            })?
+        }
+    };
     let isa = isa_builder
         .finish(flags)
         .map_err(|e| format!("Cranelift ISA setup failed: {e}"))?;

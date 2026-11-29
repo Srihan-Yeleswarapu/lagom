@@ -33,10 +33,10 @@ fn lower(src: &str, dev: bool) -> LirProgram {
 
 fn assert_compiles(src: &str) {
     let lir = lower(src, true);
-    let object = compile(&lir, src, true, true).expect("dev object");
+    let object = compile(&lir, src, true, true, None).expect("dev object");
     assert!(!object.is_empty());
     let lir = lower(src, false);
-    let object = compile(&lir, src, false, true).expect("release object");
+    let object = compile(&lir, src, false, true, None).expect("release object");
     assert!(!object.is_empty());
 }
 

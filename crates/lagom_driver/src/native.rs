@@ -30,6 +30,18 @@ pub struct CompiledObject {
 /// level. The default for user-facing builds is `true`: do not produce a
 /// `.pdb` unless the caller passes `--pdb`.
 pub fn compile_object(src: &str, dev: bool, no_pdb: bool) -> Result<CompiledObject, FrontendError> {
+    compile_object_target(src, dev, no_pdb, None)
+}
+
+/// Compile to an object for a specific target triple (or the host when
+/// `target` is `None`). This is the cross-target codegen path; linking an
+/// executable still requires a runtime built for that target.
+pub fn compile_object_target(
+    src: &str,
+    dev: bool,
+    no_pdb: bool,
+    target: Option<&str>,
+) -> Result<CompiledObject, FrontendError> {
     let mut fe = frontend(src)?;
     // 26.5 / D-32: observability is a build mode, not a flag. The same pass
     // the interpreter runs is applied here before lowering, so a native dev
@@ -59,10 +71,11 @@ pub fn compile_object(src: &str, dev: bool, no_pdb: bool) -> Result<CompiledObje
     // LIR bakes 1-based line numbers into traps from the source text.
     lagom_lir::set_source(src);
     let lir = lagom_lir::lower(&fe.mir, dev);
-    let object = lagom_codegen::compile(&lir, src, dev, no_pdb).map_err(|e| FrontendError::Internal {
-        stage: "codegen",
-        message: e,
-    })?;
+    let object =
+        lagom_codegen::compile(&lir, src, dev, no_pdb, target).map_err(|e| FrontendError::Internal {
+            stage: "codegen",
+            message: e,
+        })?;
     Ok(CompiledObject {
         object,
         has_entry: fe.has_entry,

@@ -28,6 +28,7 @@ pub fn usage() -> String {
 commands:
   run [file] [--release]    compile and run a Lagom program (default: main.lagom)
   build [file] [-o out]     compile to a native executable
+                            (--target <triple> --emit-object for a target object)
   test [file]               run this file's `test` blocks (on the interpreter)
   check [file]              parse and check; show diagnostics (--json for editors)
   lsp                       the editor language server (stdio JSON-RPC: hover, goto-def, diagnostics)
