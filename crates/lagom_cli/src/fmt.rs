@@ -154,6 +154,17 @@ fn format_item(out: &mut String, item: &Item) {
     }
 }
 
+/// 9.6's transfer-mode prefix. The article agrees with the mode word
+/// (`an owned …`, `a borrowed …`), not with the type, which is why it is
+/// part of the mode rather than left to the type printer.
+fn param_mode_prefix(mode: lagom_ast::ParamMode) -> &'static str {
+    match mode {
+        lagom_ast::ParamMode::Owned => "an owned ",
+        lagom_ast::ParamMode::Borrowed => "a borrowed ",
+        lagom_ast::ParamMode::None => "",
+    }
+}
+
 fn format_body_without_receiver(out: &mut String, m: &FunctionDecl) {
     // Method bodies re-render from the receiver-first lowering (R-2): skip
     // the leading receiver param (`myself`), print any further clauses.
@@ -162,7 +173,8 @@ fn format_body_without_receiver(out: &mut String, m: &FunctionDecl) {
             out.push_str(&format!("{INDENT}{INDENT}takes {}\n", p.name.display()));
         } else {
             out.push_str(&format!(
-                "{INDENT}{INDENT}takes {} called {}\n",
+                "{INDENT}{INDENT}takes {}{} called {}\n",
+                param_mode_prefix(p.mode),
                 p.ty.display(),
                 p.name.display()
             ));
@@ -184,7 +196,8 @@ fn format_function(out: &mut String, f: &FunctionDecl) {
             out.push_str(&format!("{INDENT}takes {}\n", p.name.display()));
         } else {
             out.push_str(&format!(
-                "{INDENT}takes {} called {}\n",
+                "{INDENT}takes {}{} called {}\n",
+                param_mode_prefix(p.mode),
                 p.ty.display(),
                 p.name.display()
             ));
@@ -357,6 +370,11 @@ fn format_stmt_indented(out: &mut String, s: &Stmt, depth: usize) {
                 }
                 None => out.push_str("unsafe\n"),
             }
+            format_block(out, body, depth + 1);
+        }
+        // 9.6: the region head and its nested block.
+        Stmt::Within { body, .. } => {
+            out.push_str("within owning\n");
             format_block(out, body, depth + 1);
         }
         Stmt::ExprStmt { expr, .. } => {

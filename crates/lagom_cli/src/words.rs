@@ -28,7 +28,7 @@ declarations & statements
   can fail  attempt  and pass the problem on  if it fails  then  as
   test  check that  use  for  structure  has
   class  can  construction  a new  myself
-  unsafe  because  shared  guarded
+  unsafe  because  shared  guarded  within  owning  owned  borrowed
   extends  interface  does
   before last reference disappears
   start a task  keep going  wait for all tasks

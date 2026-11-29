@@ -124,6 +124,14 @@ pub enum Kw {
     Shared,
     /// `guarded` (14.4) — the head of a shared field's guard clause.
     Guarded,
+    /// `within` (9.6) — the ownership-region head.
+    Within,
+    /// `owning` (9.6) — the ownership region's tier word.
+    Owning,
+    /// `owned` (9.6) — an owning-tier parameter that takes the value.
+    Owned,
+    /// `borrowed` (9.6) — an owning-tier parameter that only loans it.
+    Borrowed,
 
     // expressions
     And,
@@ -635,6 +643,12 @@ const PHRASES: &[&[&str]] = &[
     // subject is always the built-in `lock`, parsed by name).
     &["shared"],
     &["guarded"],
+    // 9.6: ownership-region vocabulary. `owned`/`borrowed` are parameter
+    // modes, so they are reserved like every other clause word.
+    &["within"],
+    &["owning"],
+    &["owned"],
+    &["borrowed"],
     &["class"],
     &["can"],
     &["construction"],
@@ -775,6 +789,10 @@ fn phrase_kw(phrase: &[&str]) -> Kw {
         ["because"] => Because,
         ["shared"] => Shared,
         ["guarded"] => Guarded,
+        ["within"] => Within,
+        ["owning"] => Owning,
+        ["owned"] => Owned,
+        ["borrowed"] => Borrowed,
         ["structure"] => Structure,
         ["repeat"] => Repeat,
         ["increase"] => Increase,

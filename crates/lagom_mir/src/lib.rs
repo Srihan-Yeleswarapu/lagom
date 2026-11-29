@@ -1561,6 +1561,13 @@ impl FunctionLowerer {
                     self.stmt(s);
                 }
             }
+            // 9.6: the ownership tier is transparent at runtime — tiers
+            // change annotations and cost, never results (9.1).
+            lagom_hir::HirStmtKind::Within { body } => {
+                for s in body {
+                    self.stmt(s);
+                }
+            }
             // 14.3 channels: send is a statement (queues a copy); receive in
             // statement position discards the value.
             lagom_hir::HirStmtKind::SendToChannel { value, channel } => {
@@ -2499,6 +2506,7 @@ fn collect_free_stmt(kind: &lagom_hir::HirStmtKind, bound: &[String], out: &mut 
         // enclosing body's, so a lambda capturing through an `unsafe` region
         // sees them.
         S::Unsafe { body } => walk_stmts(body, bound, out),
+        S::Within { body } => walk_stmts(body, bound, out),
         S::RepeatWhile { cond, body } => {
             collect_free(&cond.kind, bound, out);
             walk_stmts(body, bound, out);

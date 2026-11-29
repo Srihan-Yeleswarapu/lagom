@@ -205,6 +205,13 @@ pub enum HirStmtKind {
     Unsafe {
         body: Vec<HirStmt>,
     },
+    /// `within owning` (9.6): the ownership region. The tier changes
+    /// annotations and runtime cost, never results (9.1), so the runtime node
+    /// is transparent — MIR emits its body inline — while the boundary stays
+    /// in HIR for a later borrow/drop elaboration to hang on.
+    Within {
+        body: Vec<HirStmt>,
+    },
 }
 
 /// A checked `when` pattern (7.12/7.15's pattern production).
@@ -570,6 +577,9 @@ impl<'t> Lowerer<'t> {
                 }
             }
             CheckedStmtKind::Unsafe { body } => HirStmtKind::Unsafe {
+                body: body.into_iter().map(|s| self.stmt(s)).collect(),
+            },
+            CheckedStmtKind::Within { body } => HirStmtKind::Within {
                 body: body.into_iter().map(|s| self.stmt(s)).collect(),
             },
             CheckedStmtKind::Stop => HirStmtKind::Stop,

@@ -33,6 +33,30 @@ pub fn lookup(code: &str) -> Option<String> {
             "has shared count of type number guarded by a lock",
             "Shared fields and guards (14.4)",
         ),
+        "E0404" => (
+            "This value was given away.",
+            "An `owned` parameter takes the value from the caller: after the call, the callee owns it. Using it again would read something that is no longer yours. Make a copy before the call, or pass the copy; if the later use is the point, change the parameter to `borrowed`.",
+            "make copy equal to value",
+            "Ownership and borrowing (9.6)",
+        ),
+        "E0405" => (
+            "A borrowed value cannot be given back.",
+            "A borrow is a loan for the call, not a gift: the caller still owns the value, and returning the loan would outlive the owner. Return an owned copy, or return a class reference, or take a continuation.",
+            "return an owned result instead of the borrowed parameter",
+            "Ownership and borrowing (9.6)",
+        ),
+        "E0406" => (
+            "This function uses ownership modes — call it inside `within owning`.",
+            "`owned` and `borrowed` mark how a value transfers during the call (9.6). That discipline is only in force inside `within owning`, so a call outside the region cannot be checked.",
+            "within owning",
+            "Ownership and borrowing (9.6)",
+        ),
+        "E0407" => (
+            "M3 understands `within owning`; arenas arrive at M4.",
+            "The ownership region is the expert tier's zero-cost region (9.6). Allocator-backed arenas (9.8) are a later layer; this build refuses the region rather than pretending the allocations inside go to one.",
+            "within owning",
+            "Ownership and borrowing (9.6)",
+        ),
         "E0330" => (
             "A name can only mean one thing.",
             "You made the same name twice. If you need a second value, pick a different name; if you want to change the value, make the first one `changing` and use `set`.",

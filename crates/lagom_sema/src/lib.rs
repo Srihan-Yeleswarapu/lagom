@@ -237,6 +237,11 @@ pub enum CheckedStmtKind {
     Unsafe {
         body: Vec<CheckedStmt>,
     },
+    /// `within owning` (9.6): the region where `owned`/`borrowed` calls are
+    /// legal. Its body is checked in a nested scope.
+    Within {
+        body: Vec<CheckedStmt>,
+    },
 }
 
 /// The checked form of one `when` pattern: types resolved against the
@@ -467,6 +472,8 @@ struct Binding {
     ty: Type,
     mutable: bool,
     span: Span,
+    /// 9.6: has this binding been given away to an `owned` parameter?
+    moved: bool,
 }
 
 struct Scope {
@@ -532,6 +539,13 @@ pub struct Checker<'a> {
     /// myself` inside `can` bodies — so the checker resolves them against
     /// this class's field table.
     current_method_class: Option<String>,
+    /// 9.6: depth of enclosing `within owning` regions. An owning-tier
+    /// function may only be called from inside one; 0 is the student tier.
+    in_owning: usize,
+    /// 9.6: callable name → its parameters' transfer modes. Kept beside the
+    /// signature (rather than in `Callable`) so the builtin table needs no
+    /// new field; only user functions and methods have entries.
+    param_modes: HashMap<String, Vec<ast::ParamMode>>,
     /// 10.5 calling-up: while checking `method <class> <name>`, a call whose
     /// receiver is `myself` and whose resolution lands on THIS method must
     /// skip to the base chain's declaration — `speak of myself` inside an
@@ -617,6 +631,8 @@ pub fn check(program: &Program, src: &str) -> CheckedProgram {
         attempt_depth: 0,
         in_deinit: false,
         current_method_class: None,
+        in_owning: 0,
+        param_modes: HashMap::new(),
         current_checked_name: None,
         construction_depth: 0,
         interfaces: HashMap::new(),
@@ -1019,6 +1035,10 @@ impl<'a> Checker<'a> {
                             );
                             // The copy joins the dispatch table (it was
                             // never registered under the interface's name).
+                            self.param_modes.insert(
+                                format!("method {cname} {mname}"),
+                                fd.params.iter().map(|p| p.mode).collect(),
+                            );
                             self.functions.insert(
                                 format!("method {cname} {mname}"),
                                 Callable {
@@ -1373,6 +1393,12 @@ impl<'a> Checker<'a> {
                 can_fail: f.can_fail,
                 origin: Origin::User,
             },
+        );
+        // 9.6: transfer modes ride with the signature (the runtime erases
+        // them — tiers differ in cost, not results).
+        self.param_modes.insert(
+            name.clone(),
+            f.params.iter().map(|p| p.mode).collect(),
         );
         // The editor's goto-def/rename edge: a name used as a *function
         // value* (11.1's first-class form) resolves to this declaration.
@@ -2057,6 +2083,40 @@ impl<'a> Checker<'a> {
             self.declare(&p.name, p.ty.clone(), false, f.span);
         }
         let body = self.check_block_stmts(&f.body);
+        // 9.6/R-7: a borrow is a loan for the call, never a gift. The direct
+        // escape — `gives back <a borrowed parameter>` — is refused; the full
+        // escape analysis is the M4 INVESTIGATE item, and the workaround
+        // ladder (owned copy / ARC'd class / continuation) is documented.
+        let borrowed: Vec<String> = f
+            .params
+            .iter()
+            .filter(|p| p.mode == ast::ParamMode::Borrowed)
+            .map(|p| p.name.display())
+            .collect();
+        if !borrowed.is_empty() {
+            for stmt in &f.body.stmts {
+                if let ast::Stmt::GiveBack { value, span } = stmt {
+                    if let ast::Expr::Name { name, .. } = value {
+                        if borrowed.contains(&name.display()) {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "E0405",
+                                    "A borrowed value cannot be given back.",
+                                    *span,
+                                )
+                                .with_explanation(
+                                    "A borrow is a loan, not a gift: it lives only for the call. Returning it would let the caller keep a reference to a value whose owner may already be gone — the one lifetime rule Lagom keeps without lifetime syntax (9.6, R-7).",
+                                )
+                                .with_fix("return an owned copy, or return a class reference instead")
+                                .with_fix_why(
+                                    "an owned result (or an ARC'd class) carries its own lifetime, so nothing outlives the call's borrow",
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         if let Some(rt) = &ret {
             if !matches!(rt, Type::Error) && !body_gives_back(&f.body) {
                 self.diags.push(
@@ -2149,7 +2209,7 @@ impl<'a> Checker<'a> {
                 // The shadowing binding wins inside this scope.
                 scope
                     .bindings
-                    .insert(name.to_string(), Binding { ty, mutable, span });
+                    .insert(name.to_string(), Binding { ty, mutable, span, moved: false });
                 return;
             }
             self.diags.push(
@@ -2188,8 +2248,47 @@ impl<'a> Checker<'a> {
         }
         scope
             .bindings
-            .insert(name.to_string(), Binding { ty, mutable, span });
+            .insert(name.to_string(), Binding { ty, mutable, span, moved: false });
         scope.order.push(name.to_string());
+    }
+
+    /// 9.6's move rule, in the student-readable register: an `owned`
+    /// parameter takes the value from the caller, so the caller may not use
+    /// it again. The check is flow-insensitive in this slice (a move in one
+    /// branch marks the binding for the rest of the scope) — the conservative
+    /// reading, pending the M4 borrow-escape investigation (R-7).
+    fn moved_diagnostic(&self, name: &str, span: Span) -> Diagnostic {
+        Diagnostic::error(
+            "E0404",
+            format!("`{name}` was given away — it is no longer yours to use."),
+            span,
+        )
+        .with_explanation(
+            "An `owned` parameter takes the value from the caller: after the call, the value belongs to the callee. Using it again would read something you no longer own.",
+        )
+        .with_fix(format!(
+            "make a copy before the call (`make copy equal to {name}`), or pass the copy"
+        ))
+        .with_fix_why(
+            "the copy stays yours, so the owned call and the later use do not fight over one owner",
+        )
+        .with_note("If the later use is the point, pass a `borrowed` parameter instead of `owned`.")
+    }
+
+    /// Mark a caller binding as moved; `false` when it was already moved.
+    /// A name that is not a plain binding (a literal, a field read, a
+    /// temporary) needs no tracking and returns `true`.
+    fn mark_moved(&mut self, name: &str) -> bool {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(b) = scope.bindings.get_mut(name) {
+                if b.moved {
+                    return false;
+                }
+                b.moved = true;
+                return true;
+            }
+        }
+        true
     }
 
     fn lookup(&self, name: &str) -> Option<Binding> {
@@ -2201,6 +2300,7 @@ impl<'a> Checker<'a> {
                     ty: ty.clone(),
                     mutable: false,
                     span: Span::default(),
+                    moved: false,
                 });
             }
         }
@@ -2567,6 +2667,21 @@ impl<'a> Checker<'a> {
                 let checked = self.check_block_stmts(body);
                 CheckedStmt {
                     kind: CheckedStmtKind::Unsafe { body: checked },
+                    span: *span,
+                }
+            }
+            Stmt::Within { body, span } => {
+                // 9.6: the ownership tier is only an annotation regime — the
+                // runtime is unchanged (9.1) — but its **call sites** are
+                // restricted to the region, because that is where ownership
+                // discipline is in force. The body is a nested scope so its
+                // bindings stay local, exactly like `unsafe`.
+                let saved = self.in_owning;
+                self.in_owning += 1;
+                let checked = self.check_block_stmts(body);
+                self.in_owning = saved;
+                CheckedStmt {
+                    kind: CheckedStmtKind::Within { body: checked },
                     span: *span,
                 }
             }
@@ -3413,6 +3528,9 @@ impl<'a> Checker<'a> {
         }
         let base_binding = match self.lookup(&base_name) {
             Some(b) => {
+                if b.moved {
+                    self.diags.push(self.moved_diagnostic(&base_name, target.base.span));
+                }
                 // The editor's use→decl edge for mutation statements:
                 // `set`/`increase`/`decrease` reach the binding here, not
                 // through `check_name_expr`, so this edge otherwise never
@@ -4499,6 +4617,13 @@ impl<'a> Checker<'a> {
         let full = name.display();
         // 1. Whole-run binding (the common case: single word).
         if let Some(b) = self.lookup(&full) {
+            // 9.6: a moved binding is no longer the caller's. Flow-
+            // insensitive in this slice — a branch that did not take the
+            // move still reports — which is the conservative reading of
+            // "moves are destructive".
+            if b.moved {
+                self.diags.push(self.moved_diagnostic(&full, span));
+            }
             self.node_types.insert(span, b.ty.clone());
             // The use→decl edge the editor's goto-def reads: this word run
             // (possibly multi-word, 7.0.3's headline case) resolves to the
@@ -5595,6 +5720,42 @@ impl<'a> Checker<'a> {
                 }
                 checked.extend(checked_extra.iter().cloned());
                 let n = checked.len();
+                // 9.6: owning-tier transfer modes. A call with `owned` or
+                // `borrowed` parameters is legal only inside `within owning`
+                // — that is the region where ownership discipline applies.
+                // `owned` then moves each named argument.
+                if let Some(modes) = self.param_modes.get(&callee).cloned() {
+                    if modes.iter().any(|m| *m != ast::ParamMode::None) {
+                        if self.in_owning == 0 {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "E0406",
+                                    format!("`{callee}` uses ownership modes — call it inside `within owning`."),
+                                    call.callee.span,
+                                )
+                                .with_explanation(
+                                    "`owned` and `borrowed` are the expert tier's marks (9.6): they tell the checker who owns each value during the call. Ownership discipline is only in force inside a `within owning` region, so calling such a function outside one cannot be checked.",
+                                )
+                                .with_fix("wrap the call in `within owning`"),
+                                );
+                        } else {
+                            for (i, mode) in modes.iter().enumerate() {
+                                if *mode != ast::ParamMode::Owned || i >= args.len() {
+                                    continue;
+                                }
+                                if let ast::Expr::Name { name, span } = args[i] {
+                                    if name.display() == "myself" {
+                                        continue;
+                                    }
+                                    if !self.mark_moved(&name.display()) {
+                                        self.diags
+                                            .push(self.moved_diagnostic(&name.display(), *span));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let (ty, can_fail) = match callee.as_str() {
                     // ----- output/input (7.1, S-9) -----
                     "say" => {
@@ -7407,6 +7568,7 @@ fn s_stmt_span(s: &Stmt) -> Span {
         | Stmt::ExprStmt { span, .. }
         | Stmt::StartTask { span, .. }
         | Stmt::Unsafe { span, .. }
+        | Stmt::Within { span, .. }
         | Stmt::WaitForAllTasks { span } => *span,
         Stmt::Repeat(r) => *repeat_span(r),
     }
@@ -7432,6 +7594,8 @@ fn body_gives_back(block: &ast::Block) -> bool {
 fn stmt_gives_back(s: &ast::Stmt) -> bool {
     match s {
         ast::Stmt::GiveBack { .. } | ast::Stmt::FailWith { .. } => true,
+        // A region is a lexical wrapper: it returns when its body does.
+        ast::Stmt::Within { body, .. } => body_gives_back(body),
         // `attempt … if it fails then <block> otherwise <block>` (and the
         // `as name` tail) covers every path when both sides do: the failure
         // path and the success path are exhaustive by construction (13.1),

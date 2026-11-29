@@ -15,8 +15,8 @@
 use lagom_ast as ast;
 use lagom_ast::{
     Arg, AttemptTail, BinOp, Block, CallExpr, ClassDecl, Expr, FieldDecl, FunctionDecl, InterfaceDecl,
-    InterpPart, KindDecl, LambdaBody, Name, Param, Pattern, PatternLiteral, Prep, Program, Repeat,
-    Stmt, StructureDecl, Target, TestDecl, TypeExpr, UseDecl, VariantDecl,
+    InterpPart, KindDecl, LambdaBody, Name, Param, ParamMode, Pattern, PatternLiteral, Prep, Program,
+    Repeat, Stmt, StructureDecl, Target, TestDecl, TypeExpr, UseDecl, VariantDecl,
 };
 use lagom_diagnostics::{Diagnostic, Span};
 use lagom_lexer::{lex, Item, Kw, Tok};
@@ -564,6 +564,23 @@ impl<'src> Parser<'src> {
     /// name `correct answers`).
     fn takes_clause(&mut self) -> PResult<Param> {
         let start = self.peek().1;
+        // 9.6: the mode word sits between the article and the type —
+        // `takes an owned buffer called input`, `takes a borrowed text …`.
+        // The article is lookahead only; a plain `takes a number` still
+        // hands its article to the type parser.
+        let mode = match (self.peek_kw(), self.peek_at(1).0) {
+            (Some(Kw::A) | Some(Kw::An), Item::Kw(Kw::Owned)) => {
+                self.bump();
+                self.bump();
+                ParamMode::Owned
+            }
+            (Some(Kw::A) | Some(Kw::An), Item::Kw(Kw::Borrowed)) => {
+                self.bump();
+                self.bump();
+                ParamMode::Borrowed
+            }
+            _ => ParamMode::None,
+        };
         let ty = self.parse_type("After `takes`, write a type (like `a number`).")?;
         // filler `of` (7.8): only after a *complete atomic* type — exactly the
         // bounded backtrack point of R-14, and at M0 it needs no backtrack:
@@ -573,7 +590,7 @@ impl<'src> Parser<'src> {
         let name = self.parse_name("`takes` needs a name for this parameter")?;
         self.end_of_line("the `takes` clause")?;
         let span = start.to(name.span);
-        Ok(Param { name, ty, span })
+        Ok(Param { name, ty, mode, span })
     }
 
     /// `structure name ⏎ INDENT { has <name> of type <type> ⏎ } DEDENT` (7.11).
@@ -649,6 +666,7 @@ impl<'src> Parser<'src> {
                     let mut params = vec![Param {
                         name: Name { words: vec!["myself".to_string()], span: mname.span },
                         ty: TypeExpr::User(name.clone()),
+                        mode: ParamMode::None,
                         span: mname.span,
                     }];
                     let mut returns = None;
@@ -864,6 +882,7 @@ impl<'src> Parser<'src> {
                     params.push(Param {
                         name: Name { words: vec!["myself".to_string()], span: cstart },
                         ty: TypeExpr::User(name.clone()),
+                        mode: ParamMode::None,
                         span: cstart,
                     });
                     loop {
@@ -940,6 +959,7 @@ impl<'src> Parser<'src> {
                         params: vec![Param {
                             name: Name { words: vec!["myself".to_string()], span: dstart },
                             ty: TypeExpr::User(name.clone()),
+                            mode: ParamMode::None,
                             span: dstart,
                         }],
                         returns: None,
@@ -1009,6 +1029,7 @@ impl<'src> Parser<'src> {
                     params.push(Param {
                         name: Name { words: vec!["myself".to_string()], span: mname.span },
                         ty: TypeExpr::User(name.clone()),
+                        mode: ParamMode::None,
                         span: mname.span,
                     });
                     let mut returns = None;
@@ -1347,6 +1368,7 @@ impl<'src> Parser<'src> {
             Item::Kw(Kw::Attempt) => self.attempt_stmt().map(Some),
             Item::Kw(Kw::StartTask) => self.start_task_stmt().map(Some),
             Item::Kw(Kw::Unsafe) => self.unsafe_stmt().map(Some),
+            Item::Kw(Kw::Within) => self.within_stmt().map(Some),
             Item::Kw(Kw::WaitForAllTasks) => {
                 self.bump();
                 self.end_of_line("`wait for all tasks`")?;
@@ -1659,6 +1681,31 @@ impl<'src> Parser<'src> {
         let body = self.block("After `unsafe`, indent the region's body.")?;
         let span = start.to(body.span);
         Ok(Stmt::Unsafe { because, body, span })
+    }
+
+    /// `within owning` block (9.6). M3 ships the ownership region; arenas
+    /// (9.8) are M4, so `within arena …` gets its own teaching refusal here
+    /// rather than parsing as a mysterious name.
+    fn within_stmt(&mut self) -> PResult<Stmt> {
+        let start = self.expect_kw(Kw::Within, "the word `within`")?;
+        if self.eat_kw(Kw::Owning).is_none() {
+            let (_, span) = self.peek();
+            self.errors.push(
+                Diagnostic::error(
+                    "E0407",
+                    "M3 understands `within owning`; arenas arrive at M4.",
+                    span,
+                )
+                .with_explanation(
+                    "The ownership region (9.6) is the expert tier's zero-cost region: values have one owner and borrows are checked. Allocator-backed arenas (9.8) are a later layer, so this build refuses the region rather than pretending the allocations inside go to one.",
+                )
+                .with_fix("within owning"),
+            );
+            return Err(());
+        }
+        let body = self.block("After `within owning`, indent the region's body.")?;
+        let span = start.to(body.span);
+        Ok(Stmt::Within { body, span })
     }
 
     /// `attempt orexpr [tail]` — ONE production for statement and expression
@@ -3204,6 +3251,10 @@ fn kw_text(kw: Kw) -> &'static str {
         Because => "because",
         Shared => "shared",
         Guarded => "guarded",
+        Within => "within",
+        Owning => "owning",
+        Owned => "owned",
+        Borrowed => "borrowed",
         AChannelOf => "a channel of",
         Kind => "kind",
         Match => "match",

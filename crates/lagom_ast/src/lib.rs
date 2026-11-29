@@ -100,7 +100,20 @@ pub struct FunctionDecl {
 pub struct Param {
     pub name: Name,
     pub ty: TypeExpr,
+    /// 9.6: the owning-tier transfer mode. `None` is the student tier's
+    /// ordinary by-value/by-reference parameter; `Owned` takes the caller's
+    /// value (a move), `Borrowed` loans it for the call only.
+    pub mode: ParamMode,
     pub span: Span,
+}
+
+/// 9.6's `parammode`: `takes an owned buffer called input` /
+/// `takes a borrowed text called s`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamMode {
+    None,
+    Owned,
+    Borrowed,
 }
 
 /// `class counter … has … can … block` (10.2): fields plus methods. Methods
@@ -269,6 +282,14 @@ pub enum Stmt {
     /// no runtime representation: its body is the enclosing body.
     Unsafe {
         because: Option<String>,
+        body: Block,
+        span: Span,
+    },
+    /// `within owning` block (9.6): the region where ownership discipline
+    /// applies. Its body is an ordinary nested block; the tier changes
+    /// annotations and runtime cost, never results (9.1). Arenas (`within
+    /// arena <name>`) are M4 and are not part of this node yet.
+    Within {
         body: Block,
         span: Span,
     },

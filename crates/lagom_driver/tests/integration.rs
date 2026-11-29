@@ -596,6 +596,14 @@ fn unsafe_region_runs_and_keeps_its_reason() {
 // while tasks cannot overlap; the enforced shape is what this slice proves.
 // ---------------------------------------------------------------------------
 
+// 9.6: `within owning` is transparent at runtime (tiers change cost, not
+// results), so the documented owned-parameter shape runs natively too.
+#[test]
+fn owning_region_runs_natively() {
+    let src = "function measure\n    takes an owned text called s\n    returns a number\n    within owning\n        gives back size of s\n\nwithin owning\n    make greeting equal to \"hello\"\n    say measure greeting\n";
+    assert_says("owning_region", src, &["5"]);
+}
+
 #[test]
 fn shared_fields_are_touched_through_methods() {
     let src = "class tally\n    has shared count of type number guarded by a lock\n    can add one\n        returns a number\n        increase count of myself by 1\n        gives back count of myself\n\nmake t equal to a new tally with count 0\nsay add one of t\nsay add one of t\n";
