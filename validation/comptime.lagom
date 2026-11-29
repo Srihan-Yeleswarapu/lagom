@@ -8,5 +8,9 @@ at compile time
         gives back n * 3
 
     make limit equal to triple 14
+    make table equal to a list of 1, 2, 3
+    make ages equal to a map from "bo" to 30
 
 say limit
+say table at 1
+say ages at "bo"

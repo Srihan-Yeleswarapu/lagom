@@ -523,18 +523,7 @@ pub fn lower(program: CheckedProgram) -> HirProgram {
                 // The local (and its type) must exist in main's scope either
                 // way, because runtime code reads the name.
                 for (name, ty) in &exports {
-                    let value = HirExpr {
-                        kind: match ty {
-                            Type::Number | Type::NumericLit => HirExprKind::Int(0),
-                            Type::Decimal => HirExprKind::Float(0.0),
-                            Type::Text => HirExprKind::Text(String::new()),
-                            Type::Boolean => HirExprKind::Bool(false),
-                            // sema refuses every other export type (E0409).
-                            _ => HirExprKind::Int(0),
-                        },
-                        ty: ty.clone(),
-                        span,
-                    };
+                    let value = placeholder_expr(ty, span);
                     items.push(HirItem::Main(HirStmt {
                         kind: HirStmtKind::Bind {
                             mutable: false,
@@ -558,6 +547,27 @@ pub fn lower(program: CheckedProgram) -> HirProgram {
         }
     }
     HirProgram { items, deinits, iface_dispatch: program.iface_dispatch, foreign }
+}
+
+/// 16.2: a default value of `ty`, used to declare the runtime slot of a
+/// compile-time export. The driver replaces the value with the evaluated
+/// constant; the shape and type here only need to be valid MIR.
+fn placeholder_expr(ty: &Type, span: Span) -> HirExpr {
+    let kind = match ty {
+        Type::Number | Type::NumericLit => HirExprKind::Int(0),
+        Type::Decimal => HirExprKind::Float(0.0),
+        Type::Text => HirExprKind::Text(String::new()),
+        Type::Boolean => HirExprKind::Bool(false),
+        Type::List(_) => HirExprKind::List(Vec::new()),
+        Type::Map(_, _) => HirExprKind::Map(Vec::new()),
+        Type::Pair(a, b) => HirExprKind::Pair(
+            Box::new(placeholder_expr(a, span)),
+            Box::new(placeholder_expr(b, span)),
+        ),
+        // sema refuses every other export type (E0409).
+        _ => HirExprKind::Int(0),
+    };
+    HirExpr { kind, ty: ty.clone(), span }
 }
 
 /// Owned side tables from sema; the `Lowerer` borrows them.

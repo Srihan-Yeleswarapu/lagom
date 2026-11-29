@@ -65,7 +65,7 @@ pub fn lookup(code: &str) -> Option<String> {
         ),
         "E0409" => (
             "This compile-time value cannot leave its region yet.",
-            "Value-level comptime at M3 embeds number, decimal, text, and boolean constants into the program. Lists, maps, structs, and class instances are computed but not yet embeddable, so the region cannot export them. Keep the table inside the region, or export the scalars that describe it.",
+            "Value-level comptime embeds numbers, decimals, text, booleans, lists, maps, and pairs of those into the program. Structures, class instances, and closures carry shape or identity beyond the constant pool, so they cannot leave the region yet. Keep them inside the region, or export the values that describe them.",
             "at compile time\n    make limit equal to 100",
             "Compile-time evaluation (16.2)",
         ),

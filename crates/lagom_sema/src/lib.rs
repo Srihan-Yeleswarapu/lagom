@@ -1011,9 +1011,7 @@ impl<'a> Checker<'a> {
                                 // A numeric literal is a number at the value
                                 // level; export the concrete type.
                                 Type::NumericLit => exports.push((name.clone(), Type::Number)),
-                                Type::Number | Type::Decimal | Type::Text | Type::Boolean => {
-                                    exports.push((name.clone(), ty))
-                                }
+                                _ if embeddable(&ty) => exports.push((name.clone(), ty)),
                                 Type::Error => self.diags.push(
                                     Diagnostic::error(
                                         "E0411",
@@ -1031,13 +1029,13 @@ impl<'a> Checker<'a> {
                                     Diagnostic::error(
                                         "E0409",
                                         format!(
-                                            "`{name}` is {} — only a number, decimal, text, or boolean can leave an `at compile time` region in this build.",
+                                            "`{name}` is {} — a compile-time constant must be a number, decimal, text, boolean, list, map, or pair of those.",
                                             ty.display()
                                         ),
                                         checked.span,
                                     )
                                     .with_explanation(
-                                        "Value-level comptime at M3 embeds scalar constants; list and map tables need the constant-pool slice that follows. Keep the computed table inside the region for now, or export its scalars.",
+                                        "Value-level comptime embeds constants built from numbers, decimals, text, booleans, lists, maps, and pairs. Class instances, closures, and structures need the aggregate slice that follows; keep those inside the region for now.",
                                     )
                                     .with_fix("make limit equal to a computed number"),
                                 ),
@@ -7905,6 +7903,18 @@ fn unify_numeric(a: &Type, b: &Type) -> Option<Type> {
 fn option_holds(opt: &Type, v: &Type) -> bool {
     match opt {
         Type::Option(inner) => matches!(v, Type::Option(_) | Type::NothingLit) || **inner == *v,
+        _ => false,
+    }
+}
+
+/// 16.2: the constant shapes the M3 pool can embed. Class instances and
+/// closures are deliberately outside it (they carry identity/state).
+fn embeddable(t: &Type) -> bool {
+    match t {
+        Type::Number | Type::NumericLit | Type::Decimal | Type::Text | Type::Boolean => true,
+        Type::List(e) => embeddable(e),
+        Type::Map(k, v) => embeddable(k) && embeddable(v),
+        Type::Pair(a, b) => embeddable(a) && embeddable(b),
         _ => false,
     }
 }

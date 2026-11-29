@@ -112,16 +112,42 @@ fn a_compile_time_failure_fails_the_build() {
     assert!(!text.contains("should not run"), "{text}");
 }
 
-/// This slice's export surface is scalars; a list export is refused with a
-/// teaching diagnostic rather than silently recomputed.
+/// The constant pool carries lists and maps: the runtime reads the embedded
+/// aggregate by index/key without recomputing it.
 #[test]
-fn a_list_export_is_refused_for_now() {
-    let src = "at compile time\n  make table equal to a list of 1 and 2\n\nsay \"x\"\n";
+fn list_and_map_constants_are_embedded() {
+    let src = r#"at compile time
+  make table equal to a list of 1, 2, 3
+  make ages equal to a map from "bo" to 30
+
+say table at 1
+say ages at "bo"
+"#;
+    let path = write(src);
+    let (code, text) = lagom(&["run", path.to_str().unwrap()]);
+    let _ = fs::remove_file(&path);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(text.trim(), "2\n30", "{text}");
+}
+
+/// Structures are outside the constant pool; the refusal is coded and names
+/// the embeddable shapes.
+#[test]
+fn a_structure_export_is_refused() {
+    let src = r#"structure point
+  has x of type number
+  has y of type number
+
+at compile time
+  make p equal to a point with x 1 and y 2
+
+say "x"
+"#;
     let path = write(src);
     let (code, text) = lagom(&["check", path.to_str().unwrap()]);
     let _ = fs::remove_file(&path);
     assert_eq!(code, 1, "{text}");
-    assert!(text.contains("only a number, decimal, text, or boolean"), "{text}");
+    assert!(text.contains("list, map, or pair"), "{text}");
 }
 
 /// An inferred return from a function without `returns` is permissive in the
