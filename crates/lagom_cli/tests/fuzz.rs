@@ -1,0 +1,108 @@
+// Copyright (c) 2026 Srihan Yeleswarapu.
+// Source available under the Lagom License (LICENSE.md).
+
+//! `lagom fuzz` (26.3): deterministic stdin cases, a failing or hanging case
+//! reported with its input and a replay command, and a clean exit otherwise.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+fn lagom(args: &[&str]) -> (i32, String) {
+    let exe = env!("CARGO_BIN_EXE_lagom");
+    let out = Command::new(exe).args(args).output().expect("run lagom");
+    (
+        out.status.code().unwrap_or(-1),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .replace("\r\n", "\n"),
+    )
+}
+
+fn write(src: &str) -> PathBuf {
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    let path: PathBuf = std::env::temp_dir().join(format!(
+        "lagom_fuzz_{}_{}.lagom",
+        std::process::id(),
+        n
+    ));
+    fs::write(&path, src).expect("write program");
+    path
+}
+
+/// A program that never fails: the fuzzer reports no findings and exits 0.
+#[test]
+fn a_clean_program_reports_no_failures() {
+    let path = write("say \"hello\"\n");
+    let (code, text) = lagom(&["fuzz", path.to_str().unwrap(), "--runs", "2"]);
+    let _ = fs::remove_file(&path);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("no failures in 2 cases"), "{text}");
+}
+
+/// A panic is a finding: the report names the case, quotes the input, and
+/// gives a replay command for the same seed.
+#[test]
+fn a_panicking_case_is_reported_with_its_input() {
+    let path = write("say 1 divided by 0\n");
+    let (code, text) = lagom(&["fuzz", path.to_str().unwrap(), "--runs", "1"]);
+    let _ = fs::remove_file(&path);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("fuzz found a failure"), "{text}");
+    assert!(text.contains("case 0 of seed"), "{text}");
+    assert!(text.contains("exit status: 101"), "{text}");
+    assert!(text.contains("cannot divide by zero"), "{text}");
+    assert!(text.contains("replay this case:"), "{text}");
+    assert!(text.contains("--only 0"), "{text}");
+}
+
+/// A hang is reported as a timeout instead of blocking the fuzzer.
+#[test]
+fn a_hanging_case_times_out() {
+    let path = write("repeat while true\n    say \"spin\"\n");
+    let (code, text) = lagom(&[
+        "fuzz",
+        path.to_str().unwrap(),
+        "--only",
+        "0",
+        "--timeout-ms",
+        "100",
+    ]);
+    let _ = fs::remove_file(&path);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("timed out after"), "{text}");
+    assert!(text.contains("--only 0"), "{text}");
+}
+
+/// `--only` replays exactly the chosen case, not a prefix.
+#[test]
+fn only_selects_the_named_case() {
+    let path = write("say \"hello\"\n");
+    let (code, text) = lagom(&[
+        "fuzz",
+        path.to_str().unwrap(),
+        "--seed",
+        "7",
+        "--only",
+        "12",
+    ]);
+    let _ = fs::remove_file(&path);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("1 case"), "{text}");
+}
+
+/// Compile errors surface before any fuzz case runs.
+#[test]
+fn a_broken_program_fails_before_fuzzing() {
+    let path = write("say\n");
+    let (code, text) = lagom(&["fuzz", path.to_str().unwrap()]);
+    let _ = fs::remove_file(&path);
+    assert_eq!(code, 1, "{text}");
+    assert!(!text.contains("fuzzing"), "{text}");
+}
