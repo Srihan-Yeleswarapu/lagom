@@ -220,9 +220,13 @@ otherwise
             say "missing: {key}"
         otherwise if count is equal to 3 and parts at 0 is equal to "set"
           make key equal to parts at 1
-          make content equal to parts at 2
-          set data at (key) to content
-          say "set {key}"
+          if size of key is equal to 0
+            say "empty keys are not allowed"
+            set broken to true
+          otherwise
+            make content equal to parts at 2
+            set data at (key) to content
+            say "set {key}"
         otherwise
           say "unknown command: {command}"
           set broken to true

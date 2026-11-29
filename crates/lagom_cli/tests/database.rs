@@ -131,6 +131,22 @@ fn database_stores_and_reloads_an_empty_value() {
 }
 
 #[test]
+fn database_rejects_an_empty_key() {
+    for trace in [false, true] {
+        let (code, text, saved) = run_with("set \"\" 5\n", trace);
+        assert_eq!(code, 0, "{text}");
+        let visible = text.split("---- trace ----").next().unwrap().trim_end();
+        assert_eq!(
+            visible,
+            "loaded 2 rows\nempty keys are not allowed\nrolled back",
+            "trace={trace}"
+        );
+        // A broken run never writes, so the fixture's trailing newline stays.
+        assert_eq!(saved, "ana\t11\nbo\t12\n", "trace={trace}");
+    }
+}
+
+#[test]
 fn database_round_trips_tabs_and_newlines() {
     let script = "set note \"line1\\nline2\"\nset \"tab\\tkey\" 5\nget note\nget \"tab\\tkey\"\n";
     let (code, text, saved) = run_with(script, false);
