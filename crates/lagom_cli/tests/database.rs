@@ -64,12 +64,12 @@ rows:
   ana=11
   bo=12
 ana=11
-zed=nothing
+missing: zed
 set ana
 set cy
 deleted bo
 missing: zed
-bo=nothing
+missing: bo
 rows:
   ana=99
   cy=30
