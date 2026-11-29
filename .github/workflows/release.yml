@@ -177,6 +177,40 @@ jobs:
         # behavior rot.
         run: python scripts/check_demo.py
 
+  cross-execution:
+    name: cross execution (aarch64 Linux)
+    # The M3 matrix's execution proof: build the compiler on x86_64, cross
+    # build a static ARM64 Linux program, and run it under QEMU user-mode.
+    # This is the CI twin of the local Lima/QEMU check recorded in the
+    # roadmap; it needs no foreign hardware.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust with the ARM64 musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - name: Install QEMU user-mode
+        run: sudo apt-get update && sudo apt-get install -y qemu-user-static
+
+      - name: Build the compiler
+        run: cargo build --release -p lagom_cli
+
+      - name: Build and run an ARM64 Linux program
+        env:
+          LAGOM_TARGET_LINKER: rust-lld
+          LAGOM_TARGET_LINK_SELF_CONTAINED: "1"
+        run: |
+          printf 'say "cross hello"\n' > /tmp/cross.lagom
+          ./target/release/lagom build /tmp/cross.lagom \
+            --target aarch64-unknown-linux-musl -o /tmp/cross-linux
+          file /tmp/cross-linux
+          output="$(qemu-aarch64-static /tmp/cross-linux)"
+          echo "$output"
+          test "$output" = "cross hello"
+
   install-test:
     name: release-page install (${{ matrix.os }})
     # Play the user from the release page with nothing but the package: no
