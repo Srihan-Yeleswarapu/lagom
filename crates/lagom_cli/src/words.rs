@@ -33,6 +33,9 @@ declarations & statements
   before last reference disappears
   start a task  keep going  wait for all tasks
 
+C boundary (17.2)
+  from the C library  C library  C number  C decimal
+
 expressions
   and  or  not  is
   is equal to  is not equal to  is greater than  is less than

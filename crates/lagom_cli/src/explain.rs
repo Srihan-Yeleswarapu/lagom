@@ -57,6 +57,12 @@ pub fn lookup(code: &str) -> Option<String> {
             "within owning",
             "Ownership and borrowing (9.6)",
         ),
+        "E0408" => (
+            "A C function is called only inside `unsafe because …`.",
+            "A C call crosses the boundary where Lagom's guarantees stop: the C function may read raw memory, and its contract is the C library's. The `unsafe` region is where that risk is named and reviewed (18.1). Move the call into a region whose `because` says which library is being trusted and why.",
+            "unsafe because calling libc for the absolute value",
+            "The C boundary (17.2)",
+        ),
         "E0330" => (
             "A name can only mean one thing.",
             "You made the same name twice. If you need a second value, pick a different name; if you want to change the value, make the first one `changing` and use `set`.",

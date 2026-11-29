@@ -40,6 +40,14 @@ pub fn compile_object(src: &str, dev: bool, no_pdb: bool) -> Result<CompiledObje
             lagom_mir::LomConfig::RELEASE
         },
     );
+    // 17.2: the interpreter resolves C symbols at run time; the native
+    // backend's ABI lowering is a later slice. Refusing here is honest — a
+    // linked object with an unresolved external would be much worse.
+    if let Some(callee) = fe.mir.first_foreign_call() {
+        return Err(FrontendError::Tool(format!(
+            "`{callee}` is a C call; native FFI lowering lands in the ABI slice. Run this program with `lagom run` (the interpreter resolves the C symbol at run time)."
+        )));
+    }
     // LIR bakes 1-based line numbers into traps from the source text.
     lagom_lir::set_source(src);
     let lir = lagom_lir::lower(&fe.mir, dev);

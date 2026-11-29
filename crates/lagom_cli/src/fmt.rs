@@ -139,6 +139,30 @@ fn format_item(out: &mut String, item: &Item) {
             out.push_str(&format!("test \"{}\"\n", t.name));
             format_block(out, &t.body, 1);
         }
+        Item::CLibrary(c) => {
+            // 17.2: the fixed header, then each function's signature clauses.
+            out.push_str(&format!("from the C library \"{}\"\n", c.library));
+            for f in &c.functions {
+                out.push_str(&format!("{INDENT}function {}\n", f.name.display()));
+                if let Some(symbol) = &f.symbol {
+                    out.push_str(&format!(
+                        "{INDENT}{INDENT}is called \"{symbol}\"\n"
+                    ));
+                }
+                for p in &f.params {
+                    out.push_str(&format!(
+                        "{INDENT}{INDENT}takes {}{} called {}\n",
+                        param_mode_prefix(p.mode),
+                        p.ty.display(),
+                        p.name.display()
+                    ));
+                }
+                out.push_str(&format!(
+                    "{INDENT}{INDENT}returns {}\n",
+                    f.returns.display()
+                ));
+            }
+        }
         Item::Use(u) => match &u.imports {
             Some(names) => {
                 let list = names

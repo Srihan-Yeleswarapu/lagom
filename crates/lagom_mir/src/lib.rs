@@ -46,6 +46,44 @@ pub struct MirProgram {
     /// field lists with the backends' struct tables (a variant value is a
     /// struct value named by the variant).
     pub kinds: Vec<MirKind>,
+    /// 17.2: the foreign functions. A call whose callee names one of these is
+    /// a C call at execution time (the interpreter resolves the symbol; the
+    /// native backend refuses until its ABI lowering lands).
+    pub foreign: Vec<MirForeign>,
+}
+
+/// One foreign function (17.2) as MIR carries it.
+#[derive(Debug, Clone)]
+pub struct MirForeign {
+    pub name: String,
+    pub symbol: String,
+    pub library: String,
+    pub params: Vec<Type>,
+    pub ret: Type,
+}
+
+impl MirProgram {
+    /// The first foreign call in the program, if any — the native backend's
+    /// refusal names it so a `lagom build` failure is actionable.
+    pub fn first_foreign_call(&self) -> Option<String> {
+        let foreign: std::collections::HashSet<&str> =
+            self.foreign.iter().map(|f| f.name.as_str()).collect();
+        for item in &self.items {
+            let f = match item {
+                MirItem::Main(f) | MirItem::Function(f) | MirItem::Test(f) => f,
+            };
+            for block in &f.blocks {
+                for instr in &block.instrs {
+                    if let Instr::Call { callee, .. } = instr {
+                        if foreign.contains(callee.as_str()) {
+                            return Some(callee.clone());
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -451,6 +489,17 @@ pub fn lower(program: lagom_hir::HirProgram) -> MirProgram {
     let mut items: Vec<MirItem> = Vec::new();
     let deinits: Vec<(String, String)> = program.deinits.clone();
     let iface_dispatch = program.iface_dispatch.clone();
+    let foreign: Vec<MirForeign> = program
+        .foreign
+        .iter()
+        .map(|f| MirForeign {
+            name: f.name.clone(),
+            symbol: f.symbol.clone(),
+            library: f.library.clone(),
+            params: f.params.clone(),
+            ret: f.ret.clone(),
+        })
+        .collect();
     // Lambda lowering is a two-phase affair inside `lower`: every lowering
     // pass shares one `pending` queue so lambdas in lambdas also land.
     let mut pending: Vec<(lagom_hir::HirExprKind, Vec<(String, Type)>)> = Vec::new();
@@ -547,7 +596,7 @@ pub fn lower(program: lagom_hir::HirProgram) -> MirProgram {
             pending.extend(more);
         }
     }
-    MirProgram { items, structs, kinds, deinits, iface_dispatch }
+    MirProgram { items, structs, kinds, deinits, iface_dispatch, foreign }
 }
 
 /// The build-mode configuration — a compile-time choice, not a runtime

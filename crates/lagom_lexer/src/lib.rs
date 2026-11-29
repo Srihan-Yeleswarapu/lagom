@@ -132,6 +132,12 @@ pub enum Kw {
     Owned,
     /// `borrowed` (9.6) — an owning-tier parameter that only loans it.
     Borrowed,
+    /// `C number` (17.2) — the FFI integer type (`long long`).
+    CNumber,
+    /// `C decimal` (17.2) — the FFI floating type (`double`).
+    CDecimal,
+    /// `C library` (17.2) — the FFI declaration block's head.
+    CLibrary,
 
     // expressions
     And,
@@ -973,6 +979,32 @@ fn unsafe_because_head(src: &str) -> Option<(usize, usize, usize, usize)> {
     ))
 }
 
+/// The C type vocabulary is written with a capital `C` (17.2), which the
+/// identifier scanner deliberately refuses (words are lowercase). Recognize
+/// the fixed phrases before the unknown-character path so the FFI surface can
+/// spell `C number`, `C decimal`, and `from the C library` without teaching
+/// ordinary names to start with a capital.
+fn match_c_type(src: &str, at: usize) -> Option<(Kw, usize)> {
+    let rest = src.get(at..)?;
+    for (text, kw) in [
+        ("C library", Kw::CLibrary),
+        ("C number", Kw::CNumber),
+        ("C decimal", Kw::CDecimal),
+    ] {
+        if rest.starts_with(text) {
+            let end = at + text.len();
+            let boundary = src[end..]
+                .chars()
+                .next()
+                .map_or(true, |c| !(c.is_alphanumeric() || c == '_'));
+            if boundary {
+                return Some((kw, text.len()));
+            }
+        }
+    }
+    None
+}
+
 fn scan_line(line: &LogicalLine) -> (Vec<(Item, Span)>, Vec<Diagnostic>) {
     let mut sc = LineScan {
         items: Vec::new(),
@@ -1037,6 +1069,13 @@ fn scan_line(line: &LogicalLine) -> (Vec<(Item, Span)>, Vec<Diagnostic>) {
             b if b.is_ascii_digit() => scan_number(src, &mut pos, &mut sc),
             b if is_word_start(b) => scan_words(src, &mut pos, &mut sc),
             _ => {
+                if b == b'C' {
+                    if let Some((kw, len)) = match_c_type(src, pos) {
+                        sc.push_kw(kw, pos, pos + len);
+                        pos += len;
+                        continue;
+                    }
+                }
                 let ch = src[pos..].chars().next().unwrap();
                 let end = pos + ch.len_utf8();
                 let next = src[end..].chars().next();

@@ -100,6 +100,12 @@ pub enum CheckedItem {
         /// the class declares `before last reference disappears`.
         deinit: Option<CheckedFunction>,
     },
+    /// 17.2: a `from the C library` block. The functions are signatures, not
+    /// bodies; both backends need the library + symbol mapping.
+    Foreign {
+        library: String,
+        functions: Vec<CheckedForeign>,
+    },
     /// `kind` (7.12) — carried to HIR as the variant table.
     Kind(CheckedKind),
     Test(CheckedFunction),
@@ -129,6 +135,18 @@ pub struct CheckedFunction {
 pub struct CheckedParam {
     pub name: String,
     pub ty: Type,
+    pub span: Span,
+}
+
+/// One checked C function (17.2): its Lagom display name, the C symbol the
+/// runtime resolves, the library it came from, and its C-typed signature.
+#[derive(Debug, Clone)]
+pub struct CheckedForeign {
+    pub name: String,
+    pub symbol: String,
+    pub library: String,
+    pub params: Vec<Type>,
+    pub ret: Type,
     pub span: Span,
 }
 
@@ -362,6 +380,12 @@ pub enum Type {
     /// every occurrence in one function body is the same type (12.1's
     /// per-call-site unification).
     Anything,
+    /// C `long long` (17.2): the FFI integer. Distinct from `number` so the
+    /// safe language cannot silently mix a C value into arithmetic; it is
+    /// created and consumed at the `unsafe` C boundary.
+    CNumber,
+    /// C `double` (17.2).
+    CDecimal,
     /// A value whose type satisfies an interface — the constrained type
     /// parameter (12.3: `some type that does comparable`) or the existential
     /// reading (`anything that does drawable`). The name is the interface.
@@ -397,6 +421,8 @@ impl Type {
             Type::NumericLit => "number".into(),
             Type::NothingLit => "nothing".into(),
             Type::Anything => "anything".into(),
+            Type::CNumber => "C number".into(),
+            Type::CDecimal => "C decimal".into(),
             Type::Iface(i) => format!("anything that does {i}"),
             Type::Error => "an unknown type (because of an earlier error)".into(),
         }
@@ -414,6 +440,8 @@ impl From<&TypeExpr> for Type {
             TypeExpr::Decimal => Type::Decimal,
             TypeExpr::Text => Type::Text,
             TypeExpr::Boolean => Type::Boolean,
+            TypeExpr::CNumber => Type::CNumber,
+            TypeExpr::CDecimal => Type::CDecimal,
             TypeExpr::List(e) => Type::List(Box::new(e.as_ref().into())),
             TypeExpr::Channel(e) => Type::Channel(Box::new(e.as_ref().into())),
             TypeExpr::Map(k, v) => {
@@ -546,6 +574,11 @@ pub struct Checker<'a> {
     /// signature (rather than in `Callable`) so the builtin table needs no
     /// new field; only user functions and methods have entries.
     param_modes: HashMap<String, Vec<ast::ParamMode>>,
+    /// 17.2: foreign display name → (library, C symbol). Calls are legal only
+    /// inside `unsafe` (the C boundary is exactly what the region is for).
+    foreign_sites: HashMap<String, (String, String)>,
+    /// 18.1: depth of enclosing `unsafe` regions — foreign calls gate on it.
+    in_unsafe: usize,
     /// 10.5 calling-up: while checking `method <class> <name>`, a call whose
     /// receiver is `myself` and whose resolution lands on THIS method must
     /// skip to the base chain's declaration — `speak of myself` inside an
@@ -633,6 +666,8 @@ pub fn check(program: &Program, src: &str) -> CheckedProgram {
         current_method_class: None,
         in_owning: 0,
         param_modes: HashMap::new(),
+        foreign_sites: HashMap::new(),
+        in_unsafe: 0,
         current_checked_name: None,
         construction_depth: 0,
         interfaces: HashMap::new(),
@@ -865,6 +900,10 @@ impl<'a> Checker<'a> {
         for item in &program.items {
             match item {
                 ast::Item::Function(f) => self.register_function_sig(f),
+                // 17.2: C declarations register as callables (so calls
+                // resolve) plus the symbol table the unsafe rule and the
+                // backend use.
+                ast::Item::CLibrary(c) => self.register_foreign(c),
                 ast::Item::Class(c) => {
                     // Methods are registered as the receiver-first functions
                     // they were parsed into (R-2) — `method <class> <name>`.
@@ -933,6 +972,33 @@ impl<'a> Checker<'a> {
                     span: u.span,
                 }),
                 ast::Item::Function(f) => items.push(CheckedItem::Function(self.check_function(f))),
+                // 17.2: the C block has no body to check; its signatures ride
+                // to HIR/MIR so calls lower to foreign calls.
+                ast::Item::CLibrary(c) => {
+                    let functions: Vec<CheckedForeign> = c
+                        .functions
+                        .iter()
+                        .map(|f| CheckedForeign {
+                            name: f.name.display(),
+                            symbol: f
+                                .symbol
+                                .clone()
+                                .unwrap_or_else(|| f.name.words.join("_")),
+                            library: c.library.clone(),
+                            params: f
+                                .params
+                                .iter()
+                                .map(|p| self.user_type((&p.ty).into()))
+                                .collect(),
+                            ret: self.user_type((&f.returns).into()),
+                            span: f.span,
+                        })
+                        .collect();
+                    items.push(CheckedItem::Foreign {
+                        library: c.library.clone(),
+                        functions,
+                    });
+                }
                 // 10.6: the interface itself produces no runtime item — its
                 // defaults ride on conforming classes (copied above).
                 ast::Item::Interface(_) => {}
@@ -1403,6 +1469,48 @@ impl<'a> Checker<'a> {
         // The editor's goto-def/rename edge: a name used as a *function
         // value* (11.1's first-class form) resolves to this declaration.
         self.function_spans.insert(name, f.name.span);
+    }
+
+    /// 17.2: register a `from the C library` block. The declared names join
+    /// the one callable namespace (a C name may not shadow a Lagom function),
+    /// and each keeps its library + C symbol for the runtime and the
+    /// `unsafe` gate.
+    fn register_foreign(&mut self, c: &ast::CLibraryDecl) {
+        for f in &c.functions {
+            let name = f.name.display();
+            if self.functions.contains_key(&name) {
+                self.diags.push(Diagnostic::error(
+                    "E0341",
+                    format!("There is already a function called `{name}`."),
+                    f.name.span,
+                ));
+                continue;
+            }
+            let params: Vec<Type> = f
+                .params
+                .iter()
+                .map(|p| self.user_type((&p.ty).into()))
+                .collect();
+            let ret = self.user_type((&f.returns).into());
+            self.functions.insert(
+                name.clone(),
+                Callable {
+                    params,
+                    ret,
+                    can_fail: false,
+                    origin: Origin::User,
+                },
+            );
+            self.foreign_sites.insert(
+                name,
+                (
+                    c.library.clone(),
+                    f.symbol
+                        .clone()
+                        .unwrap_or_else(|| f.name.words.join("_")),
+                ),
+            );
+        }
     }
 
     fn register_structure(&mut self, s: &ast::StructureDecl) {
@@ -2664,7 +2772,10 @@ impl<'a> Checker<'a> {
                 // The region is transparent to checking: its body is checked
                 // in a nested scope of the enclosing function, so bindings
                 // stay local and the region cannot smuggle names out.
+                let saved_unsafe = self.in_unsafe;
+                self.in_unsafe += 1;
                 let checked = self.check_block_stmts(body);
+                self.in_unsafe = saved_unsafe;
                 CheckedStmt {
                     kind: CheckedStmtKind::Unsafe { body: checked },
                     span: *span,
@@ -5720,6 +5831,27 @@ impl<'a> Checker<'a> {
                 }
                 checked.extend(checked_extra.iter().cloned());
                 let n = checked.len();
+                // 17.2/18.1: a C call is the unsafe boundary's reason for
+                // existing — it is legal only inside `unsafe because …`.
+                if self.foreign_sites.contains_key(&callee) && self.in_unsafe == 0 {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0408",
+                            format!("`{callee}` is a C function — call it inside `unsafe because …`."),
+                            call.callee.span,
+                        )
+                        .with_explanation(
+                            "A C call crosses the boundary where Lagom's guarantees stop: the C function may use raw memory, and its contract is the C library's. The `unsafe` region is where that risk is named and reviewed (18.1).",
+                        )
+                        .with_fix(format!(
+                            "unsafe because calling {}",
+                            self.foreign_sites
+                                .get(&callee)
+                                .map(|(lib, _)| lib.clone())
+                                .unwrap_or_else(|| "a C library".to_string())
+                        )),
+                    );
+                }
                 // 9.6: owning-tier transfer modes. A call with `owned` or
                 // `borrowed` parameters is legal only inside `within owning`
                 // — that is the region where ownership discipline applies.
@@ -7329,6 +7461,13 @@ impl<'a> Checker<'a> {
             // inferred from use) — every concrete value is assignable into
             // it, and the checker unifies per call site.
             (Type::Anything, _) => true,
+            // 17.2: a C integer/decimal boundary accepts the safe numeric
+            // literals and the corresponding safe value (the declaration
+            // says C's type; the call passes the value it describes).
+            (Type::CNumber, Type::Number) | (Type::CNumber, Type::NumericLit) => true,
+            (Type::CDecimal, Type::Decimal)
+            | (Type::CDecimal, Type::Number)
+            | (Type::CDecimal, Type::NumericLit) => true,
             // 10.5: a subclass IS-A base (single inheritance, copy-redirect
             // dispatch) — a `dog` may be passed where the base declares
             // `animal`. Constructors and field types still demand the exact

@@ -83,6 +83,15 @@ pub fn cmd_run(rest: &[String]) -> CliResult {
     }
     let req = BuildRequest::parse(rest)?;
 
+    // 17.2: a program that calls C runs on the interpreter backend for now —
+    // the native ABI lowering is its own slice, and executing the reference
+    // backend is better than refusing a program the language accepts.
+    if let Ok(fe) = lagom_driver::frontend(&req.src) {
+        if fe.mir.first_foreign_call().is_some() {
+            return cmd_run_interpreted(rest);
+        }
+    }
+
     let build = lagom_driver::NativeBuild::new(&req.stem).map_err(CliError::Tool)?;
     let compiled = lagom_driver::compile_object(&req.src, req.dev, !req.want_pdb)
         .map_err(|e| render_failure(&req.path, &req.src, &e))?;
@@ -105,6 +114,30 @@ pub fn cmd_run(rest: &[String]) -> CliResult {
         Some(c) if c != 0 => Err(CliError::Exit(c as u8)),
         _ => Ok(()),
     }
+}
+
+/// The 17.2 fallback: run on the interpreter without the trace timeline. The
+/// program's own output and exit status are the whole result, exactly as a
+/// native `lagom run` would report them.
+fn cmd_run_interpreted(rest: &[String]) -> CliResult {
+    let req = BuildRequest::parse(rest)?;
+    let path = req.path;
+    let src = req.src;
+    let fe = lagom_driver::frontend(&src).map_err(|e| render_failure(&path, &src, &e))?;
+    if !fe.has_entry {
+        nothing_to_run(&path, fe.test_count);
+        return Ok(());
+    }
+    let stdin = if lagom_driver::needs_input(&src) {
+        read_stdin_lines()
+    } else {
+        Vec::new()
+    };
+    let (host, outcome, _) = lagom_driver::run_fe(fe, &src, stdin, None);
+    for line in &host.stdout {
+        println!("{line}");
+    }
+    report_outcome(outcome)
 }
 
 /// The `--trace` path: the interpreter, with stdin only when the program

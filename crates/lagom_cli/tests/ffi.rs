@@ -1,0 +1,155 @@
+// Copyright (c) 2026 Srihan Yeleswarapu.
+// Source available under the Lagom License (LICENSE.md).
+
+//! The C boundary (17.2, the M3 FFI gate's front half): declarations parse and
+//! check, a call runs through the interpreter's dlopen/dlsym bridge, the
+//! `unsafe because` gate is enforced, the formatter preserves the block, and
+//! the native backend refuses rather than emitting an unresolved external.
+//! The SQLite case is the gate's real library; it is skipped only where the
+//! machine has no libsqlite3, and says so.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+fn lagom(args: &[&str]) -> (i32, String) {
+    let exe = env!("CARGO_BIN_EXE_lagom");
+    let out = Command::new(exe).args(args).output().expect("run lagom");
+    (
+        out.status.code().unwrap_or(-1),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .replace("\r\n", "\n"),
+    )
+}
+
+fn write(src: &str) -> PathBuf {
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    let path: PathBuf = std::env::temp_dir().join(format!(
+        "lagom_ffi_{}_{}.lagom",
+        std::process::id(),
+        n
+    ));
+    fs::write(&path, src).expect("write program");
+    path
+}
+
+const ABS: &str = r#"from the C library "libc"
+  function labs
+    takes a C number called n
+    returns a C number
+
+make n equal to 0 - 42
+
+unsafe because calling libc for the absolute value
+  say labs n
+"#;
+
+/// The gate's front half, on a C function every supported platform links: a
+/// real `labs(-42)` through the interpreter.
+#[test]
+fn a_c_call_returns_a_real_value() {
+    let path = write(ABS);
+    let (code, text) = lagom(&["run", path.to_str().unwrap()]);
+    let _ = fs::remove_file(&path);
+    assert_eq!(code, 0, "the C call must run:\n{text}");
+    assert!(text.contains("42"), "labs(-42) is 42:\n{text}");
+}
+
+/// The `unsafe because` gate applies to C calls: the same call outside a
+/// region is a coded error with a teaching page (E0408).
+#[test]
+fn a_c_call_outside_unsafe_is_refused() {
+    let src = r#"from the C library "libc"
+  function labs
+    takes a C number called n
+    returns a C number
+
+say labs 42
+"#;
+    let path = write(src);
+    let (code, text) = lagom(&["check", "--json", path.to_str().unwrap()]);
+    let _ = fs::remove_file(&path);
+    assert_eq!(code, 1, "the C call must not check:\n{text}");
+    assert!(text.contains("\"E0408\""), "the code is stable:\n{text}");
+    let (page_code, page) = lagom(&["explain", "E0408"]);
+    assert_eq!(page_code, 0, "{page}");
+    assert!(page.contains("C function"), "{page}");
+}
+
+/// The formatter preserves the 17.2 surface losslessly: header, optional C
+/// symbol, C-typed signature — and the output still checks.
+#[test]
+fn fmt_preserves_the_c_declaration() {
+    let path = write(ABS);
+    let (code, formatted) = lagom(&["fmt", path.to_str().unwrap()]);
+    assert_eq!(code, 0, "{formatted}");
+    assert!(
+        formatted.contains("from the C library \"libc\""),
+        "{formatted}"
+    );
+    assert!(formatted.contains("takes a C number called n"), "{formatted}");
+    assert!(formatted.contains("returns a C number"), "{formatted}");
+    let again = write(&formatted);
+    let (check_code, text) = lagom(&["check", again.to_str().unwrap()]);
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(&again);
+    assert_eq!(check_code, 0, "formatted output must check:\n{text}");
+}
+
+/// Native linking has no ABI lowering yet, and says so instead of building an
+/// object with an unresolved symbol.
+#[test]
+fn native_build_refuses_a_c_program_clearly() {
+    let path = write(ABS);
+    let out = std::env::temp_dir().join(format!(
+        "lagom_ffi_bin_{}_{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::SeqCst)
+    ));
+    let (code, text) = lagom(&[
+        "build",
+        path.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(&out);
+    assert_eq!(code, 1, "native FFI is not implemented yet:\n{text}");
+    assert!(text.contains("native FFI lowering"), "{text}");
+    assert!(!text.contains("compiler bug"), "{text}");
+}
+
+/// The gate's real library: SQLite's version number through libsqlite3. Not
+/// every machine installs it; the test reports the skip by name.
+#[test]
+fn sqlite_reports_its_version_through_libsqlite3() {
+    let src = r#"from the C library "libsqlite3"
+  function sqlite version
+    is called "sqlite3_libversion_number"
+    returns a C number
+
+unsafe because reading the SQLite library version
+  say sqlite version
+"#;
+    let path = write(src);
+    let (code, text) = lagom(&["run", path.to_str().unwrap()]);
+    let _ = fs::remove_file(&path);
+    if text.contains("could not find `sqlite3_libversion_number`") {
+        eprintln!("skipped: this machine has no libsqlite3");
+        return;
+    }
+    assert_eq!(code, 0, "the SQLite call must run:\n{text}");
+    let version: i64 = text
+        .lines()
+        .next()
+        .and_then(|l| l.trim().parse().ok())
+        .unwrap_or(-1);
+    assert!(version >= 3_000_000, "sqlite3_libversion_number:\n{text}");
+}

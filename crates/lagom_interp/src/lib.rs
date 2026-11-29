@@ -31,9 +31,11 @@ use lagom_sema::Type;
 use lagom_mir::{
     BinOp, BlockId, Conv, EventRing, FileOp, FormatPart, Instr, LocalId, LomConfig, LomEvent,
     NetOp,
-    MathOp, MirFunction, MirItem, MirProgram, Operand, Term, TextOp, UnOp, failure_report,
-    instrument,
+    MathOp, MirForeign, MirFunction, MirItem, MirProgram, Operand, Term, TextOp, UnOp,
+    failure_report, instrument,
 };
+
+mod ffi;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -335,6 +337,9 @@ pub struct Interp {
     entry_scope: Vec<(String, Type, String)>,
     /// 10.4 finalizers: class name → the `deinit <class>` function.
     deinits: HashMap<String, String>,
+    /// 17.2: foreign display name → its library/symbol/signature. Calls to
+    /// these names execute through `ffi` instead of `call_user`.
+    foreign: HashMap<String, MirForeign>,
     /// 12.3/10.6 body-side dispatch: interface name → (class → implementing
     /// callee). A call to `iface <I> <m>` looks up the receiver's runtime
     /// class here — the vtable for "the concrete type is not known".
@@ -408,6 +413,12 @@ impl Interp {
             entry_scope: Vec::new(),
             deinits,
             iface_dispatch,
+            foreign: prog
+                .foreign
+                .iter()
+                .cloned()
+                .map(|f| (f.name.clone(), f))
+                .collect(),
             id: NEXT_INTERP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             tasks: Vec::new(),
         }
@@ -821,6 +832,20 @@ impl Interp {
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
                     vals.push(self.read(a, locals));
+                }
+                // 17.2: a declared C function is a foreign call, not a lookup
+                // in this program's function table.
+                if let Some(sig) = self.foreign.get(callee).cloned() {
+                    return match ffi::call(&sig, &vals) {
+                        Ok(v) => {
+                            locals[dest.0] = v;
+                            Step::Continue
+                        }
+                        Err(msg) => {
+                            self.record_fail(&msg);
+                            route_fail(msg, pad)
+                        }
+                    };
                 }
                 match self.call_user(callee, vals, functions) {
                     CallResult::Done => {

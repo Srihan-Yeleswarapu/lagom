@@ -49,6 +49,19 @@ pub struct HirProgram {
     /// through from sema — both backends register them for body-side method
     /// calls on constrained parameters (the 10.6 vtable).
     pub iface_dispatch: Vec<(String, Vec<(String, String)>)>,
+    /// 17.2: foreign functions in declaration order. Calls resolve by the
+    /// display name; the library + C symbol are what the backend needs.
+    pub foreign: Vec<HirForeign>,
+}
+
+/// One C function declaration (17.2) as HIR carries it.
+#[derive(Debug, Clone)]
+pub struct HirForeign {
+    pub name: String,
+    pub symbol: String,
+    pub library: String,
+    pub params: Vec<Type>,
+    pub ret: Type,
 }
 
 #[derive(Debug, Clone)]
@@ -445,6 +458,7 @@ pub fn lower(program: CheckedProgram) -> HirProgram {
     };
     let mut items = Vec::new();
     let mut deinits: Vec<(String, String)> = Vec::new();
+    let mut foreign: Vec<HirForeign> = Vec::new();
     for item in program.items {
         match item {
             CheckedItem::Use { module, span } => items.push(HirItem::Use { module, span }),
@@ -473,11 +487,22 @@ pub fn lower(program: CheckedProgram) -> HirProgram {
                 }
             }
             CheckedItem::Test(t) => items.push(HirItem::Test(lx.function(t))),
+            CheckedItem::Foreign { library, functions } => {
+                for f in functions {
+                    foreign.push(HirForeign {
+                        name: f.name,
+                        symbol: f.symbol,
+                        library: library.clone(),
+                        params: f.params,
+                        ret: f.ret,
+                    });
+                }
+            }
             CheckedItem::Kind(k) => items.push(HirItem::Kind(HirKind { name: k.name, variants: k.variants })),
             CheckedItem::Stmt(s) => items.push(HirItem::Main(lx.stmt(s))),
         }
     }
-    HirProgram { items, deinits, iface_dispatch: program.iface_dispatch }
+    HirProgram { items, deinits, iface_dispatch: program.iface_dispatch, foreign }
 }
 
 /// Owned side tables from sema; the `Lowerer` borrows them.

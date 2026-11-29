@@ -14,9 +14,10 @@
 
 use lagom_ast as ast;
 use lagom_ast::{
-    Arg, AttemptTail, BinOp, Block, CallExpr, ClassDecl, Expr, FieldDecl, FunctionDecl, InterfaceDecl,
-    InterpPart, KindDecl, LambdaBody, Name, Param, ParamMode, Pattern, PatternLiteral, Prep, Program,
-    Repeat, Stmt, StructureDecl, Target, TestDecl, TypeExpr, UseDecl, VariantDecl,
+    Arg, AttemptTail, BinOp, Block, CLibraryDecl, CallExpr, ClassDecl, Expr, FieldDecl, ForeignFunction,
+    FunctionDecl, InterfaceDecl, InterpPart, KindDecl, LambdaBody, Name, Param, ParamMode, Pattern,
+    PatternLiteral, Prep, Program, Repeat, Stmt, StructureDecl, Target, TestDecl, TypeExpr, UseDecl,
+    VariantDecl,
 };
 use lagom_diagnostics::{Diagnostic, Span};
 use lagom_lexer::{lex, Item, Kw, Tok};
@@ -224,6 +225,11 @@ impl<'src> Parser<'src> {
                     Ok(u) => items.push(AstItem::Use(u)),
                     Err(()) => self.skip_to_line_end(),
                 },
+                // 17.2: `from the C library "name"` — the FFI block.
+                Item::Kw(Kw::From) => match self.c_library_decl() {
+                    Ok(c) => items.push(AstItem::CLibrary(c)),
+                    Err(()) => self.skip_decl(),
+                },
                 _ => match self.statement() {
                     Ok(Some(stmt)) => items.push(AstItem::Stmt(stmt)),
                     Ok(None) => {}
@@ -286,6 +292,14 @@ impl<'src> Parser<'src> {
             Some(Kw::Boolean) => {
                 self.bump();
                 self.parse_option_suffix(TypeExpr::Boolean)
+            }
+            Some(Kw::CNumber) => {
+                self.bump();
+                self.parse_option_suffix(TypeExpr::CNumber)
+            }
+            Some(Kw::CDecimal) => {
+                self.bump();
+                self.parse_option_suffix(TypeExpr::CDecimal)
             }
             Some(Kw::AListOf) => {
                 self.bump();
@@ -591,6 +605,233 @@ impl<'src> Parser<'src> {
         self.end_of_line("the `takes` clause")?;
         let span = start.to(name.span);
         Ok(Param { name, ty, mode, span })
+    }
+
+    /// `from the C library "name"` (17.2): an indented block of foreign
+    /// function declarations. The header is fixed English; only the library
+    /// name is a value.
+    fn c_library_decl(&mut self) -> PResult<CLibraryDecl> {
+        let start = self.expect_kw(Kw::From, "the word `from`")?;
+        let the = self.parse_name("`from` must be followed by `the C library`")?;
+        if the.display() != "the" {
+            self.errors.push(
+                Diagnostic::error(
+                    "E0201",
+                    "After `from`, write `the C library`.",
+                    the.span,
+                )
+                .with_explanation(
+                    "A C declaration reads `from the C library \"name\"`, then an indented block of `function` declarations (17.2).",
+                )
+                .with_fix("from the C library \"libsqlite3\""),
+            );
+            return Err(());
+        }
+        self.expect_kw(Kw::CLibrary, "the words `C library`")?;
+        let library = match self.peek().0 {
+            Item::Tok(Tok::Text(name)) => {
+                let name = name.clone();
+                self.bump();
+                name
+            }
+            _ => {
+                let (_, span) = self.peek();
+                self.errors.push(
+                    Diagnostic::error(
+                        "E0201",
+                        "After `C library`, write the library's name in quotes.",
+                        span,
+                    )
+                    .with_explanation(
+                        "The quoted name is the linker's library name — `\"libsqlite3\"` for SQLite (17.2).",
+                    )
+                    .with_fix("from the C library \"libsqlite3\""),
+                );
+                return Err(());
+            }
+        };
+        self.end_of_line("the `from the C library` header")?;
+        self.eat_newline_before_indent();
+        let Some(_) = self.eat_tok(&Tok::Indent) else {
+            let (_, span) = self.peek();
+            self.errors.push(Diagnostic::error(
+                "E0202",
+                "This C library needs its functions indented under the header.",
+                span,
+            ));
+            return Err(());
+        };
+        let mut functions = Vec::new();
+        loop {
+            if self.at_eof() {
+                break;
+            }
+            if self.at_dedent() {
+                self.bump();
+                break;
+            }
+            if self.at_newline() {
+                self.bump();
+                continue;
+            }
+            if self.peek_kw() == Some(Kw::Function) {
+                match self.foreign_function() {
+                    Ok(f) => functions.push(f),
+                    Err(()) => self.skip_to_line_end(),
+                }
+            } else {
+                let (_, span) = self.peek();
+                self.errors.push(Diagnostic::error(
+                    "E0201",
+                    "A C library block holds `function` declarations.",
+                    span,
+                ));
+                self.skip_to_line_end();
+            }
+        }
+        let end = functions.last().map(|f| f.span).unwrap_or(start);
+        Ok(CLibraryDecl {
+            library,
+            functions,
+            span: start.to(end),
+        })
+    }
+
+    /// One foreign function: `function sqlite3 libversion` + indented
+    /// `takes`/`returns` clauses. No body: the symbol is C's (17.2).
+    fn foreign_function(&mut self) -> PResult<ForeignFunction> {
+        let start = self.expect_kw(Kw::Function, "the word `function`")?;
+        // The C symbol is written as words and joined with underscores; C
+        // names may contain words that are Lagom keywords (`sqlite3
+        // libversion number`), so read the rest of the line as words rather
+        // than through the ordinary name production.
+        let name_span = self.peek().1;
+        let mut words: Vec<String> = Vec::new();
+        while !self.at_newline() && !self.at_eof() {
+            match self.peek().0 {
+                Item::Tok(Tok::WordRun(ws)) => {
+                    words.extend(ws.iter().cloned());
+                    self.bump();
+                }
+                Item::Kw(k) => {
+                    words.push(kw_text(*k).to_string());
+                    self.bump();
+                }
+                _ => break,
+            }
+        }
+        if words.is_empty() {
+            self.errors.push(Diagnostic::error(
+                "E0201",
+                "`function` must be followed by its C name.",
+                name_span,
+            ));
+            return Err(());
+        }
+        let name = Name {
+            words,
+            span: name_span,
+        };
+        self.end_of_line("the foreign function header")?;
+        self.eat_newline_before_indent();
+        let Some(_) = self.eat_tok(&Tok::Indent) else {
+            let (_, span) = self.peek();
+            self.errors.push(
+                Diagnostic::error(
+                    "E0202",
+                    "This C function needs its `takes`/`returns` clauses indented under the header.",
+                    span,
+                )
+                .with_note("a C function is a signature, not a body"),
+            );
+            return Err(());
+        };
+        let mut params = Vec::new();
+        let mut returns = None;
+        let mut symbol = None;
+        loop {
+            if self.at_eof() {
+                break;
+            }
+            if self.at_dedent() {
+                self.bump();
+                break;
+            }
+            if self.at_newline() {
+                self.bump();
+                continue;
+            }
+            match self.peek_kw() {
+                Some(Kw::Takes) => {
+                    self.bump();
+                    params.push(self.takes_clause()?);
+                }
+                // `is called "sqlite3_libversion_number"` — the C symbol when
+                // the Lagom name differs from the C name.
+                Some(Kw::Is) => {
+                    self.bump();
+                    self.expect_kw(Kw::Called, "the word `called`")?;
+                    match self.peek().0 {
+                        Item::Tok(Tok::Text(s)) => {
+                            symbol = Some(s.clone());
+                            self.bump();
+                        }
+                        _ => {
+                            let (_, span) = self.peek();
+                            self.errors.push(
+                                Diagnostic::error(
+                                    "E0201",
+                                    "After `is called`, write the C symbol in quotes.",
+                                    span,
+                                )
+                                .with_fix("is called \"sqlite3_libversion_number\""),
+                            );
+                        }
+                    }
+                    self.end_of_line("the `is called` clause")?;
+                }
+                Some(Kw::Returns) => {
+                    self.bump();
+                    let ty = self.parse_type("After `returns`, write a C type.")?;
+                    self.end_of_line("the `returns` clause")?;
+                    returns = Some(ty);
+                }
+                _ => {
+                    let (_, span) = self.peek();
+                    self.errors.push(
+                        Diagnostic::error(
+                            "E0201",
+                            "A C function has only `takes` and `returns` clauses.",
+                            span,
+                        )
+                        .with_note("the body lives in C, not in the declaration"),
+                    );
+                    self.skip_to_line_end();
+                }
+            }
+        }
+        let Some(returns) = returns else {
+            self.errors.push(
+                Diagnostic::error(
+                    "E0201",
+                    "A C function must say `returns`.",
+                    name.span,
+                )
+                .with_explanation(
+                    "C calls return values, never implicit failures (R-20.4); the declaration must name the returned C type.",
+                )
+                .with_fix("returns a C number"),
+            );
+            return Err(());
+        };
+        let end = params.last().map(|p| p.span).unwrap_or(name.span);
+        Ok(ForeignFunction {
+            name,
+            symbol,
+            params,
+            returns,
+            span: start.to(end),
+        })
     }
 
     /// `structure name ⏎ INDENT { has <name> of type <type> ⏎ } DEDENT` (7.11).
@@ -3255,6 +3496,9 @@ fn kw_text(kw: Kw) -> &'static str {
         Owning => "owning",
         Owned => "owned",
         Borrowed => "borrowed",
+        CNumber => "C number",
+        CDecimal => "C decimal",
+        CLibrary => "C library",
         AChannelOf => "a channel of",
         Kind => "kind",
         Match => "match",

@@ -353,6 +353,7 @@ dependencies = [
  "lagom_mir",
  "lagom_parser",
  "lagom_sema",
+ "libc",
 ]
 
 [[package]]

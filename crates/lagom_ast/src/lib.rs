@@ -33,7 +33,34 @@ pub enum Item {
     TypeAlias(TypeAliasDecl),
     Test(TestDecl),
     Use(UseDecl),
+    /// `from the C library "libsqlite3"` (17.2): foreign declarations.
+    CLibrary(CLibraryDecl),
     Stmt(Stmt),
+}
+
+/// A C-library declaration block (17.2): the library's linker name plus the
+/// functions the program may call. C calls return values, never implicit
+/// failures (R-20.4) — error translation belongs in the Lagom wrapper.
+#[derive(Debug)]
+pub struct CLibraryDecl {
+    pub library: String,
+    pub functions: Vec<ForeignFunction>,
+    pub span: Span,
+}
+
+/// One foreign function: its Lagom display name, its C symbol (the name words
+/// joined with underscores), and its C-typed signature.
+#[derive(Debug)]
+pub struct ForeignFunction {
+    pub name: Name,
+    /// The C symbol when it differs from the name words joined with
+    /// underscores (`is called "sqlite3_libversion_number"`). The name words
+    /// stay callable Lagom, so a C symbol ending in a keyword (`…number`) does
+    /// not make the function impossible to spell at a call site.
+    pub symbol: Option<String>,
+    pub params: Vec<Param>,
+    pub returns: TypeExpr,
+    pub span: Span,
 }
 
 /// `a type called score is a number` (8.4): a new name for an existing type.
@@ -546,6 +573,11 @@ pub enum TypeExpr {
     TypeParam {
         iface: Option<(String, Span)>,
     },
+    /// C `long long` (17.2) — the FFI integer type, usable only at the C
+    /// boundary (and inside `unsafe`).
+    CNumber,
+    /// C `double` (17.2).
+    CDecimal,
     /// Missing annotation (inferred).
     Inferred,
 }
@@ -568,6 +600,8 @@ impl TypeExpr {
             TypeExpr::TypeParam {
                 iface: Some((i, _)),
             } => format!("anything that does {i}"),
+            TypeExpr::CNumber => "a C number".into(),
+            TypeExpr::CDecimal => "a C decimal".into(),
             TypeExpr::Inferred => "inferred".into(),
         }
     }
