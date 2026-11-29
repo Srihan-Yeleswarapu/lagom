@@ -165,7 +165,7 @@ fn runtime_rlib() -> Result<(PathBuf, PathBuf), String> {
         Err(e) => {
             if snapshot_available {
                 if let Some((rlib, deps)) = snapshot_rlib() {
-                    if build_runtime_from_source(&rlib).is_ok() {
+                    if build_runtime_from_source(&rlib, None).is_ok() {
                         return Ok((rlib, deps));
                     }
                 }
@@ -203,6 +203,15 @@ fn runtime_rlib_target(target: Option<&str>) -> Result<(PathBuf, PathBuf), Strin
 fn cross_runtime_rlib(triple: &str) -> Result<(PathBuf, PathBuf), String> {
     let manifest = env!("CARGO_MANIFEST_DIR");
     let workspace = Path::new(manifest).join("../..");
+    // An installed binary has no source checkout to run cargo in; its
+    // bundled snapshot sources build the target runtime with plain rustc.
+    if !workspace.join("Cargo.toml").is_file() {
+        if let Some((rlib, deps)) = snapshot_rlib_for_target(triple) {
+            if build_runtime_from_source(&rlib, Some(triple)).is_ok() {
+                return Ok((rlib, deps));
+            }
+        }
+    }
     let target_root = workspace.join("target/lagom-rt");
     let rt_dir = target_root.join(triple).join(env!("LAGOM_RT_PROFILE"));
     let rlib = rt_dir.join("liblagom_rt.rlib");
@@ -337,6 +346,23 @@ fn snapshot_rlib() -> Option<(PathBuf, PathBuf)> {
     Some((out_dir.join("liblagom_rt.rlib"), out_dir.clone()))
 }
 
+/// The snapshot runtime for a cross target, keyed under `built/<triple>/` so
+/// it never shadows the host rlib. Used when an installed `lagom` has no
+/// source checkout to run cargo in.
+fn snapshot_rlib_for_target(triple: &str) -> Option<(PathBuf, PathBuf)> {
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let lib_dir = exe_dir.join("lib/lagom");
+    if !lib_dir.join("src").join("lagom_rt").is_dir() {
+        return None;
+    }
+    let out_dir = lib_dir
+        .join("built")
+        .join(triple)
+        .join(env!("LAGOM_RT_PROFILE"));
+    std::fs::create_dir_all(&out_dir).ok()?;
+    Some((out_dir.join("liblagom_rt.rlib"), out_dir.clone()))
+}
+
 /// Compile one snapshot crate into `out_dir`, naming every previously
 /// built chain crate with an explicit `--extern` (2018+ edition resolution
 /// requires it — `-L dependency` alone does not bind names).
@@ -345,8 +371,12 @@ fn compile_snapshot_crate(
     src_dir: &Path,
     out_dir: &Path,
     externs: &[(&str, &Path)],
+    target: Option<&str>,
 ) -> Result<(), ()> {
     let mut cmd = Command::new("rustc");
+    if let Some(triple) = target {
+        cmd.args(["--target", triple]);
+    }
     cmd.arg("--edition")
         .arg("2021")
         .args(["--crate-name", name])
@@ -369,14 +399,18 @@ fn compile_snapshot_crate(
 /// with plain rustc (no cargo), each crate compiled against the previous
 /// ones' outputs. `src_root/<crate>/lib.rs` are the sources; rlibs land in
 /// `out_dir`. Every crate in the runtime tree is dependency-free.
-fn build_snapshot_chain(src_root: &Path, out_dir: &Path) -> Result<(), ()> {
+fn build_snapshot_chain(
+    src_root: &Path,
+    out_dir: &Path,
+    target: Option<&str>,
+) -> Result<(), ()> {
     const CHAIN: [&str; 6] =
         ["lagom_diagnostics", "lagom_ast", "lagom_sema", "lagom_hir", "lagom_mir", "lagom_rt"];
     let mut built: Vec<(&str, PathBuf)> = Vec::new();
     for name in CHAIN {
         let externs: Vec<(&str, &Path)> =
             built.iter().map(|(n, p)| (*n, p.as_path())).collect();
-        compile_snapshot_crate(name, &src_root.join(name), out_dir, &externs)?;
+        compile_snapshot_crate(name, &src_root.join(name), out_dir, &externs, target)?;
         built.push((name, out_dir.join(format!("lib{name}.rlib"))));
     }
     Ok(())
@@ -385,16 +419,19 @@ fn build_snapshot_chain(src_root: &Path, out_dir: &Path) -> Result<(), ()> {
 /// Rebuild the runtime from the package's snapshot sources into the
 /// `built/<profile>/` directory and stamp it so later runs take the normal
 /// bundle path.
-fn build_runtime_from_source(rt_rlib: &Path) -> Result<(), ()> {
-    // `rt_rlib` = lib/lagom/built/<profile>/liblagom_rt.rlib, so the
-    // snapshot sources live two levels up: lib/lagom/src/.
+fn build_runtime_from_source(rt_rlib: &Path, target: Option<&str>) -> Result<(), ()> {
+    // `rt_rlib` lives under lib/lagom/built/...; find the `built` ancestor
+    // so both host (`built/<profile>`) and cross (`built/<triple>/<profile>`)
+    // layouts resolve to lib/lagom/src/.
     let out_dir = rt_rlib.parent().ok_or(())?;
-    let src_root = out_dir
+    let lib_dir = out_dir
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "built"))
+        .ok_or(())?
         .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.join("src").canonicalize().ok())
         .ok_or(())?;
-    build_snapshot_chain(&src_root, out_dir)?;
+    let src_root = lib_dir.join("src").canonicalize().map_err(|_| ())?;
+    build_snapshot_chain(&src_root, out_dir, target)?;
     if let Some(host) = local_rustc() {
         let _ = std::fs::write(out_dir.join(RUSTC_STAMP), host);
     }
@@ -471,7 +508,7 @@ mod tests {
                 .join(format!("../{name}/src/lib.rs"));
             std::fs::copy(&src, dir.join("lib.rs")).unwrap();
         }
-        build_snapshot_chain(&src_root, &out_dir).expect("snapshot chain builds");
+        build_snapshot_chain(&src_root, &out_dir, None).expect("snapshot chain builds");
         assert!(out_dir.join("liblagom_rt.rlib").exists());
 
         // The proof: link the production shim against the snapshot rlibs.
@@ -502,6 +539,52 @@ mod tests {
             "shim links against the snapshot chain: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The installed-package fallback for cross builds: the same snapshot
+    /// chain builds a target-specific runtime with plain rustc.
+    #[test]
+    fn snapshot_chain_builds_a_cross_target_runtime() {
+        let triple = "x86_64-apple-darwin";
+        let installed = Command::new("rustc")
+            .args(["--print", "target-libdir", "--target", triple])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !installed {
+            eprintln!("skipping: {triple} std is not installed");
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "lagom-snapshot-cross-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src_root = base.join("src");
+        let out_dir = base.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        for name in [
+            "lagom_diagnostics",
+            "lagom_ast",
+            "lagom_sema",
+            "lagom_hir",
+            "lagom_mir",
+            "lagom_rt",
+        ] {
+            let dir = src_root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let manifest = env!("CARGO_MANIFEST_DIR");
+            let src = Path::new(manifest).join(format!("../{name}/src/lib.rs"));
+            std::fs::copy(&src, dir.join("lib.rs")).unwrap();
+        }
+        build_snapshot_chain(&src_root, &out_dir, Some(triple)).expect("cross chain builds");
+        let rlib = out_dir.join("liblagom_rt.rlib");
+        assert!(rlib.exists(), "cross runtime rlib missing");
+        let bytes = std::fs::read(&rlib).unwrap();
+        assert!(bytes.starts_with(b"!<arch>\n"), "rlib is not an archive");
         let _ = std::fs::remove_dir_all(&base);
     }
 }
