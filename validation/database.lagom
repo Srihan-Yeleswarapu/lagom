@@ -53,6 +53,25 @@ otherwise
           make key equal to parts at 1
           make found equal to data at key
           say "{key}={found}"
+        otherwise if count is equal to 2 and parts at 0 is equal to "delete"
+          make key equal to parts at 1
+          # Rebuild without the key: the frozen map surface has no remove,
+          # and an O(n) rebuild is honest for this spike.
+          make changing fresh equal to a map from "" to ""
+          make changing found equal to false
+          repeat for each entry in data
+            match entry
+              when a pair of key here and content
+                if size of key here is greater than 0
+                  if key here is equal to key
+                    set found to true
+                  otherwise
+                    set fresh at (key here) to content
+          set data to fresh
+          if found
+            say "deleted {key}"
+          otherwise
+            say "missing: {key}"
         otherwise if count is equal to 3 and parts at 0 is equal to "set"
           make key equal to parts at 1
           make content equal to parts at 2
