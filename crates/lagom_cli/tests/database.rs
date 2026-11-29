@@ -178,6 +178,36 @@ fn database_accepts_crlf_inputs() {
 }
 
 #[test]
+fn database_rejects_an_unterminated_quote() {
+    for trace in [false, true] {
+        let (code, text, saved) = run_with("set note \"unterminated\n", trace);
+        assert_eq!(code, 0, "{text}");
+        let visible = text.split("---- trace ----").next().unwrap().trim_end();
+        assert_eq!(
+            visible,
+            "loaded 2 rows\nunterminated quote\nrolled back",
+            "trace={trace}"
+        );
+        assert_eq!(saved, "ana\t11\nbo\t12\n", "trace={trace}");
+    }
+}
+
+#[test]
+fn database_accepts_escaped_quotes_in_values() {
+    for trace in [false, true] {
+        let (code, text, saved) = run_with("set quote \"say \\\"hi\\\"\"\n", trace);
+        assert_eq!(code, 0, "{text}");
+        let visible = text.split("---- trace ----").next().unwrap().trim_end();
+        assert_eq!(visible, "loaded 2 rows\nset quote\nsaved", "trace={trace}");
+        assert_eq!(
+            saved,
+            "ana\t11\nbo\t12\nquote\tsay \"hi\"",
+            "trace={trace}"
+        );
+    }
+}
+
+#[test]
 fn database_round_trips_tabs_and_newlines() {
     let script = "set note \"line1\\nline2\"\nset \"tab\\tkey\" 5\nget note\nget \"tab\\tkey\"\n";
     let (code, text, saved) = run_with(script, false);

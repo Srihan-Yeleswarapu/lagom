@@ -16,6 +16,23 @@ use files
 # may contain spaces: `set "ana maria" "likes tea"`. Quotes are removed.
 # Backslash escapes are not interpreted; a token cannot contain a tab or a
 # newline, which the store's line format could not represent anyway.
+function balanced quotes
+  takes text called line
+  returns a boolean
+  make changing index equal to 0
+  make changing quoted equal to false
+  repeat while index is less than size of line
+    make ch equal to line at index
+    if ch is equal to "\\"
+      increase index by 1
+    otherwise if ch is equal to "\""
+      if quoted
+        set quoted to false
+      otherwise
+        set quoted to true
+    increase index by 1
+  gives back quoted is equal to false
+
 function command parts
   takes text called line
   returns a list of text
@@ -172,89 +189,93 @@ otherwise
     repeat for each command in commands
       make clean command equal to without carriage return of command
       if size of clean command is greater than 0
-        make parts equal to command parts of clean command
-        make count equal to size of parts
-        if count is equal to 1 and parts at 0 is equal to "begin"
-          if transacting
-            say "already in a transaction"
-          otherwise
-            set snapshot to data
-            set transacting to true
-            say "began"
-        otherwise if count is equal to 1 and parts at 0 is equal to "commit"
-          if transacting
-            set transacting to false
-            say "committed"
-          otherwise
-            say "no transaction"
-        otherwise if count is equal to 1 and parts at 0 is equal to "rollback"
-          if transacting
-            set data to snapshot
-            set transacting to false
-            say "rolled back"
-          otherwise
-            say "no transaction"
-        otherwise if count is equal to 1 and parts at 0 is equal to "count"
-          make total equal to (size of data) - 1
-          say "count: {total}"
-        otherwise if count is equal to 1 and parts at 0 is equal to "clear"
-          set data to a map from "" to ""
-          say "cleared"
-        otherwise if count is equal to 1 and parts at 0 is equal to "list"
-          say "rows:"
-          repeat for each entry in data
-            match entry
-              when a pair of key and content
-                if size of key is greater than 0
-                  say "  {key}={content}"
-        otherwise if count is equal to 2 and parts at 0 is equal to "get"
-          make key equal to parts at 1
-          if size of key is equal to 0
-            say "empty keys are not allowed"
-          otherwise
-            make changing present equal to false
-            repeat for each entry in data
-              match entry
-                when a pair of key here and content
-                  if key here is equal to key
-                    set present to true
-            if present
-              say "{key}={data at key}"
+        if balanced quotes of clean command
+          make parts equal to command parts of clean command
+          make count equal to size of parts
+          if count is equal to 1 and parts at 0 is equal to "begin"
+            if transacting
+              say "already in a transaction"
             otherwise
-              say "missing: {key}"
-        otherwise if count is equal to 2 and parts at 0 is equal to "delete"
-          make key equal to parts at 1
-          if size of key is equal to 0
-            say "empty keys are not allowed"
-          otherwise
-            # Rebuild without the key: the frozen map surface has no remove,
-            # and an O(n) rebuild is honest for this spike.
-            make changing fresh equal to a map from "" to ""
-            make changing found equal to false
+              set snapshot to data
+              set transacting to true
+              say "began"
+          otherwise if count is equal to 1 and parts at 0 is equal to "commit"
+            if transacting
+              set transacting to false
+              say "committed"
+            otherwise
+              say "no transaction"
+          otherwise if count is equal to 1 and parts at 0 is equal to "rollback"
+            if transacting
+              set data to snapshot
+              set transacting to false
+              say "rolled back"
+            otherwise
+              say "no transaction"
+          otherwise if count is equal to 1 and parts at 0 is equal to "count"
+            make total equal to (size of data) - 1
+            say "count: {total}"
+          otherwise if count is equal to 1 and parts at 0 is equal to "clear"
+            set data to a map from "" to ""
+            say "cleared"
+          otherwise if count is equal to 1 and parts at 0 is equal to "list"
+            say "rows:"
             repeat for each entry in data
               match entry
-                when a pair of key here and content
-                  if size of key here is greater than 0
+                when a pair of key and content
+                  if size of key is greater than 0
+                    say "  {key}={content}"
+          otherwise if count is equal to 2 and parts at 0 is equal to "get"
+            make key equal to parts at 1
+            if size of key is equal to 0
+              say "empty keys are not allowed"
+            otherwise
+              make changing present equal to false
+              repeat for each entry in data
+                match entry
+                  when a pair of key here and content
                     if key here is equal to key
-                      set found to true
-                    otherwise
-                      set fresh at (key here) to content
-            set data to fresh
-            if found
-              say "deleted {key}"
+                      set present to true
+              if present
+                say "{key}={data at key}"
+              otherwise
+                say "missing: {key}"
+          otherwise if count is equal to 2 and parts at 0 is equal to "delete"
+            make key equal to parts at 1
+            if size of key is equal to 0
+              say "empty keys are not allowed"
             otherwise
-              say "missing: {key}"
-        otherwise if count is equal to 3 and parts at 0 is equal to "set"
-          make key equal to parts at 1
-          if size of key is equal to 0
-            say "empty keys are not allowed"
-            set broken to true
+              # Rebuild without the key: the frozen map surface has no remove,
+              # and an O(n) rebuild is honest for this spike.
+              make changing fresh equal to a map from "" to ""
+              make changing found equal to false
+              repeat for each entry in data
+                match entry
+                  when a pair of key here and content
+                    if size of key here is greater than 0
+                      if key here is equal to key
+                        set found to true
+                      otherwise
+                        set fresh at (key here) to content
+              set data to fresh
+              if found
+                say "deleted {key}"
+              otherwise
+                say "missing: {key}"
+          otherwise if count is equal to 3 and parts at 0 is equal to "set"
+            make key equal to parts at 1
+            if size of key is equal to 0
+              say "empty keys are not allowed"
+              set broken to true
+            otherwise
+              make content equal to parts at 2
+              set data at (key) to content
+              say "set {key}"
           otherwise
-            make content equal to parts at 2
-            set data at (key) to content
-            say "set {key}"
+            say "unknown command: {clean command}"
+            set broken to true
         otherwise
-          say "unknown command: {clean command}"
+          say "unterminated quote"
           set broken to true
 
     # The script is all-or-nothing: an unknown command rolls the run back,
