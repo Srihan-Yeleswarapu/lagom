@@ -119,6 +119,11 @@ pub enum Kw {
     /// `because` (18.1) — the required justification word. A phrase-token so
     /// no name run can absorb it.
     Because,
+    /// `shared` (14.4) — a class field whose access is guarded for sharing
+    /// across tasks.
+    Shared,
+    /// `guarded` (14.4) — the head of a shared field's guard clause.
+    Guarded,
 
     // expressions
     And,
@@ -626,6 +631,10 @@ const PHRASES: &[&[&str]] = &[
     &["before", "last", "reference", "disappears"],
     &["unsafe"],
     &["because"],
+    // 14.4: the guarded-field vocabulary (a closed phrase set — the guard's
+    // subject is always the built-in `lock`, parsed by name).
+    &["shared"],
+    &["guarded"],
     &["class"],
     &["can"],
     &["construction"],
@@ -764,6 +773,8 @@ fn phrase_kw(phrase: &[&str]) -> Kw {
         ["before", "last", "reference", "disappears"] => BeforeLastReferenceDisappears,
         ["unsafe"] => Unsafe,
         ["because"] => Because,
+        ["shared"] => Shared,
+        ["guarded"] => Guarded,
         ["structure"] => Structure,
         ["repeat"] => Repeat,
         ["increase"] => Increase,

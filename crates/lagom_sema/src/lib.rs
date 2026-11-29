@@ -137,6 +137,11 @@ pub struct CheckedStructure {
     pub name: String,
     /// Fields in declaration order: (name, type, decl span).
     pub fields: Vec<(String, Type, Span)>,
+    /// 14.4: the `shared` field names. The field table itself is positional
+    /// and shared with structures; this list rides only in the checker (the
+    /// backends need no new field slot) and decides the method-only access
+    /// rule. Empty for every structure.
+    pub shared: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1061,6 +1066,7 @@ impl<'a> Checker<'a> {
                             )
                         })
                         .collect(),
+                    shared: Vec::new(),
                 })),
                 ast::Item::Kind(k) => {
                     let name = k.name.display();
@@ -1399,6 +1405,7 @@ impl<'a> Checker<'a> {
             CheckedStructure {
                 name: s.name.display(),
                 fields: fields.clone(),
+                shared: Vec::new(),
             },
         );
     }
@@ -1439,11 +1446,18 @@ impl<'a> Checker<'a> {
                 )
             })
             .collect();
+        let shared: Vec<String> = c
+            .fields
+            .iter()
+            .filter(|f| f.shared)
+            .map(|f| f.name.display())
+            .collect();
         self.classes.insert(
             name,
             CheckedStructure {
                 name: c.name.display(),
                 fields,
+                shared,
             },
         );
     }
@@ -1750,7 +1764,7 @@ impl<'a> Checker<'a> {
         // prefix (same names, same relative positions).
         let names: Vec<String> = self.classes.keys().cloned().collect();
         for cname in &names {
-            let inherited: Vec<(String, Type, Span)> = {
+            let (inherited, mut inherited_shared): (Vec<(String, Type, Span)>, Vec<String>) = {
                 let mut acc: Vec<(String, Type, Span)> = Vec::new();
                 let mut chain: Vec<String> = Vec::new();
                 let mut cur = cname.clone();
@@ -1767,12 +1781,17 @@ impl<'a> Checker<'a> {
                     }
                     hops += 1;
                 }
+                let mut shared: Vec<String> = Vec::new();
                 for base in chain.iter().rev() {
                     if let Some(fields) = self.classes.get(base) {
                         acc.extend(fields.fields.iter().cloned());
+                        shared.extend(fields.shared.iter().cloned());
                     }
                 }
-                acc
+                // 14.4: a subclass's methods hold the guard on inherited
+                // shared fields too, so the shared-name list merges with the
+                // table.
+                (acc, shared)
             };
             if !inherited.is_empty() {
                 if let Some(fields) = self.classes.get_mut(cname) {
@@ -1782,6 +1801,10 @@ impl<'a> Checker<'a> {
                     merged.retain(|(n, _, _)| !own.contains(n));
                     merged.extend(fields.fields.drain(..));
                     fields.fields = merged;
+                    let own_shared = fields.shared.clone();
+                    inherited_shared.retain(|n| !own_shared.contains(n));
+                    inherited_shared.extend(own_shared);
+                    fields.shared = inherited_shared;
                 }
             }
         }
@@ -3466,6 +3489,10 @@ impl<'a> Checker<'a> {
                     out.ty = match out.ty.clone() {
                         Type::Struct(sname) => {
                             let field_name = field.display();
+                            // 14.4: writing a shared field is a method-body
+                            // privilege too (`set`/`increase`/`decrease` all
+                            // reach this target walk).
+                            self.check_shared_field_access(&sname, &field_name, *span);
                             match self.struct_or_class_field(&sname, &field_name) {
                                 Some(t) => t,
                                 None => {
@@ -3506,6 +3533,67 @@ impl<'a> Checker<'a> {
         }
         let _ = what;
         out
+    }
+
+    /// 14.4/R-9: a `shared` field is guarded by its class's methods. The
+    /// guard is held for the whole method body, so a read or write from
+    /// outside one would bypass it — a compile error, not a runtime check.
+    /// `current_method_class` is set by `check_function` for every
+    /// receiver-first function (methods, constructions, the finalizer); a
+    /// subclass method may touch a base's shared field, which is why the
+    /// check walks the `extends` chain rather than demanding equality.
+    fn check_shared_field_access(&mut self, type_name: &str, field: &str, span: Span) {
+        let shared = self
+            .classes
+            .get(type_name)
+            .map_or(false, |c| c.shared.iter().any(|n| n == field));
+        if !shared {
+            return;
+        }
+        let allowed = self
+            .current_method_class
+            .as_deref()
+            .map_or(false, |c| self.class_is_or_extends(c, type_name));
+        if allowed {
+            return;
+        }
+        self.diags.push(
+            Diagnostic::error(
+                "E0402",
+                format!(
+                    "`{field}` is a shared field of `{type_name}` — only `{type_name}`'s own methods may touch it."
+                ),
+                span,
+            )
+            .with_explanation(
+                "A `shared` field is guarded by its class: entering a method acquires the guard and holds it for the whole body, which is what makes the field safe to share between tasks. Touching the field from outside a method would bypass that guard.",
+            )
+            .with_fix(format!(
+                "add a method to `{type_name}` that does this, and call the method"
+            ))
+            .with_fix_why(
+                "the method body is where the guard is held, so the field is never read or written outside its protection",
+            ),
+        );
+    }
+
+    /// Is `class` the named class or one of its descendants? Walks the
+    /// single-inheritance chain, bounded so an already-reported cycle cannot
+    /// hang the check.
+    fn class_is_or_extends(&self, class: &str, base: &str) -> bool {
+        let mut cur = Some(class);
+        let mut hops = 0usize;
+        while let Some(c) = cur {
+            if c == base {
+                return true;
+            }
+            if hops > self.class_base.len() {
+                break;
+            }
+            hops += 1;
+            cur = self.class_base.get(c).map(|(b, _)| b.as_str());
+        }
+        false
     }
 
     fn struct_field(&self, sname: &str, field: &str) -> Option<Type> {
@@ -6324,6 +6412,10 @@ impl<'a> Checker<'a> {
                 Type::Error
             }
         };
+        // 14.4: reading a shared field is a method-body privilege.
+        if let Type::Struct(sname) = &base.ty {
+            self.check_shared_field_access(sname, field, span);
+        }
         TypedExpr { expr: rebuilt, ty }
     }
 

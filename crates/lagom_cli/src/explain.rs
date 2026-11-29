@@ -21,6 +21,18 @@ pub fn lookup(code: &str) -> Option<String> {
             "unsafe because calling a C function that needs a raw buffer",
             "Unsafe regions (18.1)",
         ),
+        "E0402" => (
+            "This is a shared field — only its class's methods may touch it.",
+            "A `shared` field is guarded by its class: entering a method acquires the lock and holds it for the whole method body, which is what makes the field safe to share between tasks. A read or write from outside a method would bypass that guard, so the checker refuses it. Add a method that does the work, and call the method.",
+            "add a method to the class that touches the field, then call the method",
+            "Shared fields and guards (14.4)",
+        ),
+        "E0403" => (
+            "A `shared` field must say its guard.",
+            "A `shared` field is reached by several tasks, so the class must say what protects it: `has shared count of type number guarded by a lock`. The guard is acquired on method entry and held for the whole body; without it, the field would be shared with no protection. The reverse is also refused — an ordinary field has nothing to guard.",
+            "has shared count of type number guarded by a lock",
+            "Shared fields and guards (14.4)",
+        ),
         "E0330" => (
             "A name can only mean one thing.",
             "You made the same name twice. If you need a second value, pick a different name; if you want to change the value, make the first one `changing` and use `set`.",

@@ -159,6 +159,11 @@ pub struct StructureDecl {
 pub struct FieldDecl {
     pub name: Name,
     pub ty: TypeExpr,
+    /// 14.4: `has shared count of type number guarded by a lock` — the field
+    /// is protected for cross-task sharing, so only the class's own methods
+    /// may touch it (the guard is held for the whole method body). Always
+    /// accompanied by the guard clause; structures never carry it.
+    pub shared: bool,
     pub span: Span,
 }
 

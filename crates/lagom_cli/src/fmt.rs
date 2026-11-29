@@ -85,11 +85,21 @@ fn format_item(out: &mut String, item: &Item) {
             }
             out.push('\n');
             for field in &c.fields {
-                out.push_str(&format!(
-                    "{INDENT}has {} of type {}\n",
-                    field.name.display(),
-                    field.ty.display()
-                ));
+                if field.shared {
+                    // 14.4: the guard clause is mandatory on a shared field,
+                    // so the formatter always restores both halves.
+                    out.push_str(&format!(
+                        "{INDENT}has shared {} of type {} guarded by a lock\n",
+                        field.name.display(),
+                        field.ty.display()
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "{INDENT}has {} of type {}\n",
+                        field.name.display(),
+                        field.ty.display()
+                    ));
+                }
             }
             for (mname, m) in &c.methods {
                 out.push_str(&format!("{INDENT}can {}\n", mname.display()));

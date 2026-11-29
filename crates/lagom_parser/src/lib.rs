@@ -766,12 +766,76 @@ impl<'src> Parser<'src> {
                 Some(Kw::Has) => {
                     let fstart = self.peek().1;
                     self.bump();
+                    // 14.4: `has [shared] <name> of type <T> [guarded by a lock]`.
+                    // The two halves are a pair: a shared field without its
+                    // guard has no protection to promise, and a guard with no
+                    // shared field protects nothing. Both are refused here,
+                    // where the reader can point at the field line.
+                    let shared = self.eat_kw(Kw::Shared).is_some();
                     let fname = self.parse_name("`has` must be followed by the field's name")?;
                     self.expect_kw(Kw::OfType, "the words `of type`")?;
                     let ty = self.parse_type("After `of type`, write the field's type.")?;
                     let tspan = ty_span(&ty);
+                    let mut guarded = false;
+                    if self.eat_kw(Kw::Guarded).is_some() {
+                        self.expect_kw(Kw::By, "the word `by`")?;
+                        self.expect_kw(Kw::A, "the word `a`")?;
+                        let lock = self.parse_name("the word `lock`")?;
+                        if lock.display() != "lock" {
+                            self.errors.push(
+                                Diagnostic::error(
+                                    "E0403",
+                                    "The guard's subject is the built-in `lock`.",
+                                    lock.span,
+                                )
+                                .with_explanation(
+                                    "A `shared` field is protected by the built-in per-object lock: `guarded by a lock`. Lagom does not let a field name its own mutex type — one guard per shared object keeps the held-for-the-whole-body rule simple to state.",
+                                )
+                                .with_fix(format!("guarded by a lock")),
+                            );
+                        }
+                        guarded = true;
+                    }
                     self.end_of_line("the field line")?;
-                    fields.push(FieldDecl { name: fname, ty, span: fstart.to(tspan) });
+                    if shared && !guarded {
+                        self.errors.push(
+                            Diagnostic::error(
+                                "E0403",
+                                format!("`{}` is `shared` but does not say its guard.", fname.display()),
+                                fstart.to(tspan),
+                            )
+                            .with_explanation(
+                                "A `shared` field is touched by more than one task, so its class must say what protects it. The guard is what makes the sharing safe: entering a method acquires it, and it is held for the whole method body.",
+                            )
+                            .with_fix(format!(
+                                "has shared {} of type {} guarded by a lock",
+                                fname.display(),
+                                ty.display()
+                            ))
+                            .with_fix_why(
+                                "the guard clause names the lock that serializes every touch of the shared field",
+                            ),
+                        );
+                    }
+                    if guarded && !shared {
+                        self.errors.push(
+                            Diagnostic::error(
+                                "E0403",
+                                "`guarded by a lock` only belongs on a `shared` field.",
+                                fstart.to(tspan),
+                            )
+                            .with_explanation(
+                                "An ordinary field is owned by one object and never crosses a task boundary, so it has nothing to guard. Only a `shared` field is reached by several tasks at once.",
+                            )
+                            .with_fix(format!(
+                                "has {} of type {}",
+                                fname.display(),
+                                ty.display()
+                            ))
+                            .with_fix_why("without `shared` there is no cross-task access for the guard to serialize"),
+                        );
+                    }
+                    fields.push(FieldDecl { name: fname, ty, span: fstart.to(tspan), shared });
                 }
                 Some(Kw::Construction) => {
                     // 10.3: `construction` — a named constructor. The clause
@@ -1044,7 +1108,7 @@ impl<'src> Parser<'src> {
             let ty = self.parse_type("After `of type`, write the field's type.")?;
             let tspan = ty_span(&ty);
             self.end_of_line("the field line")?;
-            fields.push(FieldDecl { name: fname, ty, span: fstart.to(tspan) });
+            fields.push(FieldDecl { name: fname, ty, span: fstart.to(tspan), shared: false });
         }
         self.expect_tok(Tok::Dedent, "the end of this structure's field list (un-dent)")?;
         Ok(fields)
@@ -3138,6 +3202,8 @@ fn kw_text(kw: Kw) -> &'static str {
         KeepGoing => "keep going",
         Unsafe => "unsafe",
         Because => "because",
+        Shared => "shared",
+        Guarded => "guarded",
         AChannelOf => "a channel of",
         Kind => "kind",
         Match => "match",

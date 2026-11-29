@@ -590,6 +590,19 @@ fn unsafe_region_runs_and_keeps_its_reason() {
 }
 
 // ---------------------------------------------------------------------------
+// 14.4: shared fields + guard. The method is the unit of atomicity — entering
+// it holds the guard for the whole body — so a shared field is reachable only
+// from its class's own methods. The guard itself has no runtime work to do
+// while tasks cannot overlap; the enforced shape is what this slice proves.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn shared_fields_are_touched_through_methods() {
+    let src = "class tally\n    has shared count of type number guarded by a lock\n    can add one\n        returns a number\n        increase count of myself by 1\n        gives back count of myself\n\nmake t equal to a new tally with count 0\nsay add one of t\nsay add one of t\n";
+    assert_says("shared_tally", src, &["1", "2"]);
+}
+
+// ---------------------------------------------------------------------------
 // Invalid programs: student diagnostics, never a compiler crash
 // ---------------------------------------------------------------------------
 
@@ -640,6 +653,30 @@ fn invalid_programs_get_source_aware_diagnostics() {
         "E0354",
         "add",
     );
+}
+
+/// 14.4/R-9: a shared field is readable only inside its class's methods —
+/// outside, the guard would not be held, so the read is refused.
+#[test]
+fn shared_field_read_outside_a_method_is_refused() {
+    let src = "class tally\n    has shared count of type number guarded by a lock\n    can add one\n        increase count of myself by 1\n\nmake t equal to a new tally with count 0\nsay count of t\n";
+    expect_diagnostic(src, "E0402", "count of t");
+}
+
+/// The write path is the same rule: `set` outside a method must not reach a
+/// shared field (the guard would be bypassed exactly as for a read).
+#[test]
+fn shared_field_write_outside_a_method_is_refused() {
+    let src = "class tally\n    has shared count of type number guarded by a lock\n    can add one\n        increase count of myself by 1\n\nmake t equal to a new tally with count 0\nset count of t to 3\n";
+    expect_diagnostic(src, "E0402", "count of t");
+}
+
+/// The pair rule: `shared` without its guard says nothing protects the field,
+/// so the declaration is a parse error at the field line.
+#[test]
+fn shared_field_without_a_guard_is_refused() {
+    let src = "class tally\n    has shared count of type number\n    can add one\n        increase count of myself by 1\n";
+    expect_diagnostic(src, "E0403", "shared");
 }
 
 // ---------------------------------------------------------------------------
