@@ -108,6 +108,19 @@ fn database_counts_and_clears_rows() {
 }
 
 #[test]
+fn database_round_trips_tabs_and_newlines() {
+    let script = "set note \"line1\\nline2\"\nset \"tab\\tkey\" 5\nget note\nget \"tab\\tkey\"\n";
+    let (code, text, saved) = run_with(script, false);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("note=line1\nline2"), "{text}");
+    assert!(text.contains("tab\tkey=5"), "{text}");
+    assert_eq!(
+        saved,
+        "ana\t11\nbo\t12\nnote\tline1\\nline2\ntab\\tkey\t5"
+    );
+}
+
+#[test]
 fn database_interpreter_matches_native() {
     let (code, text, saved) = run(true);
     assert_eq!(code, 0, "{text}");

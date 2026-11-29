@@ -5,10 +5,10 @@
 # file supplies commands. It loads `database_store.txt`, applies
 # `database_script.txt`, prints each result, and writes the store back.
 #
-# The store is line-oriented: `key<TAB>value`. Keys and values are single
-# tokens in this spike (no quoting or spaces), which keeps the parser and
-# the persistence format honest about what the language gives us today.
-# Missing keys and malformed rows are reported, never crashed on.
+# The store is line-oriented: `key<TAB>value`. Keys and values may contain
+# spaces, tabs, newlines, and backslashes; those characters are escaped on
+# save and decoded on load. Missing keys and malformed rows are reported,
+# never crashed on.
 
 use files
 
@@ -25,7 +25,24 @@ function command parts
   make changing tokens equal to ""
   repeat while index is less than size of line
     make ch equal to line at index
-    if ch is equal to "\""
+    if ch is equal to "\\"
+      make following equal to index + 1
+      if following is less than size of line
+        make code equal to line at following
+        if code is equal to "n"
+          set token to "{token}\n"
+        otherwise if code is equal to "t"
+          set token to "{token}\t"
+        otherwise if code is equal to "\""
+          set token to "{token}\""
+        otherwise if code is equal to "\\"
+          set token to "{token}\\"
+        otherwise
+          set token to "{token}{code}"
+        increase index by 1
+      otherwise
+        set token to "{token}{ch}"
+    otherwise if ch is equal to "\""
       if quoted
         set quoted to false
       otherwise
@@ -36,7 +53,7 @@ function command parts
           if size of token is greater than 0
             make changing joined equal to token
             if size of tokens is greater than 0
-              set joined to "{tokens}\t{token}"
+              set joined to "{tokens}\r{token}"
             set tokens to joined
             set token to ""
         otherwise
@@ -47,9 +64,55 @@ function command parts
   if size of token is greater than 0
     make changing tail equal to token
     if size of tokens is greater than 0
-      set tail to "{tokens}\t{token}"
+      set tail to "{tokens}\r{token}"
     set tokens to tail
-  gives back split tokens and "\t"
+  gives back split tokens and "\r"
+
+# Persist arbitrary field text by escaping backslash, tab, and newline. The
+# store stays one row per line and one field per tab.
+function escaped field
+  takes text called raw
+  returns a text
+  make changing index equal to 0
+  make changing out equal to ""
+  repeat while index is less than size of raw
+    make ch equal to raw at index
+    if ch is equal to "\\"
+      set out to "{out}\\"
+    otherwise if ch is equal to "\t"
+      set out to "{out}\\t"
+    otherwise if ch is equal to "\n"
+      set out to "{out}\\n"
+    otherwise
+      set out to "{out}{ch}"
+    increase index by 1
+  gives back out
+
+# Reverse `escaped field`; an unknown escape keeps the escaped character.
+function unescaped field
+  takes text called raw
+  returns a text
+  make changing index equal to 0
+  make changing out equal to ""
+  repeat while index is less than size of raw
+    make ch equal to raw at index
+    if ch is equal to "\\"
+      make following equal to index + 1
+      if following is less than size of raw
+        make code equal to raw at following
+        if code is equal to "n"
+          set out to "{out}\n"
+        otherwise if code is equal to "t"
+          set out to "{out}\t"
+        otherwise
+          set out to "{out}{code}"
+        increase index by 1
+      otherwise
+        set out to "{out}{ch}"
+    otherwise
+      set out to "{out}{ch}"
+    increase index by 1
+  gives back out
 
 attempt open file "database_store.txt" if it fails then
   say "cannot open the database: {problem}"
@@ -63,8 +126,10 @@ otherwise
     if size of row is greater than 0
       make fields equal to split row and "\t"
       if size of fields is equal to 2
-        make key equal to fields at 0
-        make content equal to fields at 1
+        make raw key equal to fields at 0
+        make raw content equal to fields at 1
+        make key equal to unescaped field of raw key
+        make content equal to unescaped field of raw content
         if size of key is greater than 0
           set data at (key) to content
       otherwise
@@ -145,10 +210,12 @@ otherwise
         match entry
           when a pair of key and content
             if size of key is greater than 0
+              make safe key equal to escaped field of key
+              make safe content equal to escaped field of content
               if size of out is equal to 0
-                set out to "{key}\t{content}"
+                set out to "{safe key}\t{safe content}"
               otherwise
-                set out to "{out}\n{key}\t{content}"
+                set out to "{out}\n{safe key}\t{safe content}"
       attempt write file out at "database_store.txt" if it fails then
         say "cannot save the database: {problem}"
       otherwise
