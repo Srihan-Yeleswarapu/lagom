@@ -77,6 +77,7 @@ otherwise
   otherwise
     make script equal to result
     make commands equal to split script and "\n"
+    make changing broken equal to false
     repeat for each command in commands
       if size of command is greater than 0
         make parts equal to command parts of command
@@ -126,19 +127,23 @@ otherwise
           say "set {key}"
         otherwise
           say "unknown command: {command}"
+          set broken to true
 
-    # Persist once, after the whole script: a command that fails mid-script
-    # still leaves the store exactly as this run computed it.
-    make changing out equal to ""
-    repeat for each entry in data
-      match entry
-        when a pair of key and content
-          if size of key is greater than 0
-            if size of out is equal to 0
-              set out to "{key}\t{content}"
-            otherwise
-              set out to "{out}\n{key}\t{content}"
-    attempt write file out at "database_store.txt" if it fails then
-      say "cannot save the database: {problem}"
-    otherwise
-      say "saved"
+    # The script is all-or-nothing: an unknown command rolls the run back,
+    # leaving the store file exactly as it was.
+    if broken
+      say "rolled back"
+    if broken is equal to false
+      make changing out equal to ""
+      repeat for each entry in data
+        match entry
+          when a pair of key and content
+            if size of key is greater than 0
+              if size of out is equal to 0
+                set out to "{key}\t{content}"
+              otherwise
+                set out to "{out}\n{key}\t{content}"
+      attempt write file out at "database_store.txt" if it fails then
+        say "cannot save the database: {problem}"
+      otherwise
+        say "saved"

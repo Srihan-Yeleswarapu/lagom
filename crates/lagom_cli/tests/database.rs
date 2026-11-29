@@ -32,14 +32,16 @@ fn program() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../validation/database.lagom")
 }
 
+const SCRIPT: &str = "list\nget ana\nget zed\nset ana 99\nset cy 30\nset \"ana maria\" \"likes tea\"\nget \"ana maria\"\ndelete bo\ndelete zed\nget bo\nlist\n";
+
 fn run(trace: bool) -> (i32, String, String) {
+    run_with(SCRIPT, trace)
+}
+
+fn run_with(script: &str, trace: bool) -> (i32, String, String) {
     let dir = temp(if trace { "trace" } else { "native" });
     fs::write(dir.join("database_store.txt"), "ana\t11\nbo\t12\n").unwrap();
-    fs::write(
-        dir.join("database_script.txt"),
-        "list\nget ana\nget zed\nset ana 99\nset cy 30\nset \"ana maria\" \"likes tea\"\nget \"ana maria\"\ndelete bo\ndelete zed\nget bo\nlist\n",
-    )
-    .unwrap();
+    fs::write(dir.join("database_script.txt"), script).unwrap();
     let exe = env!("CARGO_BIN_EXE_lagom");
     let mut cmd = Command::new(exe);
     cmd.arg("run").arg(program());
@@ -85,6 +87,16 @@ fn database_native_persists_and_iterates_maps() {
     assert_eq!(code, 0, "{text}");
     assert_eq!(text, OUTPUT);
     assert_eq!(saved, "ana\t99\ncy\t30\nana maria\tlikes tea");
+}
+
+#[test]
+fn database_rolls_back_the_whole_script_on_an_unknown_command() {
+    let (code, text, saved) = run_with("set temp 1\nnonsense\n", false);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("unknown command: nonsense"), "{text}");
+    assert!(text.contains("rolled back"), "{text}");
+    assert!(!text.contains("saved"), "{text}");
+    assert_eq!(saved, "ana\t11\nbo\t12\n");
 }
 
 #[test]
