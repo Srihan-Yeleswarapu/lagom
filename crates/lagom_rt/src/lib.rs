@@ -244,6 +244,9 @@ pub fn format_value(v: &Value) -> String {
 /// The teaching-panic exit: the interpreter's exact `Trap::render` format.
 pub fn rt_panic_at(message: &str, line: i64) -> ! {
     eprintln!("panicked on line {line}: {message}");
+    // 26.5's LOM test covers *any* unhandled failure in a dev build — a trap
+    // is one, and its report names the values that led to it.
+    print_lom_report(message);
     std::process::exit(101);
 }
 
@@ -324,19 +327,39 @@ pub extern "C" fn rt_panic_from_fail(line: i64) -> ! {
 }
 
 /// The unhandled-failure exit at the program boundary (S-10: non-zero exit).
-/// Dev builds print the LOM report first (the ring is empty in release, so
-/// release output is the bare failure line — release identity by structure).
+/// Dev builds print the LOM report first; the channel is stderr — the same one
+/// the interpreter's `report_outcome` uses — so a failing program's stdout
+/// stays exactly what it printed (the differential contract compares stdout).
+/// Release builds have no probes and no source blob, so the ring is empty and
+/// the output is the bare failure line — release identity by structure.
 pub fn rt_unhandled_failure() -> i32 {
     let msg = FAIL_SLOT.with(|s| s.borrow_mut().take());
     let m = msg.unwrap_or_else(|| "internal: unhandled failure with no message.".to_string());
-    if ring_has_events() {
-        let report = failure_report(&borrow_ring(), "main", &borrow_source());
-        print!("{report}");
-        let _ = std::io::stdout().flush();
-    }
-    println!("the program failed: {m}");
-    let _ = std::io::stdout().flush();
+    eprintln!("the program failed: {m}");
+    print_lom_report(&m);
     1
+}
+
+/// Print the dev-build LOM report (§26.5) for a failure that ended the
+/// program. One renderer, one channel: the interpreter prints the same report
+/// to stderr through `report_outcome`, and this is its native counterpart.
+/// A failure event is recorded here only when the ring does not already carry
+/// one (a boundary failure records it at `rt_set_fail`; a trap does not).
+fn print_lom_report(message: &str) {
+    if !dev() {
+        return;
+    }
+    RING.with(|r| {
+        let mut ring = r.borrow_mut();
+        if !matches!(ring.events().last(), Some(LomEvent::Failure { .. })) {
+            ring.push(LomEvent::Failure { message: message.to_string() });
+        }
+        if ring.is_empty() {
+            return;
+        }
+        let report = failure_report(&ring, "main", &borrow_source());
+        eprintln!("{report}");
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1480,27 +1503,6 @@ thread_local! {
     /// Scratch accumulating the current entry event's args.
     static ENTRY_ARGS: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
     static ENTRY_FN: RefCell<String> = RefCell::new(String::new());
-}
-
-fn ring_has_events() -> bool {
-    RING.with(|r| !r.borrow().is_empty())
-}
-
-fn borrow_ring() -> EventRing {
-    // The renderer takes ownership-shaped access; clone the (small, bounded)
-    // ring out — the report is rendered once per process.
-    RING.with(|r| {
-        let ring = r.borrow();
-        clone_ring(&ring)
-    })
-}
-
-fn clone_ring(ring: &EventRing) -> EventRing {
-    let mut out = EventRing::new(256);
-    for e in ring.events() {
-        out.push(e.clone());
-    }
-    out
 }
 
 fn borrow_source() -> String {

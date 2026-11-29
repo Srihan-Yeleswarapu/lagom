@@ -27,7 +27,19 @@ pub struct CompiledObject {
 /// level. The default for user-facing builds is `true`: do not produce a
 /// `.pdb` unless the caller passes `--pdb`.
 pub fn compile_object(src: &str, dev: bool, no_pdb: bool) -> Result<CompiledObject, FrontendError> {
-    let fe = frontend(src)?;
+    let mut fe = frontend(src)?;
+    // 26.5 / D-32: observability is a build mode, not a flag. The same pass
+    // the interpreter runs is applied here before lowering, so a native dev
+    // build records provenance and failures; release strips every probe and
+    // stays silent (the release-identity invariant doc 08 owns).
+    lagom_mir::instrument(
+        &mut fe.mir,
+        if dev {
+            lagom_mir::LomConfig::DEV
+        } else {
+            lagom_mir::LomConfig::RELEASE
+        },
+    );
     // LIR bakes 1-based line numbers into traps from the source text.
     lagom_lir::set_source(src);
     let lir = lagom_lir::lower(&fe.mir, dev);

@@ -546,6 +546,38 @@ say xs at 5
 }
 
 // ---------------------------------------------------------------------------
+// The LOM failure report (26.5) on the native backend — D-32's M3 item:
+// provenance in native dev builds. Same renderer, same source, same stderr
+// channel as the interpreter; release carries no report at all.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn native_dev_build_reports_provenance_and_release_stays_silent() {
+    let src = "\nmake bottom equal to 0\nmake xs equal to a list of 1\nsay xs at 5\n";
+    let dev = build_exe("lom_native_dev", src, true, true);
+    let (code, stdout, stderr) = run(&dev, "", &[]);
+    assert_ne!(code, 0, "the trap must exit non-zero");
+    assert_eq!(stdout, "", "a failing program's stdout stays its own output: {stdout}");
+    assert!(stderr.contains("what happened"), "{stderr}");
+    assert!(stderr.contains("what the program was doing"), "{stderr}");
+    assert!(stderr.contains("`bottom` became 0 (line 2)"), "{stderr}");
+    assert!(stderr.contains("`xs` became [1] (line 3)"), "{stderr}");
+    assert!(
+        stderr.contains("it failed with:") && stderr.contains("past the end"),
+        "the report carries the failure itself: {stderr}"
+    );
+
+    let release = build_exe("lom_native_rel", src, false, true);
+    let (code, stdout, stderr) = run(&release, "", &[]);
+    assert_ne!(code, 0, "the trap must still exit non-zero in release");
+    assert_eq!(stdout, "", "{stdout}");
+    assert!(
+        !stderr.contains("what the program was doing") && !stderr.contains("became"),
+        "release builds carry no LOM report: {stderr}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Invalid programs: student diagnostics, never a compiler crash
 // ---------------------------------------------------------------------------
 
