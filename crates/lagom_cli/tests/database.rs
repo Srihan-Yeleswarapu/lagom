@@ -162,6 +162,22 @@ fn database_rejects_an_empty_key_on_reads_and_deletes() {
 }
 
 #[test]
+fn database_accepts_crlf_inputs() {
+    let expected = "loaded 2 rows\nana=11\nset note\nrows:\n  ana=11\n  bo=12\n  note=5\nsaved\n";
+    for trace in [false, true] {
+        let (code, text, saved) = run_with_store(
+            "ana\t11\r\nbo\t12\r\n",
+            "get ana\r\nset note 5\r\nlist\r\n",
+            trace,
+        );
+        assert_eq!(code, 0, "{text}");
+        let visible = text.split("---- trace ----").next().unwrap().trim_end();
+        assert_eq!(visible, expected.trim_end(), "trace={trace}");
+        assert_eq!(saved, "ana\t11\nbo\t12\nnote\t5", "trace={trace}");
+    }
+}
+
+#[test]
 fn database_round_trips_tabs_and_newlines() {
     let script = "set note \"line1\\nline2\"\nset \"tab\\tkey\" 5\nget note\nget \"tab\\tkey\"\n";
     let (code, text, saved) = run_with(script, false);

@@ -119,6 +119,24 @@ function unescaped field
     increase index by 1
   gives back out
 
+# A store or script written on Windows ends lines with CRLF. Drop exactly one
+# trailing carriage return so the line format stays platform-neutral; internal
+# carriage returns are preserved.
+function without carriage return
+  takes text called line
+  returns a text
+  make changing cutoff equal to size of line
+  if cutoff is greater than 0
+    make final index equal to (cutoff) - 1
+    if line at final index is equal to "\r"
+      set cutoff to final index
+  make changing index equal to 0
+  make changing out equal to ""
+  repeat while index is less than cutoff
+    set out to "{out}{line at index}"
+    increase index by 1
+  gives back out
+
 attempt open file "database_store.txt" if it fails then
   say "cannot open the database: {problem}"
 otherwise
@@ -128,8 +146,9 @@ otherwise
   make changing data equal to a map from "" to ""
   make raw rows equal to split stored and "\n"
   repeat for each row in raw rows
-    if size of row is greater than 0
-      make fields equal to split row and "\t"
+    make clean row equal to without carriage return of row
+    if size of clean row is greater than 0
+      make fields equal to split clean row and "\t"
       if size of fields is equal to 2
         make raw key equal to fields at 0
         make raw content equal to fields at 1
@@ -151,8 +170,9 @@ otherwise
     make changing snapshot equal to a map from "" to ""
     make changing transacting equal to false
     repeat for each command in commands
-      if size of command is greater than 0
-        make parts equal to command parts of command
+      make clean command equal to without carriage return of command
+      if size of clean command is greater than 0
+        make parts equal to command parts of clean command
         make count equal to size of parts
         if count is equal to 1 and parts at 0 is equal to "begin"
           if transacting
@@ -234,7 +254,7 @@ otherwise
             set data at (key) to content
             say "set {key}"
         otherwise
-          say "unknown command: {command}"
+          say "unknown command: {clean command}"
           set broken to true
 
     # The script is all-or-nothing: an unknown command rolls the run back,
