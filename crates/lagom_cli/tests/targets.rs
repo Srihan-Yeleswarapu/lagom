@@ -93,21 +93,45 @@ fn darwin_objects_have_the_requested_macho_cputype() {
     }
 }
 
-/// A target without `--emit-object` is refused with the supported form named.
+/// A target's standard library decides whether a cross executable can be
+/// linked; skip honestly when it is not installed.
+fn target_std_installed(triple: &str) -> bool {
+    Command::new("rustc")
+        .args(["--print", "target-libdir", "--target", triple])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// A cross macOS executable links through the target's runtime and carries
+/// the requested architecture in its Mach-O header. It is not executed:
+/// this machine has no Rosetta.
 #[test]
-fn a_cross_executable_is_refused_with_the_object_form() {
+fn darwin_cross_executable_links() {
+    if !target_std_installed("x86_64-apple-darwin") {
+        eprintln!("skipping: x86_64-apple-darwin std is not installed");
+        return;
+    }
     let src = temp("lagom");
+    let out = temp("exe");
     fs::write(&src, "say \"hi\"\n").unwrap();
     let (code, text) = lagom(&[
         "build",
         src.to_str().unwrap(),
         "--target",
-        "x86_64-unknown-linux-gnu",
+        "x86_64-apple-darwin",
+        "-o",
+        out.to_str().unwrap(),
     ]);
+    let bytes = fs::read(&out).unwrap_or_default();
     let _ = fs::remove_file(&src);
-    assert_eq!(code, 1, "{text}");
-    assert!(text.contains("--emit-object"), "{text}");
-    assert!(text.contains("runtime built for the target"), "{text}");
+    let _ = fs::remove_file(&out);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(&bytes[..4], &[0xcf, 0xfa, 0xed, 0xfe], "not Mach-O");
+    let cputype = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let filetype = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    assert_eq!(cputype, 0x0100_0007, "wrong cputype");
+    assert_eq!(filetype, 2, "not an executable");
 }
 
 /// `lagom run` cannot execute a binary it cannot link.
@@ -124,4 +148,5 @@ fn run_refuses_a_cross_target() {
     let _ = fs::remove_file(&src);
     assert_eq!(code, 1, "{text}");
     assert!(text.contains("cannot execute a cross-target binary"), "{text}");
+    assert!(text.contains("--target"), "{text}");
 }

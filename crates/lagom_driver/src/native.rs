@@ -175,6 +175,69 @@ fn runtime_rlib() -> Result<(PathBuf, PathBuf), String> {
     }
 }
 
+/// The runtime for a target triple. The host path keeps the full bundled /
+/// snapshot search order; a cross target builds (or reuses) a runtime under
+/// `target/lagom-rt/<triple>/`, which requires the target's Rust std.
+fn runtime_rlib_target(target: Option<&str>) -> Result<(PathBuf, PathBuf), String> {
+    let Some(triple) = target else {
+        return runtime_rlib();
+    };
+    if let Ok(path) = std::env::var("LAGOM_RT_LIB") {
+        let p = PathBuf::from(path);
+        if !p.exists() {
+            return Err(format!(
+                "LAGOM_RT_LIB points at {}, which does not exist.",
+                p.display()
+            ));
+        }
+        let deps = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+        return Ok((p, deps));
+    }
+    cross_runtime_rlib(triple)
+}
+
+/// Build the runtime for `triple` with cargo. The artifact lives beside the
+/// host's isolated runtime dir, keyed by the triple so two targets never
+/// share an rlib (metadata is target-specific just as it is
+/// rustc-version-specific).
+fn cross_runtime_rlib(triple: &str) -> Result<(PathBuf, PathBuf), String> {
+    let manifest = env!("CARGO_MANIFEST_DIR");
+    let workspace = Path::new(manifest).join("../..");
+    let target_root = workspace.join("target/lagom-rt");
+    let rt_dir = target_root.join(triple).join(env!("LAGOM_RT_PROFILE"));
+    let rlib = rt_dir.join("liblagom_rt.rlib");
+    let stale = mtime(&rlib)
+        .map(|rm| runtime_sources().iter().any(|s| mtime(s).map(|sm| sm > rm).unwrap_or(true)))
+        .unwrap_or(true);
+    if !rlib.exists() || stale {
+        let mut cmd = Command::new("cargo");
+        cmd.args(["build", "-p", "lagom_rt", "--target", triple]);
+        if env!("LAGOM_RT_PROFILE") == "release" {
+            cmd.arg("--release");
+        }
+        let output = cmd
+            .env("CARGO_TARGET_DIR", &target_root)
+            .current_dir(&workspace)
+            .output()
+            .map_err(|e| format!("could not run cargo to build the runtime for {triple}: {e}"))?;
+        if !output.status.success() {
+            let tail = String::from_utf8_lossy(&output.stderr);
+            let tail: Vec<&str> = tail.lines().rev().take(60).collect();
+            let tail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+            return Err(format!(
+                "the Lagom runtime could not be built for `{triple}` (cargo build -p lagom_rt --target {triple} failed):\n{tail}\n\nInstall the target's Rust standard library (`rustup target add {triple}`) and try again."
+            ));
+        }
+    }
+    if rlib.exists() {
+        return Ok((rlib, rt_dir.join("deps")));
+    }
+    Err(format!(
+        "the Lagom runtime for `{triple}` was not produced at {}.",
+        rlib.display()
+    ))
+}
+
 /// The bundled copies next to the binary, in preference order:
 ///
 /// 1. `lib/lagom/built/<profile>/` — a runtime **self-built** from the
@@ -552,6 +615,19 @@ pub fn link(
     no_pdb: bool,
     libraries: &[String],
 ) -> Result<PathBuf, String> {
+    link_target(build_dir, object, out, no_pdb, libraries, None)
+}
+
+/// Link a Lagom object for a specific target triple (or the host when
+/// `target` is `None`). The shim and runtime are built for that target too.
+pub fn link_target(
+    build_dir: &Path,
+    object: &[u8],
+    out: &Path,
+    no_pdb: bool,
+    libraries: &[String],
+    target: Option<&str>,
+) -> Result<PathBuf, String> {
     std::fs::create_dir_all(build_dir).map_err(|e| format!("build dir: {e}"))?;
     // The `-o` path's parent may not exist yet (`lagom build -o out/x`).
     if let Some(parent) = out.parent() {
@@ -564,14 +640,18 @@ pub fn link(
     std::fs::write(&obj_path, object).map_err(|e| format!("object: {e}"))?;
     std::fs::write(&shim_path, SHIM).map_err(|e| format!("shim: {e}"))?;
 
-    let (rt_rlib, deps_dir) = runtime_rlib()?;
+    let (rt_rlib, deps_dir) = runtime_rlib_target(target)?;
     // 17.2: the declared C libraries as linker inputs. `-l<name>` reaches the
     // platform linker through rustc, the same toolchain the object links with.
     let link_args: Vec<String> = libraries
         .iter()
         .flat_map(|lib| ["-C".to_string(), format!("link-arg=-l{lib}")])
         .collect();
-    let output = Command::new("rustc")
+    let mut link = Command::new("rustc");
+    if let Some(triple) = target {
+        link.args(["--target", triple]);
+    }
+    let output = link
         .arg(&shim_path)
         .args(["--edition", "2021"])
         .args(["-C", "extra-filename="])
@@ -656,7 +736,19 @@ impl Drop for NativeBuild {
 /// level. The default for user-facing builds is `true`: `lagom build` does
 /// not create a `.pdb` unless the user passes `--pdb`.
 pub fn build_native(src: &str, out: &Path, dev: bool, no_pdb: bool) -> Result<PathBuf, FrontendError> {
-    let compiled = compile_object(src, dev, no_pdb)?;
+    build_native_target(src, out, dev, no_pdb, None)
+}
+
+/// Build a native executable for a target triple. The target's runtime and
+/// standard library must be installed; the executable is not run here.
+pub fn build_native_target(
+    src: &str,
+    out: &Path,
+    dev: bool,
+    no_pdb: bool,
+    target: Option<&str>,
+) -> Result<PathBuf, FrontendError> {
+    let compiled = compile_object_target(src, dev, no_pdb, target)?;
     let object = compiled.object;
     let libraries = compiled.link_libraries.clone();
     let label = out
@@ -666,5 +758,6 @@ pub fn build_native(src: &str, out: &Path, dev: bool, no_pdb: bool) -> Result<Pa
         .to_string();
     let dir = NativeBuild::new(&label)
         .map_err(|e| FrontendError::Tool(format!("preparing the build: {e}")))?;
-    link(&dir.dir, &object, out, no_pdb, &libraries).map_err(FrontendError::Tool)
+    link_target(&dir.dir, &object, out, no_pdb, &libraries, target)
+        .map_err(FrontendError::Tool)
 }

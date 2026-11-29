@@ -28,5 +28,8 @@ pub use interp::{
     call_counts, needs_input, run_fe, run_full, run_interpreted, run_tests_interpreted, run_traced,
     run_traced_fe,
 };
-pub use native::{build_native, compile_object, compile_object_target, link, CompiledObject, NativeBuild};
+pub use native::{
+    build_native, build_native_target, compile_object, compile_object_target, link, link_target,
+    CompiledObject, NativeBuild,
+};
 pub use repl::{Session, StepOutcome};

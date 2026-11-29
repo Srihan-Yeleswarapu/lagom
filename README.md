@@ -103,7 +103,7 @@ lagom run
 | `lagom run` | compile and run `main.lagom` (or `lagom run file.lagom`) |
 | `lagom run --release` | optimized build |
 | `lagom run --trace` | run on the teaching interpreter — live probes, a failure report when things go wrong, and a step/value timeline of the run |
-| `lagom build [file] [-o out]` | compile to a native executable; `--target <triple> --emit-object` writes a cross-target object (linking a cross executable still needs a target runtime) |
+| `lagom build [file] [-o out]` | compile to a native executable; `--target <triple>` links for that target when its Rust std is installed, and `--emit-object` writes the object alone |
 | `lagom test [file]` | run this file's `test` blocks |
 | `lagom check [file]` | parse and check; show diagnostics |
 | `lagom fmt [file] [--write]` | canonically format (print, or rewrite with `--write`) |

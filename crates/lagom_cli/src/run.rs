@@ -80,7 +80,7 @@ pub fn cmd_run(rest: &[String]) -> CliResult {
     // Compile errors still render as student diagnostics, never a panic.
     if has_flag(rest, "--target") {
         return Err(CliError::Message(
-            "`lagom run` cannot execute a cross-target binary.\n\nCheck the program with `lagom check`, or emit an object for another target with `lagom build <file> --target <triple> --emit-object -o <file>.o`."
+            "`lagom run` cannot execute a cross-target binary.\n\nCheck the program with `lagom check`, or build it with `lagom build <file> --target <triple> -o <file>` (add `--emit-object` for the object only)."
                 .to_string(),
         ));
     }
@@ -160,12 +160,6 @@ pub fn cmd_build(rest: &[String]) -> CliResult {
         })
         .transpose()?;
     let emit_object = has_flag(rest, "--emit-object");
-    if target.is_some() && !emit_object {
-        return Err(CliError::Message(
-            "Cross-target executables are not supported by this build yet: the native link step needs a Lagom runtime built for the target.\n\nUse `lagom build <file> --target <triple> --emit-object -o <file>.o` to emit the target's object file (23.1's codegen stage)."
-                .to_string(),
-        ));
-    }
 
     // `-o out` wins; otherwise the binary (or object) lands next to the
     // invocation dir.
@@ -209,9 +203,18 @@ pub fn cmd_build(rest: &[String]) -> CliResult {
         return Ok(());
     }
 
-    let exe = lagom_driver::build_native(&req.src, &out, req.dev, !req.want_pdb)
-        .map_err(|e| render_failure(&req.path, &req.src, &e))?;
-    println!("built {}", exe.display());
+    let exe = lagom_driver::build_native_target(
+        &req.src,
+        &out,
+        req.dev,
+        !req.want_pdb,
+        target.as_deref(),
+    )
+    .map_err(|e| render_failure(&req.path, &req.src, &e))?;
+    match &target {
+        Some(triple) => println!("built {} ({triple})", exe.display()),
+        None => println!("built {}", exe.display()),
+    }
     Ok(())
 }
 
