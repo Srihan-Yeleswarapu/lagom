@@ -136,6 +136,8 @@ pub enum Kw {
     CNumber,
     /// `C decimal` (17.2) — the FFI floating type (`double`).
     CDecimal,
+    /// `C string` (17.2) — a `const char *` the call may read.
+    CString,
     /// `C library` (17.2) — the FFI declaration block's head.
     CLibrary,
 
@@ -990,6 +992,7 @@ fn match_c_type(src: &str, at: usize) -> Option<(Kw, usize)> {
         ("C library", Kw::CLibrary),
         ("C number", Kw::CNumber),
         ("C decimal", Kw::CDecimal),
+        ("C string", Kw::CString),
     ] {
         if rest.starts_with(text) {
             let end = at + text.len();

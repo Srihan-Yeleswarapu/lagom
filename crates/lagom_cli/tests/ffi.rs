@@ -126,6 +126,34 @@ fn native_build_refuses_a_c_program_clearly() {
     assert!(!text.contains("compiler bug"), "{text}");
 }
 
+/// The gate's project: `validation/ffi_sqlite.lagom` runs against the real
+/// libsqlite3, exercising C strings in both directions (a returned source id
+/// and two statement texts) plus SQLite's own completeness verdict. Not every
+/// machine installs the library; the test reports the skip by name.
+#[test]
+fn sqlite_string_calls_validate_against_libsqlite3() {
+    let src = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../validation/ffi_sqlite.lagom"),
+    )
+    .expect("validation source");
+    let path = write(&src);
+    let (code, text) = lagom(&["run", path.to_str().unwrap()]);
+    let _ = fs::remove_file(&path);
+    if text.contains("could not find `sqlite3_sourceid`")
+        || text.contains("could not find `sqlite3_complete`")
+    {
+        eprintln!("skipped: this machine has no libsqlite3");
+        return;
+    }
+    assert_eq!(code, 0, "the SQLite project must run:\n{text}");
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let version: i64 = lines.first().and_then(|l| l.trim().parse().ok()).unwrap_or(-1);
+    assert!(version >= 3_000_000, "version line:\n{text}");
+    assert!(lines.get(1).is_some_and(|l| l.len() > 20), "source id:\n{text}");
+    assert_eq!(lines.get(2).map(|l| l.trim()), Some("1"), "complete SQL:\n{text}");
+    assert_eq!(lines.get(3).map(|l| l.trim()), Some("0"), "incomplete SQL:\n{text}");
+}
+
 /// The gate's real library: SQLite's version number through libsqlite3. Not
 /// every machine installs it; the test reports the skip by name.
 #[test]

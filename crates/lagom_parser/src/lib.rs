@@ -301,6 +301,10 @@ impl<'src> Parser<'src> {
                 self.bump();
                 self.parse_option_suffix(TypeExpr::CDecimal)
             }
+            Some(Kw::CString) => {
+                self.bump();
+                self.parse_option_suffix(TypeExpr::CString)
+            }
             Some(Kw::AListOf) => {
                 self.bump();
                 let elem = self.parse_type("After `a list of`, write the element type.")?;
@@ -3498,6 +3502,7 @@ fn kw_text(kw: Kw) -> &'static str {
         Borrowed => "borrowed",
         CNumber => "C number",
         CDecimal => "C decimal",
+        CString => "C string",
         CLibrary => "C library",
         AChannelOf => "a channel of",
         Kind => "kind",

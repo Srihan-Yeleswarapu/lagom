@@ -578,6 +578,8 @@ pub enum TypeExpr {
     CNumber,
     /// C `double` (17.2).
     CDecimal,
+    /// C `const char *` (17.2), read-only for the duration of the call.
+    CString,
     /// Missing annotation (inferred).
     Inferred,
 }
@@ -602,6 +604,7 @@ impl TypeExpr {
             } => format!("anything that does {i}"),
             TypeExpr::CNumber => "a C number".into(),
             TypeExpr::CDecimal => "a C decimal".into(),
+            TypeExpr::CString => "a C string".into(),
             TypeExpr::Inferred => "inferred".into(),
         }
     }

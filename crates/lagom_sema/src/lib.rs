@@ -386,6 +386,8 @@ pub enum Type {
     CNumber,
     /// C `double` (17.2).
     CDecimal,
+    /// C `const char *` (17.2) — text the C call may read, never retain.
+    CString,
     /// A value whose type satisfies an interface — the constrained type
     /// parameter (12.3: `some type that does comparable`) or the existential
     /// reading (`anything that does drawable`). The name is the interface.
@@ -423,6 +425,7 @@ impl Type {
             Type::Anything => "anything".into(),
             Type::CNumber => "C number".into(),
             Type::CDecimal => "C decimal".into(),
+            Type::CString => "C string".into(),
             Type::Iface(i) => format!("anything that does {i}"),
             Type::Error => "an unknown type (because of an earlier error)".into(),
         }
@@ -442,6 +445,7 @@ impl From<&TypeExpr> for Type {
             TypeExpr::Boolean => Type::Boolean,
             TypeExpr::CNumber => Type::CNumber,
             TypeExpr::CDecimal => Type::CDecimal,
+            TypeExpr::CString => Type::CString,
             TypeExpr::List(e) => Type::List(Box::new(e.as_ref().into())),
             TypeExpr::Channel(e) => Type::Channel(Box::new(e.as_ref().into())),
             TypeExpr::Map(k, v) => {
@@ -7468,6 +7472,9 @@ impl<'a> Checker<'a> {
             (Type::CDecimal, Type::Decimal)
             | (Type::CDecimal, Type::Number)
             | (Type::CDecimal, Type::NumericLit) => true,
+            // 17.2: a `C string` parameter accepts a Lagom text value — the
+            // call marshals it to a NUL-terminated copy for the C call.
+            (Type::CString, Type::Text) => true,
             // 10.5: a subclass IS-A base (single inheritance, copy-redirect
             // dispatch) — a `dog` may be passed where the base declares
             // `animal`. Constructors and field types still demand the exact

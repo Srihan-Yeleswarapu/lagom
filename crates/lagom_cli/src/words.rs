@@ -34,7 +34,7 @@ declarations & statements
   start a task  keep going  wait for all tasks
 
 C boundary (17.2)
-  from the C library  C library  C number  C decimal
+  from the C library  C library  C number  C decimal  C string
 
 expressions
   and  or  not  is
