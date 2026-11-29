@@ -19,6 +19,9 @@ pub struct CompiledObject {
     pub has_entry: bool,
     /// How many `test` blocks the program declares.
     pub test_count: usize,
+    /// 17.2: system libraries the declared C calls link against, as linker
+    /// names (`sqlite3`, `m`) in stable order. Empty without C calls.
+    pub link_libraries: Vec<String>,
 }
 
 /// Compile source all the way to a native object file.
@@ -40,14 +43,26 @@ pub fn compile_object(src: &str, dev: bool, no_pdb: bool) -> Result<CompiledObje
             lagom_mir::LomConfig::RELEASE
         },
     );
-    // 17.2: the interpreter resolves C symbols at run time; the native
-    // backend's ABI lowering is a later slice. Refusing here is honest — a
-    // linked object with an unresolved external would be much worse.
-    if let Some(callee) = fe.mir.first_foreign_call() {
+    // 17.2: scalar C calls link directly. The string bridge needs runtime
+    // marshalling, so those calls stay on the interpreter for now.
+    if let Some(callee) = fe.mir.first_unsupported_foreign_call() {
         return Err(FrontendError::Tool(format!(
-            "`{callee}` is a C call; native FFI lowering lands in the ABI slice. Run this program with `lagom run` (the interpreter resolves the C symbol at run time)."
+            "`{callee}` passes or returns a C string; native string FFI lands after the scalar bridge. Run this program with `lagom run` (the interpreter marshals C strings)."
         )));
     }
+    let link_libraries: Vec<String> = if fe.mir.first_foreign_call().is_some() {
+        let mut libs: Vec<String> = fe
+            .mir
+            .foreign
+            .iter()
+            .map(|f| f.library.strip_prefix("lib").unwrap_or(&f.library).to_string())
+            .collect();
+        libs.sort();
+        libs.dedup();
+        libs
+    } else {
+        Vec::new()
+    };
     // LIR bakes 1-based line numbers into traps from the source text.
     lagom_lir::set_source(src);
     let lir = lagom_lir::lower(&fe.mir, dev);
@@ -55,7 +70,12 @@ pub fn compile_object(src: &str, dev: bool, no_pdb: bool) -> Result<CompiledObje
         stage: "codegen",
         message: e,
     })?;
-    Ok(CompiledObject { object, has_entry: fe.has_entry, test_count: fe.test_count })
+    Ok(CompiledObject {
+        object,
+        has_entry: fe.has_entry,
+        test_count: fe.test_count,
+        link_libraries,
+    })
 }
 
 /// The rustc shim that becomes a Lagom binary's `main`: init the runtime,
@@ -519,7 +539,13 @@ fn refresh_bundle(workspace: &Path, rt_dir: &Path) {
 
 /// Link a Lagom object into an executable. `build_dir` receives the shim
 /// and the object; the result is the executable path.
-pub fn link(build_dir: &Path, object: &[u8], out: &Path, no_pdb: bool) -> Result<PathBuf, String> {
+pub fn link(
+    build_dir: &Path,
+    object: &[u8],
+    out: &Path,
+    no_pdb: bool,
+    libraries: &[String],
+) -> Result<PathBuf, String> {
     std::fs::create_dir_all(build_dir).map_err(|e| format!("build dir: {e}"))?;
     // The `-o` path's parent may not exist yet (`lagom build -o out/x`).
     if let Some(parent) = out.parent() {
@@ -533,6 +559,12 @@ pub fn link(build_dir: &Path, object: &[u8], out: &Path, no_pdb: bool) -> Result
     std::fs::write(&shim_path, SHIM).map_err(|e| format!("shim: {e}"))?;
 
     let (rt_rlib, deps_dir) = runtime_rlib()?;
+    // 17.2: the declared C libraries as linker inputs. `-l<name>` reaches the
+    // platform linker through rustc, the same toolchain the object links with.
+    let link_args: Vec<String> = libraries
+        .iter()
+        .flat_map(|lib| ["-C".to_string(), format!("link-arg=-l{lib}")])
+        .collect();
     let output = Command::new("rustc")
         .arg(&shim_path)
         .args(["--edition", "2021"])
@@ -542,6 +574,7 @@ pub fn link(build_dir: &Path, object: &[u8], out: &Path, no_pdb: bool) -> Result
         .args(["-L", &format!("dependency={}", deps_dir.display())])
         .args(["-C", "opt-level=2"])
         .args(["-C", "debuginfo=0"])
+        .args(&link_args)
         .args(if no_pdb && cfg!(windows) {
             ["-C", "link-arg=/DEBUG:NONE"].as_slice()
         } else {
@@ -619,6 +652,7 @@ impl Drop for NativeBuild {
 pub fn build_native(src: &str, out: &Path, dev: bool, no_pdb: bool) -> Result<PathBuf, FrontendError> {
     let compiled = compile_object(src, dev, no_pdb)?;
     let object = compiled.object;
+    let libraries = compiled.link_libraries.clone();
     let label = out
         .file_stem()
         .and_then(|s| s.to_str())
@@ -626,5 +660,5 @@ pub fn build_native(src: &str, out: &Path, dev: bool, no_pdb: bool) -> Result<Pa
         .to_string();
     let dir = NativeBuild::new(&label)
         .map_err(|e| FrontendError::Tool(format!("preparing the build: {e}")))?;
-    link(&dir.dir, &object, out, no_pdb).map_err(FrontendError::Tool)
+    link(&dir.dir, &object, out, no_pdb, &libraries).map_err(FrontendError::Tool)
 }

@@ -133,6 +133,17 @@ pub enum LirInstr {
     Binary { dest: SlotId, op: i64, left: LirOperand, right: LirOperand, line: i64 },
     /// `dest = callee(args…)` — a user call; the failed flag is explicit.
     Call { dest: SlotId, callee: String, args: Vec<LirOperand>, line: i64 },
+    /// 17.2: a direct C call. The symbol is extern; the driver links the
+    /// declared library. Only C number/C decimal shapes reach LIR (the driver
+    /// refuses string signatures for the native backend).
+    CallForeign {
+        dest: SlotId,
+        symbol: String,
+        args: Vec<LirOperand>,
+        arg_decimals: Vec<bool>,
+        ret_decimal: bool,
+        line: i64,
+    },
     /// `dest = iface <I> <m>(receiver, args…)` (12.3/10.6): vtable dispatch
     /// on the receiver's runtime class — the native counterpart of the
     /// interpreter's `iface_dispatch` lookup. Failure rides the out triple
@@ -288,11 +299,27 @@ pub fn lower(prog: &MirProgram, dev: bool) -> LirProgram {
     // never in native code. LIR carries the script and functions only, so
     // `lagom build`/`lagom run` are unaffected by tests and the entry is
     // always the script body.
+    // 17.2: foreign calls lower to direct external calls. The signature is
+    // reduced to the one distinction codegen needs: number vs decimal.
+    let foreign: std::collections::HashMap<String, ForeignSig> = prog
+        .foreign
+        .iter()
+        .map(|f| {
+            (
+                f.name.clone(),
+                ForeignSig {
+                    symbol: f.symbol.clone(),
+                    arg_decimals: (0..f.params.len()).map(|i| f.param_is_decimal(i)).collect(),
+                    ret_decimal: f.ret_is_decimal(),
+                },
+            )
+        })
+        .collect();
     let mut functions = Vec::new();
     for item in &prog.items {
         match item {
             lagom_mir::MirItem::Main(f) | lagom_mir::MirItem::Function(f) => {
-                functions.push(lower_function(f, dev, &mut inr))
+                functions.push(lower_function(f, dev, &mut inr, &foreign))
             }
             lagom_mir::MirItem::Test(_) => {}
         }
@@ -347,7 +374,19 @@ impl Interner {
     }
 }
 
-fn lower_function(f: &lagom_mir::MirFunction, dev: bool, inr: &mut Interner) -> LirFunction {
+/// The native bridge's view of one C function (17.2).
+struct ForeignSig {
+    symbol: String,
+    arg_decimals: Vec<bool>,
+    ret_decimal: bool,
+}
+
+fn lower_function(
+    f: &lagom_mir::MirFunction,
+    dev: bool,
+    inr: &mut Interner,
+    foreign: &std::collections::HashMap<String, ForeignSig>,
+) -> LirFunction {
     let name_id = inr.intern(&f.name);
     let mut slot_names: Vec<Option<StrId>> = Vec::new();
     for l in &f.locals {
@@ -368,7 +407,7 @@ fn lower_function(f: &lagom_mir::MirFunction, dev: bool, inr: &mut Interner) -> 
     for b in &f.blocks {
         let mut instrs = Vec::new();
         for i in &b.instrs {
-            lower_instr(i, dev, inr, &mut instrs);
+            lower_instr(i, dev, inr, &mut instrs, foreign);
         }
         let term = match &b.term {
             lagom_mir::Term::Goto(t) => LirTerm::Goto(BlockId(t.0)),
@@ -411,7 +450,13 @@ fn lower_function(f: &lagom_mir::MirFunction, dev: bool, inr: &mut Interner) -> 
     }
 }
 
-fn lower_instr(i: &lagom_mir::Instr, dev: bool, inr: &mut Interner, out: &mut Vec<LirInstr>) {
+fn lower_instr(
+    i: &lagom_mir::Instr,
+    dev: bool,
+    inr: &mut Interner,
+    out: &mut Vec<LirInstr>,
+    foreign: &std::collections::HashMap<String, ForeignSig>,
+) {
     use lagom_mir::Instr as M;
     match i {
         M::Copy { dest, value, span } => out.push(LirInstr::Copy {
@@ -451,6 +496,17 @@ fn lower_instr(i: &lagom_mir::Instr, dev: bool, inr: &mut Interner, out: &mut Ve
                 iface,
                 method,
                 args: args.iter().map(|a| lower_operand(a, inr)).collect(),
+                line: line_of(span),
+            });
+        }
+        M::Call { dest, callee, args, span, .. } if foreign.contains_key(callee) => {
+            let f = &foreign[callee];
+            out.push(LirInstr::CallForeign {
+                dest: SlotId(dest.0),
+                symbol: f.symbol.clone(),
+                args: args.iter().map(|a| lower_operand(a, inr)).collect(),
+                arg_decimals: f.arg_decimals.clone(),
+                ret_decimal: f.ret_decimal,
                 line: line_of(span),
             });
         }

@@ -83,11 +83,11 @@ pub fn cmd_run(rest: &[String]) -> CliResult {
     }
     let req = BuildRequest::parse(rest)?;
 
-    // 17.2: a program that calls C runs on the interpreter backend for now —
-    // the native ABI lowering is its own slice, and executing the reference
-    // backend is better than refusing a program the language accepts.
+    // 17.2: scalar C calls lower natively now; C string calls still need the
+    // interpreter's marshalling, so those programs run on the reference
+    // backend instead of being refused.
     if let Ok(fe) = lagom_driver::frontend(&req.src) {
-        if fe.mir.first_foreign_call().is_some() {
+        if fe.mir.first_unsupported_foreign_call().is_some() {
             return cmd_run_interpreted(rest);
         }
     }
@@ -104,7 +104,7 @@ pub fn cmd_run(rest: &[String]) -> CliResult {
     let object = compiled.object;
     let exe_name = if cfg!(windows) { format!("{}.exe", req.stem) } else { req.stem };
     let exe = build.dir.join(exe_name);
-    lagom_driver::link(&build.dir, &object, &exe, !req.want_pdb)
+    lagom_driver::link(&build.dir, &object, &exe, !req.want_pdb, &compiled.link_libraries)
         .map_err(|e| CliError::Message(format!("linking failed: {e}")))?;
 
     let status = std::process::Command::new(&exe)

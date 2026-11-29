@@ -1,7 +1,8 @@
 ## The libsqlite3 FFI validation project (17.2, M3's first gate): SQLite's
 ## identity and its SQL completeness check, through real C strings in both
-## directions. `lagom run` resolves the symbols with dlopen/dlsym; `lagom
-## build` refuses C calls until the native ABI slice.
+## directions. The scalar version call also lowers natively; the C string
+## calls run on the interpreter, which resolves symbols with dlopen/dlsym
+## and marshals text in both directions.
 
 from the C library "libsqlite3"
     function sqlite version

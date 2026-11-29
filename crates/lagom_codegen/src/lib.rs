@@ -44,7 +44,7 @@
 
 use std::collections::HashMap;
 
-use cranelift::codegen::ir::types::I64;
+use cranelift::codegen::ir::types::{F64, I64};
 use cranelift::codegen::ir::{
     // TODO: re-enable when GlobalValue is actually used (was imported for a reason).
     // GlobalValue,
@@ -992,6 +992,49 @@ impl<'a> Backend<'a> {
                 }
                 fb.switch_to_block(on_ok);
                 self.store_pair(fb, st, *dest, (t, p));
+            }
+            LirInstr::CallForeign { dest, symbol, args, arg_decimals, ret_decimal, .. } => {
+                // 17.2: a direct C call. The declared library is linked by the
+                // driver; here the symbol is just an external function whose
+                // Cranelift signature is the C signature (i64/f64).
+                let mut sig = self.module.make_signature();
+                sig.call_conv = self.call_conv;
+                for dec in arg_decimals {
+                    sig.params.push(AbiParam::new(if *dec { F64 } else { I64 }));
+                }
+                sig.returns.push(AbiParam::new(if *ret_decimal { F64 } else { I64 }));
+                let id = self
+                    .module
+                    .declare_function(symbol, Linkage::Import, &sig)
+                    .unwrap_or_else(|e| panic!("declaring C function `{symbol}`: {e}"));
+                let fref = self.module.declare_func_in_func(id, fb.func);
+                let mut call_args = Vec::with_capacity(args.len());
+                for (a, dec) in args.iter().zip(arg_decimals) {
+                    let (tag, payload) = self.operand(fb, st, pad, a);
+                    call_args.push(if *dec {
+                        // The declared parameter is `C decimal`. A Lagom
+                        // decimal's payload is its f64 bits; a Lagom number
+                        // must be converted numerically (sema allows the
+                        // widening). The runtime tag picks the right one.
+                        let is_decimal = fb.ins().icmp_imm(IntCC::Equal, tag, 1);
+                        let bits = fb.ins().bitcast(F64, MemFlags::new(), payload);
+                        let widened = fb.ins().fcvt_from_sint(F64, payload);
+                        fb.ins().select(is_decimal, bits, widened)
+                    } else {
+                        payload
+                    });
+                }
+                let call = fb.ins().call(fref, &call_args);
+                let result = fb.inst_results(call)[0];
+                let (tag, payload) = if *ret_decimal {
+                    let tag = fb.ins().iconst(I64, 1);
+                    let payload = fb.ins().bitcast(I64, MemFlags::new(), result);
+                    (tag, payload)
+                } else {
+                    let tag = fb.ins().iconst(I64, 0);
+                    (tag, result)
+                };
+                self.store_pair(fb, st, *dest, (tag, payload));
             }
             LirInstr::CallIface { dest, iface, method, args, line } => {
                 // 12.3/10.6 vtable dispatch: pack the (tag, payload) pairs into

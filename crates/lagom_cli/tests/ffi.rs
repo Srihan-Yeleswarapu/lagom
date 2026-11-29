@@ -3,10 +3,11 @@
 
 //! The C boundary (17.2, the M3 FFI gate's front half): declarations parse and
 //! check, a call runs through the interpreter's dlopen/dlsym bridge, the
-//! `unsafe because` gate is enforced, the formatter preserves the block, and
-//! the native backend refuses rather than emitting an unresolved external.
-//! The SQLite case is the gate's real library; it is skipped only where the
-//! machine has no libsqlite3, and says so.
+//! `unsafe because` gate is enforced, and the formatter preserves the block.
+//! Native builds link scalar C calls directly; C-string calls are refused
+//! with a pointer to `lagom run`, which marshals them. The SQLite case is the
+//! gate's real library; it is skipped only where the machine has no
+//! libsqlite3, and says so.
 
 use std::fs;
 use std::path::PathBuf;
@@ -103,10 +104,10 @@ fn fmt_preserves_the_c_declaration() {
     assert_eq!(check_code, 0, "formatted output must check:\n{text}");
 }
 
-/// Native linking has no ABI lowering yet, and says so instead of building an
-/// object with an unresolved symbol.
+/// Native scalar FFI: the build links the declared library and the external
+/// call runs in the produced binary (no interpreter involved).
 #[test]
-fn native_build_refuses_a_c_program_clearly() {
+fn native_build_runs_scalar_c_calls() {
     let path = write(ABS);
     let out = std::env::temp_dir().join(format!(
         "lagom_ffi_bin_{}_{}",
@@ -120,9 +121,75 @@ fn native_build_refuses_a_c_program_clearly() {
         out.to_str().unwrap(),
     ]);
     let _ = fs::remove_file(&path);
+    assert_eq!(code, 0, "the scalar C call must link:\n{text}");
+    let run = Command::new(&out).output().expect("run the built binary");
     let _ = fs::remove_file(&out);
-    assert_eq!(code, 1, "native FFI is not implemented yet:\n{text}");
-    assert!(text.contains("native FFI lowering"), "{text}");
+    let printed = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(run.status.code(), Some(0), "{printed}");
+    assert!(printed.contains("42"), "labs(-42) natively:\n{printed}");
+}
+
+/// Native decimals cross the C ABI in the right register: `cos 0.0` is 1.
+#[test]
+fn native_build_calls_a_decimal_c_function() {
+    let src = r#"from the C library "libm"
+  function cos
+    takes a C decimal called angle
+    returns a C decimal
+
+unsafe because calling libm for cosine
+  make zero equal to 0
+  say cos zero
+"#;
+    let path = write(src);
+    let out = std::env::temp_dir().join(format!(
+        "lagom_ffi_cos_{}_{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::SeqCst)
+    ));
+    let (code, text) = lagom(&[
+        "build",
+        path.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    let _ = fs::remove_file(&path);
+    assert_eq!(code, 0, "the decimal C call must link:\n{text}");
+    let run = Command::new(&out).output().expect("run the built binary");
+    let _ = fs::remove_file(&out);
+    let printed = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(run.status.code(), Some(0), "{printed}");
+    assert!(printed.trim().starts_with('1'), "cos 0.0 natively:\n{printed}");
+}
+
+/// C strings need the interpreter's marshalling, so the native backend says
+/// so instead of building an object with an unresolved/incorrect call.
+#[test]
+fn native_build_refuses_c_string_calls() {
+    let src = r#"from the C library "libsqlite3"
+  function sqlite source
+    is called "sqlite3_sourceid"
+    returns a C string
+
+unsafe because reading the SQLite source id
+  say sqlite source
+"#;
+    let path = write(src);
+    let out = std::env::temp_dir().join(format!(
+        "lagom_ffi_str_{}_{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::SeqCst)
+    ));
+    let (code, text) = lagom(&[
+        "build",
+        path.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(&out);
+    assert_eq!(code, 1, "native string FFI is not implemented yet:\n{text}");
+    assert!(text.contains("C string"), "{text}");
     assert!(!text.contains("compiler bug"), "{text}");
 }
 

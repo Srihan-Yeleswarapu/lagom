@@ -62,6 +62,24 @@ pub struct MirForeign {
     pub ret: Type,
 }
 
+impl MirForeign {
+    /// 17.2: whether a parameter is C's floating type (the native bridge's
+    /// only argument-shape distinction is number vs decimal).
+    pub fn param_is_decimal(&self, i: usize) -> bool {
+        matches!(self.params.get(i), Some(Type::CDecimal))
+    }
+
+    pub fn ret_is_decimal(&self) -> bool {
+        matches!(self.ret, Type::CDecimal)
+    }
+
+    /// C strings need the interpreter's marshalling in this build; the
+    /// native scalar bridge cannot pass or return them yet.
+    pub fn has_string_surface(&self) -> bool {
+        self.ret == Type::CString || self.params.iter().any(|t| *t == Type::CString)
+    }
+}
+
 impl MirProgram {
     /// The first foreign call in the program, if any — the native backend's
     /// refusal names it so a `lagom build` failure is actionable.
@@ -76,6 +94,35 @@ impl MirProgram {
                 for instr in &block.instrs {
                     if let Instr::Call { callee, .. } = instr {
                         if foreign.contains(callee.as_str()) {
+                            return Some(callee.clone());
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The first call to a foreign function the native scalar bridge cannot
+    /// marshal (any C string in its signature), if one exists.
+    pub fn first_unsupported_foreign_call(&self) -> Option<String> {
+        let unsupported: std::collections::HashSet<&str> = self
+            .foreign
+            .iter()
+            .filter(|f| f.has_string_surface())
+            .map(|f| f.name.as_str())
+            .collect();
+        if unsupported.is_empty() {
+            return None;
+        }
+        for item in &self.items {
+            let f = match item {
+                MirItem::Main(f) | MirItem::Function(f) | MirItem::Test(f) => f,
+            };
+            for block in &f.blocks {
+                for instr in &block.instrs {
+                    if let Instr::Call { callee, .. } = instr {
+                        if unsupported.contains(callee.as_str()) {
                             return Some(callee.clone());
                         }
                     }
