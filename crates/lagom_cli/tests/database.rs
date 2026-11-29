@@ -142,6 +142,11 @@ fn database_transactions_roll_back_and_commit() {
         "loaded 2 rows\nbegan\nset temp\ncommitted\ncount: 3\nsaved\n",
         "ana\t11\nbo\t12\ntemp\t1",
     );
+    check(
+        "begin\nset temp 1\n",
+        "loaded 2 rows\nbegan\nset temp\nunclosed transaction rolled back\nsaved\n",
+        "ana\t11\nbo\t12",
+    );
 }
 
 #[test]
