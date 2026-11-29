@@ -150,6 +150,79 @@ fn a_path_dependency_uses_its_package_version() {
     assert!(text.contains("helpers 0.3.0"), "{text}");
 }
 
+/// 28.3: a dependency that uses `unsafe` must declare it.
+#[test]
+fn undeclared_unsafe_in_a_dependency_fails() {
+    let dir = project("unsafe");
+    let dep = dir.join("helpers");
+    fs::create_dir_all(&dep).unwrap();
+    fs::write(
+        dep.join("Lagom.toml"),
+        "[package]\nname = \"helpers\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(dep.join("lib.lagom"), "unsafe because testing\n    say 1\n").unwrap();
+    fs::write(
+        dir.join("Lagom.toml"),
+        "[dependencies]\nhelpers = \"helpers\"\n",
+    )
+    .unwrap();
+    let (code, text) = audit(&dir, &[]);
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("uses `unsafe`"), "{text}");
+    assert!(text.contains("contains unsafe = true"), "{text}");
+}
+
+/// A declared dependency passes the visibility check.
+#[test]
+fn declared_unsafe_passes() {
+    let dir = project("declared");
+    let dep = dir.join("helpers");
+    fs::create_dir_all(&dep).unwrap();
+    fs::write(
+        dep.join("Lagom.toml"),
+        "[package]\nname = \"helpers\"\nversion = \"0.1.0\"\ncontains unsafe = true\n",
+    )
+    .unwrap();
+    fs::write(dep.join("lib.lagom"), "unsafe because testing\n    say 1\n").unwrap();
+    fs::write(
+        dir.join("Lagom.toml"),
+        "[dependencies]\nhelpers = \"helpers\"\n",
+    )
+    .unwrap();
+    let (code, text) = audit(&dir, &[]);
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("no advisories"), "{text}");
+}
+
+/// `lagom add` warns when the dependency uses unsafe without declaring it.
+#[test]
+fn add_warns_about_undeclared_unsafe() {
+    let dir = project("addunsafe");
+    let dep = dir.join("helpers");
+    fs::create_dir_all(&dep).unwrap();
+    fs::write(dep.join("Lagom.toml"), "[package]\nname = \"helpers\"\n").unwrap();
+    fs::write(dep.join("lib.lagom"), "unsafe because testing\n    say 1\n").unwrap();
+    fs::write(dir.join("Lagom.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    let exe = env!("CARGO_BIN_EXE_lagom");
+    let out = Command::new(exe)
+        .args(["add", "helpers", "helpers"])
+        .current_dir(&dir)
+        .output()
+        .expect("run lagom add");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("warning: helpers uses `unsafe`"), "{text}");
+    assert!(text.contains("lagom audit"), "{text}");
+}
+
 /// Outside a project there is nothing to audit, and the error says so.
 #[test]
 fn audit_needs_a_manifest() {

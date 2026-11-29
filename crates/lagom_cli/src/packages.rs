@@ -245,6 +245,7 @@ pub fn cmd_add(rest: &[String]) -> CliResult {
         // Path dependency, recorded and vendored in place.
         _ = record(&name, &requested)?;
         println!("added {name} ({requested}) to {MANIFEST}");
+        report_unsafe_visibility(&name, Path::new(&requested));
         refresh_lock(&name, Some(dep(&name, &requested)))?;
     } else if let Some(url) = github_shorthand(&requested) {
         println!("(no `{requested}` directory here — treating it as the GitHub package {url})");
@@ -258,6 +259,22 @@ pub fn cmd_add(rest: &[String]) -> CliResult {
         refresh_lock(&name, Some(dep(&name, &requested)))?;
     }
     Ok(())
+}
+
+/// 28.3's visibility rule: memory risk is not hidden by a dependency graph.
+/// A package that uses `unsafe` without declaring it still installs, but the
+/// warning is printed at add time and `lagom audit` turns it into a finding.
+fn report_unsafe_visibility(name: &str, dir: &Path) {
+    if !contains_unsafe(dir) {
+        return;
+    }
+    if declares_unsafe(dir) {
+        println!("note: {name} declares `contains unsafe = true`.");
+    } else {
+        eprintln!(
+            "warning: {name} uses `unsafe` but does not declare `contains unsafe = true` under [package] in its {MANIFEST}; `lagom audit` will report it."
+        );
+    }
 }
 
 /// Add (or refresh) a git dependency: clone, verify it carries `.lagom`
@@ -286,6 +303,7 @@ fn add_git(name: &str, requested: &str) -> Result<Dependency, CliError> {
         "added {name} ({url}) — {} .lagom source(s) vendored in {VENDOR_DIR}/{name}, pinned to {short} in {LOCK}",
         sources.len()
     );
+    report_unsafe_visibility(name, &dest);
     Ok(dep(name, &format!("{}@{sha}", manifest_entry.source)))
 }
 
@@ -446,6 +464,46 @@ fn write_dependencies(deps: &[Dependency]) -> CliResult {
     }
     std::fs::write(path, out.join("\n") + "\n")
         .map_err(|e| CliError::Message(format!("writing {MANIFEST}: {e}")))
+}
+
+/// 28.3: does this package's `.lagom` sources mention `unsafe`? The lexer
+/// scan answers without needing a clean compile, so a dependency that is
+/// still being authored is still visible.
+pub fn contains_unsafe(dir: &Path) -> bool {
+    for file in list_lagom(dir) {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let lexed = lagom_lexer::lex(&text);
+        if lexed.items.iter().any(|(item, _)| {
+            matches!(item, lagom_lexer::Item::Kw(lagom_lexer::Kw::Unsafe))
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 28.3: does the package declare `contains unsafe = true` under `[package]`?
+pub fn declares_unsafe(dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join(MANIFEST)) else {
+        return false;
+    };
+    let mut in_package = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+            continue;
+        }
+        if in_package {
+            let normalized: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+            if normalized.eq_ignore_ascii_case("contains unsafe = true") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The lock, parsed as `name = "source"` lines (git entries carry `@<sha>`).

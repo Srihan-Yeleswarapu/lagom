@@ -286,6 +286,7 @@ dependencies = [
  "lagom_driver",
  "lagom_hir",
  "lagom_interp",
+ "lagom_lexer",
  "lagom_mir",
  "lagom_parser",
  "lagom_sema",
