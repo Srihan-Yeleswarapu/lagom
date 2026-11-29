@@ -147,6 +147,21 @@ fn database_rejects_an_empty_key() {
 }
 
 #[test]
+fn database_rejects_an_empty_key_on_reads_and_deletes() {
+    for trace in [false, true] {
+        let (code, text, saved) = run_with("get \"\"\ndelete \"\"\ncount\n", trace);
+        assert_eq!(code, 0, "{text}");
+        let visible = text.split("---- trace ----").next().unwrap().trim_end();
+        assert_eq!(
+            visible,
+            "loaded 2 rows\nempty keys are not allowed\nempty keys are not allowed\ncount: 2\nsaved",
+            "trace={trace}"
+        );
+        assert_eq!(saved, "ana\t11\nbo\t12", "trace={trace}");
+    }
+}
+
+#[test]
 fn database_round_trips_tabs_and_newlines() {
     let script = "set note \"line1\\nline2\"\nset \"tab\\tkey\" 5\nget note\nget \"tab\\tkey\"\n";
     let (code, text, saved) = run_with(script, false);

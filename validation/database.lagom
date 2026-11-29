@@ -189,35 +189,41 @@ otherwise
                   say "  {key}={content}"
         otherwise if count is equal to 2 and parts at 0 is equal to "get"
           make key equal to parts at 1
-          make changing present equal to false
-          repeat for each entry in data
-            match entry
-              when a pair of key here and content
-                if key here is equal to key
-                  set present to true
-          if present
-            say "{key}={data at key}"
+          if size of key is equal to 0
+            say "empty keys are not allowed"
           otherwise
-            say "missing: {key}"
+            make changing present equal to false
+            repeat for each entry in data
+              match entry
+                when a pair of key here and content
+                  if key here is equal to key
+                    set present to true
+            if present
+              say "{key}={data at key}"
+            otherwise
+              say "missing: {key}"
         otherwise if count is equal to 2 and parts at 0 is equal to "delete"
           make key equal to parts at 1
-          # Rebuild without the key: the frozen map surface has no remove,
-          # and an O(n) rebuild is honest for this spike.
-          make changing fresh equal to a map from "" to ""
-          make changing found equal to false
-          repeat for each entry in data
-            match entry
-              when a pair of key here and content
-                if size of key here is greater than 0
-                  if key here is equal to key
-                    set found to true
-                  otherwise
-                    set fresh at (key here) to content
-          set data to fresh
-          if found
-            say "deleted {key}"
+          if size of key is equal to 0
+            say "empty keys are not allowed"
           otherwise
-            say "missing: {key}"
+            # Rebuild without the key: the frozen map surface has no remove,
+            # and an O(n) rebuild is honest for this spike.
+            make changing fresh equal to a map from "" to ""
+            make changing found equal to false
+            repeat for each entry in data
+              match entry
+                when a pair of key here and content
+                  if size of key here is greater than 0
+                    if key here is equal to key
+                      set found to true
+                    otherwise
+                      set fresh at (key here) to content
+            set data to fresh
+            if found
+              say "deleted {key}"
+            otherwise
+              say "missing: {key}"
         otherwise if count is equal to 3 and parts at 0 is equal to "set"
           make key equal to parts at 1
           if size of key is equal to 0
