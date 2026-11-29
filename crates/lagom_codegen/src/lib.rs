@@ -260,6 +260,7 @@ struct RtFns {
     field_get: FuncId,
     field_set: FuncId,
     index_get: FuncId,
+    map_entry_at: FuncId,
     index_set: FuncId,
     list_new: FuncId,
     list_push: FuncId,
@@ -345,6 +346,7 @@ impl RtFns {
             field_get: imp(module, "rt_field_get", 6, 1),
             field_set: imp(module, "rt_field_set", 7, 0),
             index_get: imp(module, "rt_index_get", 6, 1),
+            map_entry_at: imp(module, "rt_map_entry_at", 6, 1),
             index_set: imp(module, "rt_index_set", 7, 1),
             list_new: imp(module, "rt_list_new", 1, 1),
             list_push: imp(module, "rt_list_push", 4, 0),
@@ -1204,6 +1206,20 @@ impl<'a> Backend<'a> {
                 let (it, ip) = self.operand(fb, st, pad, index);
                 let line_v = fb.ins().iconst(I64, *line);
                 let (t, p) = self.call_out_status(fb, st, pad, self.rt.index_get, &[bt, bp, it, ip, line_v], Some(*line));
+                self.store_pair(fb, st, *dest, (t, p));
+            }
+            LirInstr::MapEntryAt { dest, map, index, line } => {
+                let (mt, mp) = self.operand(fb, st, pad, map);
+                let (it, ip) = self.operand(fb, st, pad, index);
+                let line_v = fb.ins().iconst(I64, *line);
+                let (t, p) = self.call_out_status(
+                    fb,
+                    st,
+                    pad,
+                    self.rt.map_entry_at,
+                    &[mt, mp, it, ip, line_v],
+                    Some(*line),
+                );
                 self.store_pair(fb, st, *dest, (t, p));
             }
             LirInstr::IndexSet { base, index, value, line } => {

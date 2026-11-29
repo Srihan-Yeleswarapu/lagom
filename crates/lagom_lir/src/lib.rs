@@ -172,6 +172,8 @@ pub enum LirInstr {
     FieldSet { base: SlotId, field: StrId, value: LirOperand, line: i64 },
     /// `dest = base[index]` — list index read or map key lookup.
     IndexGet { dest: SlotId, base: LirOperand, index: LirOperand, line: i64 },
+    /// `dest = map[index]` by insertion position (map iteration).
+    MapEntryAt { dest: SlotId, map: LirOperand, index: LirOperand, line: i64 },
     /// `base[index] = value`.
     IndexSet { base: SlotId, index: LirOperand, value: LirOperand, line: i64 },
     /// `dest = [a, b, …]`.
@@ -566,6 +568,12 @@ fn lower_instr(
         M::IndexGet { dest, base, index, span } => out.push(LirInstr::IndexGet {
             dest: SlotId(dest.0),
             base: lower_operand(base, inr),
+            index: lower_operand(index, inr),
+            line: line_of(span),
+        }),
+        M::MapEntryAt { dest, map, index, span } => out.push(LirInstr::MapEntryAt {
+            dest: SlotId(dest.0),
+            map: lower_operand(map, inr),
             index: lower_operand(index, inr),
             line: line_of(span),
         }),

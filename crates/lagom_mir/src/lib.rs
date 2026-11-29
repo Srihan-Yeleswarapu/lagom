@@ -323,6 +323,9 @@ pub enum Instr {
     FieldSet { base: Operand, field: String, value: Operand, span: Span },
     /// `dest = base[index]` — list index read or map key lookup.
     IndexGet { dest: LocalId, base: Operand, index: Operand, span: Span },
+    /// `dest = base[index]` by insertion position — the map-iteration read.
+    /// Distinct from `IndexGet`, whose map form looks up the index *as a key*.
+    MapEntryAt { dest: LocalId, map: Operand, index: Operand, span: Span },
     /// `base[index] = value` — list element store or map insert.
     IndexSet { base: Operand, index: Operand, value: Operand, span: Span },
     /// `dest = [a, b, …]`.
@@ -440,6 +443,7 @@ impl Instr {
             | Instr::FieldGet { span, .. }
             | Instr::FieldSet { span, .. }
             | Instr::IndexGet { span, .. }
+            | Instr::MapEntryAt { span, .. }
             | Instr::IndexSet { span, .. }
             | Instr::ListNew { span, .. }
             | Instr::MapNew { span, .. }
@@ -2135,6 +2139,7 @@ impl FunctionLowerer {
         // `size of list` — one loop form reaches the backend.
         let list = self.expr(iter);
         let list_ty = self.local_ty(list);
+        let is_map = matches!(list_ty, Type::Map(..));
         let size_local = self.new_local("%size", Type::Number, true, span);
         self.emit(Instr::SizeOf { dest: size_local, value: Operand::Local(list), span });
         let counter = self.new_local("%i", Type::Number, true, span);
@@ -2161,12 +2166,23 @@ impl FunctionLowerer {
 
         self.set_active(body_b);
         let elem = self.new_local("%elem", element_of(&list_ty), true, span);
-        self.emit(Instr::IndexGet {
-            dest: elem,
-            base: Operand::Local(list),
-            index: Operand::Local(counter),
-            span,
-        });
+        if is_map {
+            // Maps iterate by insertion position, yielding a `(key, value)`
+            // pair; numeric `IndexGet` would look up the counter as a key.
+            self.emit(Instr::MapEntryAt {
+                dest: elem,
+                map: Operand::Local(list),
+                index: Operand::Local(counter),
+                span,
+            });
+        } else {
+            self.emit(Instr::IndexGet {
+                dest: elem,
+                base: Operand::Local(list),
+                index: Operand::Local(counter),
+                span,
+            });
+        }
         let (item_name, item_span) = item;
         let item_local = self.new_local(&item_name, element_of(&list_ty), false, item_span);
         self.emit(Instr::Copy { dest: item_local, value: Operand::Local(elem), span });
@@ -2614,6 +2630,7 @@ impl FunctionLowerer {
 fn element_of(ty: &Type) -> Type {
     match ty {
         Type::List(e) => (**e).clone(),
+        Type::Map(k, v) => Type::Pair(k.clone(), v.clone()),
         _ => Type::Error,
     }
 }

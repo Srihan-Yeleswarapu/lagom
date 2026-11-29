@@ -1120,6 +1120,33 @@ impl Interp {
                     })),
                 }
             }
+            Instr::MapEntryAt { dest, map, index, span } => {
+                let m = self.read(map, locals);
+                let i = self.read(index, locals);
+                match (m, i) {
+                    (Value::Map(entries), Value::Number(n)) => {
+                        match index_of(entries.len(), n, *span) {
+                            Ok(ix) => {
+                                let (k, v) = &entries[ix];
+                                locals[dest.0] = Value::Pair(
+                                    Box::new(k.clone()),
+                                    Box::new(v.clone()),
+                                );
+                                Step::Continue
+                            }
+                            Err(t) => route_index_error(t, pad),
+                        }
+                    }
+                    (m, i) => Step::Exit(Exit::Trap(Trap {
+                        message: format!(
+                            "map iteration needs a map and a position, but got {} at {}.",
+                            m.format(),
+                            i.format()
+                        ),
+                        span: *span,
+                    })),
+                }
+            }
             Instr::IndexSet { base, index, value, span } => {
                 let base_id = match base {
                     Operand::Local(id) => *id,

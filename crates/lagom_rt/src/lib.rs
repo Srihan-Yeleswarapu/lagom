@@ -1167,6 +1167,47 @@ pub unsafe extern "C" fn rt_index_get(
     }
 }
 
+/// Map iteration: the `(key, value)` pair at an insertion position. Numeric
+/// `rt_index_get` cannot serve this — on a map its index is a *key* lookup.
+/// # Safety
+/// `out` must point at 16 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rt_map_entry_at(
+    out: *mut i64,
+    m_tag: i64,
+    m_pay: i64,
+    i_tag: i64,
+    i_pay: i64,
+    _line: i64,
+) -> i64 {
+    let m = unbox(m_tag, m_pay);
+    let i = unbox(i_tag, i_pay);
+    match (m, i) {
+        (Value::Map(entries), Value::Number(n)) => match index_of(entries.len(), n) {
+            Ok(ix) => {
+                let (k, v) = &entries[ix];
+                write_out(
+                    out,
+                    &Value::Pair(Box::new(deep_clone(k)), Box::new(deep_clone(v))),
+                );
+                0
+            }
+            Err(msg) => {
+                rt_set_fail_text(msg);
+                1
+            }
+        },
+        (m, i) => {
+            rt_set_fail_text(format!(
+                "map iteration needs a map and a position, but got {} at {}.",
+                format_value(&m),
+                format_value(&i)
+            ));
+            1
+        }
+    }
+}
+
 /// Index/entry write: in-place on the base local's box (never shared).
 /// Status 1 = out-of-range list write (message in the fail slot).
 /// # Safety

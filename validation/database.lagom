@@ -1,0 +1,78 @@
+# Database — the M4 "GUI-free database-in-Lagom" feasibility spike.
+#
+# A small persistent key-value store written in the frozen student surface:
+# a map holds the rows, a text file holds them between runs, and a script
+# file supplies commands. It loads `database_store.txt`, applies
+# `database_script.txt`, prints each result, and writes the store back.
+#
+# The store is line-oriented: `key<TAB>value`. Keys and values are single
+# tokens in this spike (no quoting or spaces), which keeps the parser and
+# the persistence format honest about what the language gives us today.
+# Missing keys and malformed rows are reported, never crashed on.
+
+use files
+
+attempt open file "database_store.txt" if it fails then
+  say "cannot open the database: {problem}"
+otherwise
+  make stored equal to result
+  # The frozen surface has no empty-map literal; a sentinel row gives the
+  # loader something to start from, and every real key is non-empty.
+  make changing data equal to a map from "" to ""
+  make raw rows equal to split stored and "\n"
+  repeat for each row in raw rows
+    if size of row is greater than 0
+      make fields equal to split row and "\t"
+      if size of fields is equal to 2
+        make key equal to fields at 0
+        make content equal to fields at 1
+        if size of key is greater than 0
+          set data at (key) to content
+      otherwise
+        say "skipping malformed row"
+  make loaded count equal to (size of data) - 1
+  say "loaded {loaded count} rows"
+
+  attempt open file "database_script.txt" if it fails then
+    say "cannot open the script: {problem}"
+  otherwise
+    make script equal to result
+    make commands equal to split script and "\n"
+    repeat for each command in commands
+      if size of command is greater than 0
+        make parts equal to split command and " "
+        make count equal to size of parts
+        if count is equal to 1 and parts at 0 is equal to "list"
+          say "rows:"
+          repeat for each entry in data
+            match entry
+              when a pair of key and content
+                if size of key is greater than 0
+                  say "  {key}={content}"
+        otherwise if count is equal to 2 and parts at 0 is equal to "get"
+          make key equal to parts at 1
+          make found equal to data at key
+          say "{key}={found}"
+        otherwise if count is equal to 3 and parts at 0 is equal to "set"
+          make key equal to parts at 1
+          make content equal to parts at 2
+          set data at (key) to content
+          say "set {key}"
+        otherwise
+          say "unknown command: {command}"
+
+    # Persist once, after the whole script: a command that fails mid-script
+    # still leaves the store exactly as this run computed it.
+    make changing out equal to ""
+    repeat for each entry in data
+      match entry
+        when a pair of key and content
+          if size of key is greater than 0
+            if size of out is equal to 0
+              set out to "{key}\t{content}"
+            otherwise
+              set out to "{out}\n{key}\t{content}"
+    attempt write file out at "database_store.txt" if it fails then
+      say "cannot save the database: {problem}"
+    otherwise
+      say "saved"

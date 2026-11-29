@@ -1,0 +1,93 @@
+// Copyright (c) 2026 Srihan Yeleswarapu.
+// Source available under the Lagom License (LICENSE.md).
+
+//! The M4 database feasibility spike: `validation/database.lagom` loads a
+//! tab-separated store, applies a script, and writes the store back. The
+//! test runs it through both backends and checks the persisted bytes.
+//!
+//! This also pins map iteration: before the `MapEntryAt` instruction,
+//! `for each` over a map read the loop counter as a key and produced
+//! `nothing`, so the list command crashed on its pair destructure.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+fn temp(suffix: &str) -> PathBuf {
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "lagom_database_{}_{}_{suffix}",
+        std::process::id(),
+        n
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+fn program() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../validation/database.lagom")
+}
+
+fn run(trace: bool) -> (i32, String, String) {
+    let dir = temp(if trace { "trace" } else { "native" });
+    fs::write(dir.join("database_store.txt"), "ana\t11\nbo\t12\n").unwrap();
+    fs::write(
+        dir.join("database_script.txt"),
+        "list\nget ana\nget zed\nset ana 99\nset cy 30\nlist\n",
+    )
+    .unwrap();
+    let exe = env!("CARGO_BIN_EXE_lagom");
+    let mut cmd = Command::new(exe);
+    cmd.arg("run").arg(program());
+    if trace {
+        cmd.arg("--trace");
+    }
+    let out = cmd.current_dir(&dir).output().expect("run database");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .replace("\r\n", "\n");
+    let saved = fs::read_to_string(dir.join("database_store.txt")).unwrap_or_default();
+    let _ = fs::remove_dir_all(&dir);
+    (out.status.code().unwrap_or(-1), text, saved)
+}
+
+const OUTPUT: &str = "\
+loaded 2 rows
+rows:
+  ana=11
+  bo=12
+ana=11
+zed=nothing
+set ana
+set cy
+rows:
+  ana=99
+  bo=12
+  cy=30
+saved
+";
+
+#[test]
+fn database_native_persists_and_iterates_maps() {
+    let (code, text, saved) = run(false);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(text, OUTPUT);
+    assert_eq!(saved, "ana\t99\nbo\t12\ncy\t30");
+}
+
+#[test]
+fn database_interpreter_matches_native() {
+    let (code, text, saved) = run(true);
+    assert_eq!(code, 0, "{text}");
+    // `--trace` appends the LOM timeline after the program's own output.
+    let visible = text.split("---- trace ----").next().unwrap().trim_end();
+    assert_eq!(visible, OUTPUT.trim_end());
+    assert_eq!(saved, "ana\t99\nbo\t12\ncy\t30");
+}
