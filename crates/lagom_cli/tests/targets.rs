@@ -158,6 +158,46 @@ fn darwin_cross_executable_links() {
     assert_eq!(filetype, 2, "not an executable");
 }
 
+/// Rosetta is the only way this host can run an x86_64 macOS binary.
+fn rosetta_available() -> bool {
+    Command::new("arch")
+        .args(["-x86_64", "/usr/bin/true"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// The full cross-compilation proof: build for x86_64 and execute it. Skips
+/// honestly on machines without the target std or a foreign-architecture
+/// runner (this arm64 Mac has no Rosetta).
+#[test]
+fn darwin_cross_executable_runs_on_a_foreign_runner() {
+    if !target_std_installed("x86_64-apple-darwin") || !rosetta_available() {
+        eprintln!("skipping: x86_64 std or a foreign runner is unavailable");
+        return;
+    }
+    let src = temp("lagom");
+    let out = temp("exe");
+    fs::write(&src, "say \"cross hello\"\n").unwrap();
+    let (code, text) = lagom(&[
+        "build",
+        src.to_str().unwrap(),
+        "--target",
+        "x86_64-apple-darwin",
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{text}");
+    let run = Command::new(&out).output().expect("run cross binary");
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&out);
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"),
+        "cross hello\n"
+    );
+}
+
 /// `lagom run` cannot execute a binary it cannot link.
 #[test]
 fn run_refuses_a_cross_target() {
