@@ -116,6 +116,19 @@ pub fn compile(
                 format!("`{triple}` is not a target triple: {e}")
             })?;
             let name = triple.to_string();
+            // cranelift-object 0.122 panics on AArch64 Windows COFF
+            // relocations (Aarch64AdrGotPage21); refuse it as a target
+            // instead of surfacing an internal compiler panic.
+            if matches!(
+                triple.architecture,
+                target_lexicon::Architecture::Aarch64(_)
+            ) && triple.operating_system == target_lexicon::OperatingSystem::Windows
+            {
+                return Err(format!(
+                    "the Cranelift object writer does not support `{name}` yet \
+                     (AArch64 Windows COFF relocations); this target is excluded from the matrix"
+                ));
+            }
             cranelift::codegen::isa::lookup(triple).map_err(|e| {
                 format!("the Cranelift backend cannot target `{name}`: {e}")
             })?

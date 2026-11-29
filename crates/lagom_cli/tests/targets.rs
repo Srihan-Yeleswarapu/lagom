@@ -93,6 +93,30 @@ fn darwin_objects_have_the_requested_macho_cputype() {
     }
 }
 
+/// Windows COFF objects carry the requested machine field.
+#[test]
+fn windows_objects_use_coff() {
+    let out = temp("obj");
+    let (code, text) = build_object("x86_64-pc-windows-msvc", &out);
+    let bytes = fs::read(&out).unwrap_or_default();
+    let _ = fs::remove_file(&out);
+    assert_eq!(code, 0, "{text}");
+    assert!(bytes.len() > 20, "truncated COFF object");
+    let machine = u16::from_le_bytes([bytes[0], bytes[1]]);
+    assert_eq!(machine, 0x8664, "wrong COFF machine");
+}
+
+/// AArch64 Windows is an upstream Cranelift gap: a clean error, not a panic.
+#[test]
+fn aarch64_windows_is_refused_cleanly() {
+    let out = temp("obj");
+    let (code, text) = build_object("aarch64-pc-windows-msvc", &out);
+    let _ = fs::remove_file(&out);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("does not support"), "{text}");
+    assert!(!text.contains("panicked"), "{text}");
+}
+
 /// A target's standard library decides whether a cross executable can be
 /// linked; skip honestly when it is not installed.
 fn target_std_installed(triple: &str) -> bool {
