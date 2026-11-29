@@ -21,6 +21,7 @@ mod fmt_cmd;
 mod fuzz;
 mod bind;
 mod debug;
+mod audit;
 mod help;
 mod license;
 mod lsp;
@@ -77,6 +78,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         "fuzz" => fuzz::cmd_fuzz(rest),
         "bind" => bind::cmd_bind(rest),
         "debug" => debug::cmd_debug(rest),
+        "audit" => audit::cmd_audit(rest),
         "build" => run::cmd_build(rest),
         "test" => test::cmd_test(rest),
         "check" => check::cmd_check(rest),
