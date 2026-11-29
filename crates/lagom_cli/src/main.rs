@@ -19,6 +19,7 @@ mod explain_cmd;
 mod fmt;
 mod fmt_cmd;
 mod fuzz;
+mod bind;
 mod help;
 mod license;
 mod lsp;
@@ -73,6 +74,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         "remove" => packages::cmd_remove(rest),
         "profile" => profile::cmd_profile(rest),
         "fuzz" => fuzz::cmd_fuzz(rest),
+        "bind" => bind::cmd_bind(rest),
         "build" => run::cmd_build(rest),
         "test" => test::cmd_test(rest),
         "check" => check::cmd_check(rest),
