@@ -41,6 +41,7 @@ commands:
   profile [file]            run with the teaching profiler (call counts)
   fuzz [file]               fuzz stdin inputs and report a failing case
   bind <header.h>          emit Lagom C declarations from a C header
+  debug [file]             run with line breakpoints and stepping
   words                     print the reserved words
   explain <code>            the teaching write-up for an error code
   license                   print the license terms (the Lagom License)

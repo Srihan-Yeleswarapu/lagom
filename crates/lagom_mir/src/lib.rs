@@ -424,6 +424,59 @@ pub enum Instr {
     EventFail { message: Operand },
 }
 
+impl Instr {
+    /// The source span that produced this instruction (the debugger's line
+    /// granularity; LOM probes carry the binding site or the default span).
+    pub fn span(&self) -> Span {
+        match self {
+            Instr::Copy { span, .. }
+            | Instr::Unary { span, .. }
+            | Instr::Binary { span, .. }
+            | Instr::Call { span, .. }
+            | Instr::Say { span, .. }
+            | Instr::Ask { span, .. }
+            | Instr::StructNew { span, .. }
+            | Instr::ObjectNew { span, .. }
+            | Instr::FieldGet { span, .. }
+            | Instr::FieldSet { span, .. }
+            | Instr::IndexGet { span, .. }
+            | Instr::IndexSet { span, .. }
+            | Instr::ListNew { span, .. }
+            | Instr::MapNew { span, .. }
+            | Instr::PairNew { span, .. }
+            | Instr::Format { span, .. }
+            | Instr::Convert { span, .. }
+            | Instr::JsonParse { span, .. }
+            | Instr::JsonFormat { span, .. }
+            | Instr::FileOp { span, .. }
+            | Instr::NetOp { span, .. }
+            | Instr::Random { span, .. }
+            | Instr::FirstOf { span, .. }
+            | Instr::SizeOf { span, .. }
+            | Instr::Join { span, .. }
+            | Instr::TextOp { span, .. }
+            | Instr::MathOp { span, .. }
+            | Instr::SplitText { span, .. }
+            | Instr::SortList { span, .. }
+            | Instr::VariantTag { span, .. }
+            | Instr::PairGet { span, .. }
+            | Instr::MakeClosure { span, .. }
+            | Instr::CallClosure { span, .. }
+            | Instr::SpawnTask { span, .. }
+            | Instr::DrainTasks { span }
+            | Instr::SendChannel { span, .. }
+            | Instr::ReceiveChannel { span, .. }
+            | Instr::NewChannel { span, .. }
+            | Instr::MapList { span, .. }
+            | Instr::KeepList { span, .. }
+            | Instr::CombineList { span, .. }
+            | Instr::Check { span, .. } => *span,
+            Instr::EventFunctionEntry { .. } | Instr::EventFail { .. } => Span::default(),
+            Instr::EventBind { site, .. } => *site,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnOp {
     Neg,

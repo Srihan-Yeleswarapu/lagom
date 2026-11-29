@@ -226,6 +226,18 @@ enum Exit {
     Fail(String),
     /// A panic: aborts everything (not catchable).
     Trap(Trap),
+    /// `lagom debug`'s `quit`: stop the run without a failure. The debugger
+    /// is the only installer of a hook, so a normal run never sees this.
+    DebugStop,
+}
+
+/// The debugger's hook into the interpreter (§26 tooling, M3). `wants` is
+/// consulted before every instruction (cheap, no snapshot); `pause` is called
+/// only when it answers true and receives the frame's named locals. Returning
+/// false from `pause` stops the run with an ordinary completed outcome.
+pub trait DebugHook {
+    fn wants(&mut self, function: &str, span: Span) -> bool;
+    fn pause(&mut self, function: &str, span: Span, locals: &[(String, String)]) -> bool;
 }
 
 // ---------------------------------------------------------------------------
@@ -358,6 +370,8 @@ pub struct Interp {
     /// different functions of one run share the queue — the join at the
     /// innermost region drains what that region spawned.
     tasks: Vec<(Value, bool)>,
+    /// `lagom debug`'s breakpoint/step hook; `None` for every other run.
+    debug: Option<Box<dyn DebugHook>>,
 }
 
 /// The interpreter's net registry: open listeners and connections by
@@ -425,6 +439,7 @@ impl Interp {
                 .collect(),
             id: NEXT_INTERP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             tasks: Vec::new(),
+            debug: None,
         }
     }
 
@@ -434,6 +449,12 @@ impl Interp {
 
     pub fn ring(&self) -> Option<&EventRing> {
         self.ring.as_ref()
+    }
+
+    /// Install the debugger hook (`lagom debug`). The hook sees every
+    /// instruction before it executes; anything else runs untouched.
+    pub fn set_debug(&mut self, hook: Box<dyn DebugHook>) {
+        self.debug = Some(hook);
     }
 
     /// The entry frame's final named locals — `(name, type, printed value)`
@@ -481,7 +502,7 @@ impl Interp {
         // end-of-program cleanup, never skipped.
         self.drain_deinits(&functions);
         match outcome {
-            Ok(()) | Err(Exit::Return(_)) => RunOutcome::Completed,
+            Ok(()) | Err(Exit::Return(_)) | Err(Exit::DebugStop) => RunOutcome::Completed,
             Err(Exit::Fail(message)) => {
                 let report = self.ring.as_ref().map(|r| failure_report(r, &main.name, src));
                 RunOutcome::Failed { message, report }
@@ -517,7 +538,7 @@ impl Interp {
         for t in tests {
             let outcome = self.call_function(t, &[], &functions);
             out.push(match outcome {
-                Ok(()) | Err(Exit::Return(_)) => TestOutcome {
+                Ok(()) | Err(Exit::Return(_)) | Err(Exit::DebugStop) => TestOutcome {
                     name: t.name.clone(),
                     passed: true,
                     message: None,
@@ -648,6 +669,25 @@ impl Interp {
             let pad = block.pad_on_fail;
             let mut jumped: Option<(BlockId, Option<String>)> = None;
             for instr in &block.instrs {
+                if let Some(hook) = &mut self.debug {
+                    if hook.wants(&f.name, instr.span()) {
+                        let snapshot: Vec<(String, String)> = f
+                            .locals
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, l)| !l.name.starts_with('%'))
+                            .map(|(i, l)| {
+                                (
+                                    l.name.clone(),
+                                    locals.get(i).cloned().unwrap_or(Value::Nothing).format(),
+                                )
+                            })
+                            .collect();
+                        if !hook.pause(&f.name, instr.span(), &snapshot) {
+                            return Err(Exit::DebugStop);
+                        }
+                    }
+                }
                 match self.exec_instr(instr, f, &mut locals, functions, pad) {
                     Step::Continue => {}
                     Step::Jump(next, msg) => {
@@ -2186,6 +2226,7 @@ impl Interp {
             }
             Err(Exit::Fail(m)) => CallResult::Fail(m),
             Err(Exit::Trap(t)) => CallResult::Exit(Exit::Trap(t)),
+            Err(Exit::DebugStop) => CallResult::Exit(Exit::DebugStop),
         }
     }
 }

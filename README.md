@@ -117,6 +117,7 @@ lagom run
 | `lagom profile [file]` | run with per-function call counts and the compile-time breakdown |
 | `lagom fuzz [file]` | generate stdin cases and report the first that fails or hangs (deterministic seed, one-case replay) |
 | `lagom bind <header.h>` | generate Lagom `from the C library` declarations from a C header (needs clang) |
+| `lagom debug [file]` | run with line breakpoints, instruction stepping, `locals`, and `print` |
 
 Everything works from any directory on a single `.lagom` file — no project manifest needed. In a folder with a `Lagom.toml`, `run`/`build`/`test` also compile every vendored package in `packages/`, and `lagom add`/`remove` manage them.
 
