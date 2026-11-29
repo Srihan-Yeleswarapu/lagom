@@ -408,6 +408,9 @@ pub enum Instr {
     Check {
         value: Operand,
         cmp: Option<(BinOp, Operand, Operand)>,
+        /// `try many random` bindings, rendered with a failing check so the
+        /// report shows the counterexample; empty for an ordinary check.
+        context: Vec<(String, Operand)>,
         span: Span,
     },
 
@@ -810,6 +813,8 @@ struct FunctionLowerer {
     /// 14.2: whether an unrejoined `start a task` ran in this body — the
     /// implicit region join is injected at function end when it did.
     saw_spawn: bool,
+    /// Sampled property bindings visible to checks in the current body.
+    property_bindings: Vec<(String, lagom_hir::HirExpr)>,
 }
 
 impl FunctionLowerer {
@@ -858,6 +863,7 @@ impl FunctionLowerer {
             captured_types: std::collections::HashMap::new(),
             lambda_seq: seed,
             saw_spawn: false,
+            property_bindings: Vec::new(),
         }
     }
 
@@ -1628,6 +1634,13 @@ impl FunctionLowerer {
                 self.lower_attempt(inner, tail, span)
             }
             lagom_hir::HirStmtKind::Check { expr, cmp } => {
+                // Property checks carry their sampled bindings so a failure
+                // names the counterexample, not just the comparison.
+                let context_exprs = self.property_bindings.clone();
+                let context: Vec<(String, Operand)> = context_exprs
+                    .into_iter()
+                    .map(|(name, e)| (name, self.op(e)))
+                    .collect();
                 // G-4: when the checked expression is a comparison, evaluate
                 // its two sides once and reuse the operands for both the
                 // boolean value and the failure report.
@@ -1651,7 +1664,19 @@ impl FunctionLowerer {
                     }
                     None => (self.expr(expr), None),
                 };
-                self.emit(Instr::Check { value: Operand::Local(value), cmp: cmp_mir, span });
+                self.emit(Instr::Check {
+                    value: Operand::Local(value),
+                    cmp: cmp_mir,
+                    context,
+                    span,
+                });
+            }
+            lagom_hir::HirStmtKind::PropertyContext { bindings, body } => {
+                let saved = std::mem::replace(&mut self.property_bindings, bindings);
+                for s in body {
+                    self.stmt(s);
+                }
+                self.property_bindings = saved;
             }
             lagom_hir::HirStmtKind::Effect(e) => self.effect(e, span),
             lagom_hir::HirStmtKind::Match { scrutinee, arms, otherwise } => {
@@ -2613,6 +2638,14 @@ fn collect_free_stmt(kind: &lagom_hir::HirStmtKind, bound: &[String], out: &mut 
         S::Assign { target, value } | S::AssignOp { target, value, .. } => {
             collect_free_place(target, bound, out);
             collect_free(&value.kind, bound, out);
+        }
+        S::PropertyContext { bindings, body } => {
+            for (_, e) in bindings {
+                collect_free(&e.kind, bound, out);
+            }
+            let mut inner = bound.to_vec();
+            inner.extend(bindings.iter().map(|(n, _)| n.clone()));
+            walk_stmts(body, &inner, out);
         }
         S::If { branches, otherwise } => {
             for (cond, body, _) in branches {

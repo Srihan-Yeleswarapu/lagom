@@ -662,7 +662,7 @@ fn lower_instr(
             value: lower_operand(value, inr),
             line: line_of(span),
         }),
-        M::Check { value, cmp, span } => out.push(LirInstr::Check {
+        M::Check { value, cmp, span, .. } => out.push(LirInstr::Check {
             value: lower_operand(value, inr),
             has_cmp: cmp.is_some(),
             cmp_op: cmp.as_ref().map(|(op, _, _)| binop_discriminant(op)).unwrap_or(0),

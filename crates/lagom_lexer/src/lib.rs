@@ -179,6 +179,8 @@ pub enum Kw {
     Text,
     Boolean,
     Random,
+    Try,
+    Many,
 
     // option comparisons (M0 basic options, 7.6/8.5/D-34)
     IsNothing,
@@ -702,6 +704,8 @@ const PHRASES: &[&[&str]] = &[
     &["takes"],
     &["returns"],
     &["random"],
+    &["try"],
+    &["many"],
     &["test"],
     &["make"],
     &["set"],
@@ -823,6 +827,8 @@ fn phrase_kw(phrase: &[&str]) -> Kw {
         ["takes"] => Takes,
         ["returns"] => Returns,
         ["random"] => Random,
+        ["try"] => Try,
+        ["many"] => Many,
         ["test"] => Test,
         ["make"] => Make,
         ["set"] => Set,

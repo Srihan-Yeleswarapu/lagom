@@ -254,6 +254,14 @@ impl Block {
     }
 }
 
+/// One sampled input of a `try many random` property.
+#[derive(Debug, Clone)]
+pub struct TryBinding {
+    pub name: Name,
+    pub from: Expr,
+    pub to: Expr,
+}
+
 #[derive(Debug, Clone)]
 pub enum Stmt {
     /// `make x equal to …` / `make changing score equal to …` (7.2). The
@@ -297,6 +305,9 @@ pub enum Stmt {
     Attempt { expr: Box<Expr>, tail: Option<AttemptTail>, span: Span },
     /// `check that <comparison>` (5.1).
     CheckThat { expr: Expr, span: Span },
+    /// `try many random a from 1 to 10, b from 1 to 10` (26.3's property
+    /// testing): each trial samples every binding, then runs the body.
+    TryMany { times: i64, bindings: Vec<TryBinding>, body: Block, span: Span },
     /// `match <expr> { when <pattern> block } [otherwise block]` (7.12/7.15).
     Match { scrutinee: Expr, arms: Vec<(Pattern, Block)>, otherwise: Option<Block>, span: Span },
     /// A bare flowing call used for effect: `bump c` (7.15 exprstmt).

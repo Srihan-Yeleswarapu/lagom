@@ -201,6 +201,12 @@ pub enum HirStmtKind {
         expr: HirExpr,
         cmp: Option<(BinOp, Box<HirExpr>, Box<HirExpr>)>,
     },
+    /// The sampled bindings a property check reports on failure. Lowered by
+    /// `try many random`; every `Check` inside gets the sampled values.
+    PropertyContext {
+        bindings: Vec<(String, HirExpr)>,
+        body: Vec<HirStmt>,
+    },
     /// An expression evaluated for effect (`say …`, a bare call).
     Effect(HirExpr),
     /// `start a task` (14.2): the task body as a zero-param block lambda
@@ -730,6 +736,53 @@ impl<'t> Lowerer<'t> {
                         expr: self.expr(expr),
                         cmp: None,
                     },
+                }
+            }
+            CheckedStmtKind::TryMany { times, bindings, body } => {
+                let mut inner = Vec::with_capacity(bindings.len() + 1);
+                let mut context = Vec::with_capacity(bindings.len());
+                for (name, name_span, from, to) in bindings {
+                    let from = self.expr(from);
+                    let to = self.expr(to);
+                    let value = HirExpr {
+                        kind: HirExprKind::Call {
+                            callee: "random".to_string(),
+                            callee_span: name_span,
+                            args: vec![from, to],
+                        },
+                        ty: Type::Number,
+                        span: name_span,
+                    };
+                    inner.push(HirStmt {
+                        kind: HirStmtKind::Bind {
+                            mutable: false,
+                            name: name.clone(),
+                            name_span,
+                            value,
+                        },
+                        span: name_span,
+                    });
+                    context.push((
+                        name.clone(),
+                        HirExpr {
+                            kind: HirExprKind::Local(name.clone()),
+                            ty: Type::Number,
+                            span: name_span,
+                        },
+                    ));
+                }
+                inner.push(HirStmt {
+                    kind: HirStmtKind::PropertyContext {
+                        bindings: context,
+                        body: body.into_iter().map(|s| self.stmt(s)).collect(),
+                    },
+                    span,
+                });
+                HirStmtKind::RepeatCount {
+                    times,
+                    times_span: span,
+                    binding: None,
+                    body: inner,
                 }
             }
             CheckedStmtKind::Match { scrutinee, arms, otherwise } => {

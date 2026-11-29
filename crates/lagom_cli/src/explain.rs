@@ -75,6 +75,24 @@ pub fn lookup(code: &str) -> Option<String> {
             "returns a number",
             "Compile-time evaluation (16.2)",
         ),
+        "E0414" => (
+            "A property belongs in a test.",
+            "`try many random` samples inputs and asserts with `check that`, and `lagom test` is what runs it and reports the counterexample. A test is not part of the released program, so the sampled inputs never ship.",
+            "test \"addition is commutative\"",
+            "Property testing (26.3)",
+        ),
+        "E0412" => (
+            "`try` needs a positive number of trials or the word `many`.",
+            "A property samples inputs for each trial, and zero trials would prove nothing. Write a count (`try 50 random …`) or `try many random …` for the default 100.",
+            "try many random a from 1 to 10",
+            "Property testing (26.3)",
+        ),
+        "E0413" => (
+            "A property's sampled bounds must be numbers.",
+            "`try many random` samples whole numbers between the `from` and `to` bounds, so both bounds must be numeric expressions.",
+            "try many random a from 1 to 10",
+            "Property testing (26.3)",
+        ),
         "E0410" => (
             "An `at compile time` region failed.",
             "Compile-time work runs while the program is being built, so a failure there stops the build: the constants it was meant to produce do not exist. Fix the failing computation (or handle the failure inside the region) and build again.",

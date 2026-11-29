@@ -238,6 +238,13 @@ pub enum CheckedStmtKind {
     CheckThat {
         expr: TypedExpr,
     },
+    /// `try many random …` (property testing): sampled number bindings and
+    /// the body checked once, in their scope.
+    TryMany {
+        times: i64,
+        bindings: Vec<(String, Span, TypedExpr, TypedExpr)>,
+        body: Vec<CheckedStmt>,
+    },
     /// `match` (7.12): scrutinee + checked arms.
     Match {
         scrutinee: TypedExpr,
@@ -2807,6 +2814,55 @@ impl<'a> Checker<'a> {
                 self.require_boolean(&vt, "`check that`");
                 CheckedStmt {
                     kind: CheckedStmtKind::CheckThat { expr: vt },
+                    span: *span,
+                }
+            }
+            Stmt::TryMany { times, bindings, body, span } => {
+                if self.current_body != Body::Test {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0414",
+                            "A property belongs in a test.",
+                            *span,
+                        )
+                        .with_explanation(
+                            "Property blocks sample inputs and assert with `check that`; `lagom test` is the runner that reports a counterexample. Tests are never part of a released program.",
+                        )
+                        .with_fix("move the property under `test \"…\"`"),
+                    );
+                }
+                self.push_scope();
+                let mut checked_bindings = Vec::new();
+                for b in bindings {
+                    let from = self.check_expr(&b.from, Some(&Type::Number));
+                    let to = self.check_expr(&b.to, Some(&Type::Number));
+                    for (e, what) in [(&from, "`from`"), (&to, "`to`")] {
+                        if !matches!(e.ty, Type::Number | Type::NumericLit) {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "E0413",
+                                    format!("A property's {what} bound must be a number."),
+                                    e.span(),
+                                )
+                                .with_explanation(
+                                    "`try many random` samples whole numbers; the bounds describe its inclusive range.",
+                                )
+                                .with_fix("sample from a number range"),
+                            );
+                        }
+                    }
+                    let name = b.name.display();
+                    self.declare(&name, Type::Number, false, b.name.span);
+                    checked_bindings.push((name, b.name.span, from, to));
+                }
+                let body = self.check_block_stmts(body);
+                self.pop_scope();
+                CheckedStmt {
+                    kind: CheckedStmtKind::TryMany {
+                        times: *times,
+                        bindings: checked_bindings,
+                        body,
+                    },
                     span: *span,
                 }
             }
@@ -7782,6 +7838,7 @@ fn s_stmt_span(s: &Stmt) -> Span {
         | Stmt::FailWith { span, .. }
         | Stmt::Attempt { span, .. }
         | Stmt::CheckThat { span, .. }
+        | Stmt::TryMany { span, .. }
         | Stmt::Match { span, .. }
         | Stmt::ExprStmt { span, .. }
         | Stmt::StartTask { span, .. }

@@ -17,7 +17,7 @@ use lagom_ast::{
     Arg, AttemptTail, BinOp, Block, CLibraryDecl, CallExpr, ClassDecl, ComptimeDecl, Expr, FieldDecl,
     ForeignFunction, FunctionDecl, InterfaceDecl, InterpPart, KindDecl, LambdaBody, Name, Param,
     ParamMode, Pattern, PatternLiteral, Prep, Program, Repeat, Stmt, StructureDecl, Target, TestDecl,
-    TypeExpr, UseDecl, VariantDecl,
+    TryBinding, TypeExpr, UseDecl, VariantDecl,
 };
 use lagom_diagnostics::{Diagnostic, Span};
 use lagom_lexer::{lex, Item, Kw, Tok};
@@ -1487,6 +1487,61 @@ impl<'src> Parser<'src> {
     }
 
     /// `test "name" block` (5.1, 26.3).
+    /// `try many random a from 1 to 10, b from 1 to 10` + indented body.
+    fn try_many_stmt(&mut self) -> PResult<Stmt> {
+        let start = self.expect_kw(Kw::Try, "the word `try`")?;
+        let times = if self.eat_kw(Kw::Many).is_some() {
+            100
+        } else {
+            match self.peek() {
+                (Item::Tok(Tok::Int(n)), span) => {
+                    let n = *n;
+                    self.bump();
+                    if n < 1 {
+                        self.errors.push(
+                            Diagnostic::error(
+                                "E0412",
+                                "A property needs at least one trial.",
+                                span,
+                            )
+                            .with_fix("Use `try many random …` or a positive count."),
+                        );
+                        1
+                    } else {
+                        n
+                    }
+                }
+                (_, span) => {
+                    self.errors.push(
+                        Diagnostic::error(
+                            "E0412",
+                            "`try` needs a trial count or the word `many`.",
+                            span,
+                        )
+                        .with_fix("Write `try many random a from 1 to 10` or `try 50 random …`."),
+                    );
+                    return Err(());
+                }
+            }
+        };
+        self.expect_kw(Kw::Random, "the word `random` after the trial count")?;
+        let mut bindings = Vec::new();
+        loop {
+            let name = self.parse_name("a name for the sampled value")?;
+            self.expect_kw(Kw::From, "`from` with the sampled value's low bound")?;
+            let from = self.expr()?;
+            self.expect_kw(Kw::To, "`to` with the sampled value's high bound")?;
+            let to = self.expr()?;
+            bindings.push(TryBinding { name, from, to });
+            if self.eat_tok(&Tok::Comma).is_none() {
+                break;
+            }
+        }
+        let body = self.block("This property needs a body indented under its header.")?;
+        let span = start.to(body.span);
+        Ok(Stmt::TryMany { times, bindings, body, span })
+    }
+
     fn test_decl(&mut self) -> PResult<TestDecl> {
         let start = self.expect_kw(Kw::Test, "the word `test`")?;
         let (name, name_span) = match self.peek_tok() {
@@ -1685,6 +1740,7 @@ impl<'src> Parser<'src> {
                 let full = span.to(expr_span(&expr));
                 Ok(Some(Stmt::CheckThat { expr, span: full }))
             }
+            Item::Kw(Kw::Try) => self.try_many_stmt().map(Some),
             // Any expression-shaped start: a flowing call used for effect (`say …`,
             // `ask …`, `bump c`) or a bare name (exprstmt, 7.15).
             _ => {
@@ -3519,6 +3575,8 @@ fn kw_text(kw: Kw) -> &'static str {
         TimesWord => "times",
         Using => "using",
         While => "while",
+        Try => "try",
+        Many => "many",
         ForEach => "for each",
         In => "in",
         Stop => "stop",

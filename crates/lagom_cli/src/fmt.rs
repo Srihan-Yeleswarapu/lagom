@@ -382,6 +382,21 @@ fn format_stmt_indented(out: &mut String, s: &Stmt, depth: usize) {
             format_expr(out, expr, 0, depth);
             out.push('\n');
         }
+        Stmt::TryMany { times, bindings, body, .. } => {
+            out.push_str(&format!("try {times} random "));
+            for (i, b) in bindings.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&b.name.display());
+                out.push_str(" from ");
+                format_expr(out, &b.from, 0, depth);
+                out.push_str(" to ");
+                format_expr(out, &b.to, 0, depth);
+            }
+            out.push('\n');
+            format_block(out, body, depth + 1);
+        }
         Stmt::Match { scrutinee, arms, otherwise, .. } => {
             out.push_str("match ");
             format_expr(out, scrutinee, 0, depth);

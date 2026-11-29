@@ -1282,7 +1282,7 @@ impl Interp {
                 };
                 Step::Continue
             }
-            Instr::Check { value, cmp, span } => {
+            Instr::Check { value, cmp, context, span } => {
                 let v = self.read(value, locals);
                 if matches!(v, Value::Boolean(true)) {
                     return Step::Continue;
@@ -1300,6 +1300,18 @@ impl Interp {
                         )
                     }
                     None => "check failed".to_string(),
+                };
+                // A property failure names the sampled inputs that broke it.
+                let detail = if context.is_empty() {
+                    detail
+                } else {
+                    let sampled: Vec<String> = context
+                        .iter()
+                        .map(|(name, op)| {
+                            format!("{name} = {}", self.read(op, locals).format())
+                        })
+                        .collect();
+                    format!("{detail} (counterexample: {})", sampled.join(", "))
                 };
                 Step::Exit(Exit::Trap(Trap { message: detail, span: *span }))
             }
