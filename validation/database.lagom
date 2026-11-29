@@ -143,11 +143,33 @@ otherwise
     make script equal to result
     make commands equal to split script and "\n"
     make changing broken equal to false
+    make changing snapshot equal to a map from "" to ""
+    make changing transacting equal to false
     repeat for each command in commands
       if size of command is greater than 0
         make parts equal to command parts of command
         make count equal to size of parts
-        if count is equal to 1 and parts at 0 is equal to "count"
+        if count is equal to 1 and parts at 0 is equal to "begin"
+          if transacting
+            say "already in a transaction"
+          otherwise
+            set snapshot to data
+            set transacting to true
+            say "began"
+        otherwise if count is equal to 1 and parts at 0 is equal to "commit"
+          if transacting
+            set transacting to false
+            say "committed"
+          otherwise
+            say "no transaction"
+        otherwise if count is equal to 1 and parts at 0 is equal to "rollback"
+          if transacting
+            set data to snapshot
+            set transacting to false
+            say "rolled back"
+          otherwise
+            say "no transaction"
+        otherwise if count is equal to 1 and parts at 0 is equal to "count"
           make total equal to (size of data) - 1
           say "count: {total}"
         otherwise if count is equal to 1 and parts at 0 is equal to "clear"
@@ -201,7 +223,12 @@ otherwise
           set broken to true
 
     # The script is all-or-nothing: an unknown command rolls the run back,
-    # leaving the store file exactly as it was.
+    # leaving the store file exactly as it was. An unclosed transaction is
+    # rolled back before that decision.
+    if transacting
+      set data to snapshot
+      set transacting to false
+      say "unclosed transaction rolled back"
     if broken
       say "rolled back"
     if broken is equal to false

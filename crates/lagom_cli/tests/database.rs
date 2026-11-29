@@ -121,6 +121,30 @@ fn database_round_trips_tabs_and_newlines() {
 }
 
 #[test]
+fn database_transactions_roll_back_and_commit() {
+    let check = |script: &str, expected: &str, expected_saved: &str| {
+        for trace in [false, true] {
+            let (code, text, saved) = run_with(script, trace);
+            assert_eq!(code, 0, "{text}");
+            let visible = text.split("---- trace ----").next().unwrap().trim_end();
+            assert_eq!(visible, expected.trim_end(), "trace={trace}");
+            assert_eq!(saved, expected_saved, "trace={trace}");
+        }
+    };
+
+    check(
+        "begin\nset temp 1\nrollback\ncount\n",
+        "loaded 2 rows\nbegan\nset temp\nrolled back\ncount: 2\nsaved\n",
+        "ana\t11\nbo\t12",
+    );
+    check(
+        "begin\nset temp 1\ncommit\ncount\n",
+        "loaded 2 rows\nbegan\nset temp\ncommitted\ncount: 3\nsaved\n",
+        "ana\t11\nbo\t12\ntemp\t1",
+    );
+}
+
+#[test]
 fn database_interpreter_matches_native() {
     let (code, text, saved) = run(true);
     assert_eq!(code, 0, "{text}");
