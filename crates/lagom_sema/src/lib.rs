@@ -226,6 +226,12 @@ pub enum CheckedStmtKind {
     },
     /// `wait for all tasks` — the explicit region join (14.2).
     WaitForAllTasks,
+    /// `unsafe [because …]` block (18.1): the accountability region. The
+    /// body is checked in the enclosing context; the node survives so a later
+    /// raw-operation slice can gate operations at this boundary.
+    Unsafe {
+        body: Vec<CheckedStmt>,
+    },
 }
 
 /// The checked form of one `when` pattern: types resolved against the
@@ -2503,6 +2509,44 @@ impl<'a> Checker<'a> {
                 otherwise,
                 span,
             } => self.check_match(scrutinee, arms, otherwise, *span),
+            Stmt::Unsafe { because, body, span } => {
+                // 18.1: every `unsafe` region carries its reason. This is a
+                // lint-*error* by design — an unaccountable escape hatch is
+                // rejected wherever it compiles, not warned about.
+                let has_reason = matches!(
+                    because.as_deref().map(str::trim),
+                    Some(reason) if !reason.is_empty()
+                );
+                if !has_reason {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0401",
+                            "This `unsafe` region does not say why it is unsafe.",
+                            *span,
+                        )
+                        .with_explanation(
+                            "Unsafe regions are accountable, not forbidden: the `because` line is the contract that tells a reader (and you, later) what justifies leaving the safe language. Without it the region is an unexplained escape hatch.",
+                        )
+                        .with_fix(
+                            "unsafe because calling a C function that needs a raw buffer",
+                        )
+                        .with_fix_why(
+                            "the written reason is what turns an escape hatch into a reviewed decision.",
+                        )
+                        .with_note(
+                            "If nothing in the region needs unsafe powers, delete the `unsafe` block and keep its statements.",
+                        ),
+                    );
+                }
+                // The region is transparent to checking: its body is checked
+                // in a nested scope of the enclosing function, so bindings
+                // stay local and the region cannot smuggle names out.
+                let checked = self.check_block_stmts(body);
+                CheckedStmt {
+                    kind: CheckedStmtKind::Unsafe { body: checked },
+                    span: *span,
+                }
+            }
             Stmt::StartTask {
                 body,
                 keep_going,
@@ -7270,6 +7314,7 @@ fn s_stmt_span(s: &Stmt) -> Span {
         | Stmt::Match { span, .. }
         | Stmt::ExprStmt { span, .. }
         | Stmt::StartTask { span, .. }
+        | Stmt::Unsafe { span, .. }
         | Stmt::WaitForAllTasks { span } => *span,
         Stmt::Repeat(r) => *repeat_span(r),
     }

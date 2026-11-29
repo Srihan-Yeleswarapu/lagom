@@ -1282,6 +1282,7 @@ impl<'src> Parser<'src> {
             }
             Item::Kw(Kw::Attempt) => self.attempt_stmt().map(Some),
             Item::Kw(Kw::StartTask) => self.start_task_stmt().map(Some),
+            Item::Kw(Kw::Unsafe) => self.unsafe_stmt().map(Some),
             Item::Kw(Kw::WaitForAllTasks) => {
                 self.bump();
                 self.end_of_line("`wait for all tasks`")?;
@@ -1529,6 +1530,71 @@ impl<'src> Parser<'src> {
         let body = self.block("After `start a task`, indent the task's body.")?;
         let span = start.to(body.span);
         Ok(Stmt::StartTask { body, keep_going, span })
+    }
+
+    /// `unsafe [because "<reason>"]` block (18.1). The justification is
+    /// optional in the grammar and required by the checker (E0401) — the
+    /// parser only rejects a `because` with no quoted reason (E0400), which
+    /// is a malformed line rather than an unaccountable region.
+    fn unsafe_stmt(&mut self) -> PResult<Stmt> {
+        let start = self.expect_kw(Kw::Unsafe, "the word `unsafe`")?;
+        let at_line_end = |p: &Self| {
+            matches!(
+                p.peek().0,
+                Item::Tok(Tok::Newline) | Item::Tok(Tok::Dedent) | Item::Tok(Tok::Eof)
+            )
+        };
+        let because = if self.eat_kw(Kw::Because).is_some() {
+            if at_line_end(self) {
+                let (_, span) = self.peek();
+                self.errors.push(
+                    Diagnostic::error(
+                        "E0400",
+                        "`unsafe because` needs a one-line reason.",
+                        span,
+                    )
+                    .with_explanation(
+                        "The word `because` promises a reason; a bare `because` leaves the contract empty, so a reader cannot tell what the escape hatch is for.",
+                    )
+                    .with_fix("unsafe because calling a C function that needs a raw buffer")
+                    .with_fix_why(
+                        "the written reason is what turns an escape hatch into a reviewed decision.",
+                    ),
+                );
+                return Err(());
+            }
+            // The documented style writes the justification as words
+            // (`unsafe because calling a C function …`, 18.1's example); a
+            // quoted reason is also accepted (7.15 spells the slot as a text
+            // literal). Both store the same unquoted reason, so the checker
+            // and formatter have one representation.
+            let quoted = match (self.peek().0, self.peek_at(1).0) {
+                (
+                    Item::Tok(Tok::Text(text)),
+                    Item::Tok(Tok::Newline) | Item::Tok(Tok::Dedent) | Item::Tok(Tok::Eof),
+                ) => Some(text.clone()),
+                _ => None,
+            };
+            Some(match quoted {
+                Some(text) => {
+                    self.bump();
+                    text
+                }
+                None => {
+                    let start_off = self.peek().1.start;
+                    let mut end_off = start_off;
+                    while !at_line_end(self) {
+                        end_off = self.bump().1.end;
+                    }
+                    self.src[start_off..end_off].trim().to_string()
+                }
+            })
+        } else {
+            None
+        };
+        let body = self.block("After `unsafe`, indent the region's body.")?;
+        let span = start.to(body.span);
+        Ok(Stmt::Unsafe { because, body, span })
     }
 
     /// `attempt orexpr [tail]` — ONE production for statement and expression
@@ -3070,6 +3136,8 @@ fn kw_text(kw: Kw) -> &'static str {
         WaitForAllTasks => "wait for all tasks",
         StartTask => "start a task",
         KeepGoing => "keep going",
+        Unsafe => "unsafe",
+        Because => "because",
         AChannelOf => "a channel of",
         Kind => "kind",
         Match => "match",

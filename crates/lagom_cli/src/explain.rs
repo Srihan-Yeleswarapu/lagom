@@ -9,6 +9,18 @@
 /// The write-up for a code, if one exists.
 pub fn lookup(code: &str) -> Option<String> {
     let body = match code {
+        "E0400" => (
+            "`unsafe because` needs a one-line reason.",
+            "The word `because` promises a reason. A bare `because` leaves the contract empty, so a reader cannot tell what the escape hatch is for — and there is nothing to review later. Write the reason as words on the same line as `unsafe`.",
+            "unsafe because reading a device register",
+            "Unsafe regions (18.1)",
+        ),
+        "E0401" => (
+            "This `unsafe` region does not say why it is unsafe.",
+            "Every `unsafe` region is accountable: the `because` line is the contract that says what justifies leaving the safe language. Without it the region is an unexplained escape hatch, so the compiler refuses it rather than letting an unexplained risk ship. Unsafe is not forbidden here — it is reviewed.",
+            "unsafe because calling a C function that needs a raw buffer",
+            "Unsafe regions (18.1)",
+        ),
         "E0330" => (
             "A name can only mean one thing.",
             "You made the same name twice. If you need a second value, pick a different name; if you want to change the value, make the first one `changing` and use `set`.",

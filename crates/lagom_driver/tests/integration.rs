@@ -578,6 +578,18 @@ fn native_dev_build_reports_provenance_and_release_stays_silent() {
 }
 
 // ---------------------------------------------------------------------------
+// 18.1: the `unsafe` region is accountable. It has no runtime
+// representation yet — the M3 slice ships the accountability contract; the
+// raw-operation surface lands with FFI — so a reasoned region runs its body.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unsafe_region_runs_and_keeps_its_reason() {
+    let src = "unsafe because reading a device register\n    say \"device\"\n";
+    assert_says("unsafe_region", src, &["device"]);
+}
+
+// ---------------------------------------------------------------------------
 // Invalid programs: student diagnostics, never a compiler crash
 // ---------------------------------------------------------------------------
 

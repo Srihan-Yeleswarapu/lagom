@@ -332,6 +332,23 @@ fn format_stmt_indented(out: &mut String, s: &Stmt, depth: usize) {
                 format_block(out, block, depth + 2);
             }
         }
+        // 18.1: the justification is part of the region's contract, so the
+        // formatter re-emits it in its quoted form (the `because` line is
+        // what the checker reads, and a lossy formatter would eat it).
+        Stmt::Unsafe { because, body, .. } => {
+            match because {
+                Some(reason) => {
+                    // The documented style is words, not a quoted literal
+                    // (18.1's example and every demo section): the reason is
+                    // a one-line justification, re-emitted verbatim.
+                    out.push_str("unsafe because ");
+                    out.push_str(reason);
+                    out.push('\n');
+                }
+                None => out.push_str("unsafe\n"),
+            }
+            format_block(out, body, depth + 1);
+        }
         Stmt::ExprStmt { expr, .. } => {
             format_expr(out, expr, 0, depth);
             out.push('\n');

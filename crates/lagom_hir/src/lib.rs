@@ -198,6 +198,13 @@ pub enum HirStmtKind {
         arms: Vec<(HirPattern, Vec<HirStmt>)>,
         otherwise: Option<Vec<HirStmt>>,
     },
+    /// `unsafe [because …]` (18.1): the accountability region. It has no
+    /// runtime representation — MIR emits its body inline — but the node
+    /// survives so a later raw-operation slice can gate operations at the
+    /// region boundary without re-parsing.
+    Unsafe {
+        body: Vec<HirStmt>,
+    },
 }
 
 /// A checked `when` pattern (7.12/7.15's pattern production).
@@ -562,6 +569,9 @@ impl<'t> Lowerer<'t> {
                     body: body.into_iter().map(|s| self.stmt(s)).collect(),
                 }
             }
+            CheckedStmtKind::Unsafe { body } => HirStmtKind::Unsafe {
+                body: body.into_iter().map(|s| self.stmt(s)).collect(),
+            },
             CheckedStmtKind::Stop => HirStmtKind::Stop,
             CheckedStmtKind::Next => HirStmtKind::Next,
             CheckedStmtKind::GiveBack { value } => HirStmtKind::Return {

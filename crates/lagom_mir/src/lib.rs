@@ -1554,6 +1554,13 @@ impl FunctionLowerer {
                 self.emit(Instr::DrainTasks { span });
                 self.saw_spawn = false;
             }
+            // 18.1: the `unsafe` region is transparent at runtime — its body
+            // is the enclosing body. The accountability check lives in sema.
+            lagom_hir::HirStmtKind::Unsafe { body } => {
+                for s in body {
+                    self.stmt(s);
+                }
+            }
             // 14.3 channels: send is a statement (queues a copy); receive in
             // statement position discards the value.
             lagom_hir::HirStmtKind::SendToChannel { value, channel } => {
@@ -2488,6 +2495,10 @@ fn collect_free_stmt(kind: &lagom_hir::HirStmtKind, bound: &[String], out: &mut 
             }
         }
         S::RepeatCount { body, .. } => walk_stmts(body, bound, out),
+        // 18.1: the region is transparent — its body's free names are the
+        // enclosing body's, so a lambda capturing through an `unsafe` region
+        // sees them.
+        S::Unsafe { body } => walk_stmts(body, bound, out),
         S::RepeatWhile { cond, body } => {
             collect_free(&cond.kind, bound, out);
             walk_stmts(body, bound, out);

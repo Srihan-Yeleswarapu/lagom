@@ -257,6 +257,16 @@ pub enum Stmt {
     /// phrase-token needs no payload; the join's failure surface is the
     /// supervision rule.
     WaitForAllTasks { span: Span },
+    /// `unsafe [because "<reason>"]` block (18.1): the accountability region.
+    /// The `because` justification is required by the checker (an `unsafe`
+    /// without one is a compile error), and the reason is kept so a later
+    /// raw-operation slice can report it without re-parsing. The region has
+    /// no runtime representation: its body is the enclosing body.
+    Unsafe {
+        because: Option<String>,
+        body: Block,
+        span: Span,
+    },
 }
 
 /// Patterns (7.15's `pattern` production, M1):

@@ -113,6 +113,12 @@ pub enum Kw {
     StartTask,
     KeepGoing,
     WaitForAllTasks,
+    /// `unsafe` (18.1) — the accountability region head. Reserved so no name
+    /// can be mistaken for an escape hatch.
+    Unsafe,
+    /// `because` (18.1) — the required justification word. A phrase-token so
+    /// no name run can absorb it.
+    Because,
 
     // expressions
     And,
@@ -618,6 +624,8 @@ const PHRASES: &[&[&str]] = &[
     // 10.4: the finalizer header — four plain words, matched as one phrase
     // before any single-word head (10.2 comment applies: longest match wins).
     &["before", "last", "reference", "disappears"],
+    &["unsafe"],
+    &["because"],
     &["class"],
     &["can"],
     &["construction"],
@@ -754,6 +762,8 @@ fn phrase_kw(phrase: &[&str]) -> Kw {
         ["function"] => Function,
         ["construction"] => Construction,
         ["before", "last", "reference", "disappears"] => BeforeLastReferenceDisappears,
+        ["unsafe"] => Unsafe,
+        ["because"] => Because,
         ["structure"] => Structure,
         ["repeat"] => Repeat,
         ["increase"] => Increase,
@@ -897,11 +907,63 @@ fn foreign_punctuation_hint(
     })
 }
 
+/// `unsafe because <reason>` — the justification is free prose, not code:
+/// 18.1's own example contains a capital (`calling a C function …`), and a
+/// reason may carry punctuation no expression would accept. Recognizing the
+/// head here lets the rest of the line be one text token without teaching the
+/// identifier scanner to accept capitals or inventing a comment syntax.
+/// Returns `(line_lead, because_start, reason_start, line_end)`; `None` when
+/// the line is not an `unsafe because` header, when the reason is empty (the
+/// parser emits E0400), or when it is quoted (the normal scanner reads it, so
+/// escapes behave).
+fn unsafe_because_head(src: &str) -> Option<(usize, usize, usize, usize)> {
+    let lead = src.len() - src.trim_start().len();
+    let line = src.trim_end();
+    let body = line.get(lead..)?;
+    let rest = body.strip_prefix("unsafe")?;
+    if !rest.starts_with(|c: char| c.is_whitespace()) {
+        return None;
+    }
+    let after = rest.trim_start();
+    let because_start = line.len() - after.len();
+    let tail = after.strip_prefix("because")?;
+    if !(tail.is_empty() || tail.starts_with(|c: char| c.is_whitespace())) {
+        return None;
+    }
+    let reason_raw = &line[because_start + "because".len()..];
+    let trimmed = reason_raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('"') {
+        return None;
+    }
+    let leading = reason_raw.len() - reason_raw.trim_start().len();
+    Some((
+        lead,
+        because_start,
+        because_start + "because".len() + leading,
+        line.len(),
+    ))
+}
+
 fn scan_line(line: &LogicalLine) -> (Vec<(Item, Span)>, Vec<Diagnostic>) {
     let mut sc = LineScan {
         items: Vec::new(),
         errors: Vec::new(),
     };
+    // 18.1: the accountability header is lexed as a head plus one prose token.
+    if let Some((lead, because_start, reason_start, reason_end)) = unsafe_because_head(&line.joined) {
+        sc.push_kw(Kw::Unsafe, lead, lead + "unsafe".len());
+        sc.push_kw(
+            Kw::Because,
+            because_start,
+            because_start + "because".len(),
+        );
+        sc.push_tok(
+            Tok::Text(line.joined[reason_start..reason_end].trim().to_string()),
+            reason_start,
+            reason_end,
+        );
+        return (sc.items, sc.errors);
+    }
     let src = &line.joined;
     let bytes = src.as_bytes();
     let mut pos = 0usize;
