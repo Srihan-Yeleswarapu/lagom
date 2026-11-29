@@ -12,6 +12,45 @@
 
 use files
 
+# Split a command into tokens, honouring double quotes so keys and values
+# may contain spaces: `set "ana maria" "likes tea"`. Quotes are removed.
+# Backslash escapes are not interpreted; a token cannot contain a tab or a
+# newline, which the store's line format could not represent anyway.
+function command parts
+  takes text called line
+  returns a list of text
+  make changing index equal to 0
+  make changing quoted equal to false
+  make changing token equal to ""
+  make changing tokens equal to ""
+  repeat while index is less than size of line
+    make ch equal to line at index
+    if ch is equal to "\""
+      if quoted
+        set quoted to false
+      otherwise
+        set quoted to true
+    otherwise
+      if ch is equal to " "
+        if quoted is equal to false
+          if size of token is greater than 0
+            make changing joined equal to token
+            if size of tokens is greater than 0
+              set joined to "{tokens}\t{token}"
+            set tokens to joined
+            set token to ""
+        otherwise
+          set token to "{token}{ch}"
+      otherwise
+        set token to "{token}{ch}"
+    increase index by 1
+  if size of token is greater than 0
+    make changing tail equal to token
+    if size of tokens is greater than 0
+      set tail to "{tokens}\t{token}"
+    set tokens to tail
+  gives back split tokens and "\t"
+
 attempt open file "database_store.txt" if it fails then
   say "cannot open the database: {problem}"
 otherwise
@@ -40,7 +79,7 @@ otherwise
     make commands equal to split script and "\n"
     repeat for each command in commands
       if size of command is greater than 0
-        make parts equal to split command and " "
+        make parts equal to command parts of command
         make count equal to size of parts
         if count is equal to 1 and parts at 0 is equal to "list"
           say "rows:"

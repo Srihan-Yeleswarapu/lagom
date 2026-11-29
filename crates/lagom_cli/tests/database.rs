@@ -37,7 +37,7 @@ fn run(trace: bool) -> (i32, String, String) {
     fs::write(dir.join("database_store.txt"), "ana\t11\nbo\t12\n").unwrap();
     fs::write(
         dir.join("database_script.txt"),
-        "list\nget ana\nget zed\nset ana 99\nset cy 30\ndelete bo\ndelete zed\nget bo\nlist\n",
+        "list\nget ana\nget zed\nset ana 99\nset cy 30\nset \"ana maria\" \"likes tea\"\nget \"ana maria\"\ndelete bo\ndelete zed\nget bo\nlist\n",
     )
     .unwrap();
     let exe = env!("CARGO_BIN_EXE_lagom");
@@ -67,12 +67,15 @@ ana=11
 missing: zed
 set ana
 set cy
+set ana maria
+ana maria=likes tea
 deleted bo
 missing: zed
 missing: bo
 rows:
   ana=99
   cy=30
+  ana maria=likes tea
 saved
 ";
 
@@ -81,7 +84,7 @@ fn database_native_persists_and_iterates_maps() {
     let (code, text, saved) = run(false);
     assert_eq!(code, 0, "{text}");
     assert_eq!(text, OUTPUT);
-    assert_eq!(saved, "ana\t99\ncy\t30");
+    assert_eq!(saved, "ana\t99\ncy\t30\nana maria\tlikes tea");
 }
 
 #[test]
@@ -91,5 +94,5 @@ fn database_interpreter_matches_native() {
     // `--trace` appends the LOM timeline after the program's own output.
     let visible = text.split("---- trace ----").next().unwrap().trim_end();
     assert_eq!(visible, OUTPUT.trim_end());
-    assert_eq!(saved, "ana\t99\ncy\t30");
+    assert_eq!(saved, "ana\t99\ncy\t30\nana maria\tlikes tea");
 }
