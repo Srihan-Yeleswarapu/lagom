@@ -837,7 +837,12 @@ impl<'t> Lowerer<'t> {
                             name: None,
                         },
                         ty: Type::Error,
-                        span: lspan,
+                        // The closure VALUE is built at the spawn statement;
+                        // its body's first line belongs to the synthetic
+                        // function, not to the enclosing frame. Keeping lspan
+                        // here made a breakpoint on a task-body line stop in
+                        // the spawner before the task ever ran.
+                        span,
                     },
                     keep_going,
                 }

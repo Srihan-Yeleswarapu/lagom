@@ -279,6 +279,73 @@ fn a_breakpoint_reports_the_frame_scope_and_values_then_continues() {
 }
 
 #[test]
+fn a_task_body_breakpoint_reports_the_task_frame() {
+    let path = write(concat!(
+        "make messages equal to a channel of text\n",
+        "start a task\n",
+        "    make note equal to \"from task\"\n",
+        "    send note to messages\n",
+        "wait for all tasks\n",
+        "say receive from messages\n",
+    ));
+    let program = path.display().to_string();
+    let mut session = Session::start(&path);
+    session.initialize();
+
+    let launch = session.request(
+        "launch",
+        json!({ "program": program, "stopOnEntry": false }),
+    );
+    assert!(session.response(launch)["success"].as_bool() == Some(true));
+    let set = session.request(
+        "setBreakpoints",
+        json!({
+            "source": { "path": program },
+            "breakpoints": [{ "line": 4 }]
+        }),
+    );
+    assert!(session.response(set)["success"].as_bool() == Some(true));
+    let done = session.request("configurationDone", json!({}));
+    assert!(session.response(done)["success"].as_bool() == Some(true));
+
+    let stopped = session.event("stopped");
+    assert_eq!(
+        stopped["body"]["reason"].as_str(),
+        Some("breakpoint"),
+        "the task-body breakpoint is the first stop: {stopped}"
+    );
+    let stack = session.request("stackTrace", json!({ "threadId": 1 }));
+    let stack = session.response(stack);
+    assert_eq!(
+        stack["body"]["stackFrames"][0]["line"].as_i64(),
+        Some(4),
+        "the frame points into the task body, not the spawn: {stack}"
+    );
+    assert_eq!(
+        stack["body"]["stackFrames"][0]["name"].as_str(),
+        Some("a lambda in `main`"),
+        "the synthetic task frame gets a student-facing label: {stack}"
+    );
+    let variables = session.request("variables", json!({ "variablesReference": 1 }));
+    let variables = session.response(variables);
+    assert_eq!(
+        variable(&variables, "note")["value"].as_str(),
+        Some("from task"),
+        "the task's binding is visible: {variables}"
+    );
+
+    let cont = session.request("continue", json!({ "threadId": 1 }));
+    assert!(session.response(cont)["success"].as_bool() == Some(true));
+    let output = session.event("output");
+    assert_eq!(output["body"]["output"].as_str(), Some("from task\n"));
+    let exited = session.event("exited");
+    assert_eq!(exited["body"]["exitCode"].as_i64(), Some(0));
+    session.event("terminated");
+    session.wait();
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
 fn stop_on_entry_then_continue_then_instruction_step() {
     let path = write("make score equal to 7\nsay score plus 1\n");
     let program = path.display().to_string();

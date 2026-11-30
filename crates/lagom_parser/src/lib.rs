@@ -2768,6 +2768,21 @@ impl<'src> Parser<'src> {
 
     fn try_name_or_call(&mut self) -> PResult<Expr> {
         let callee = self.parse_name("a value or a call")?;
+        // 14.3: `send` is reserved channel vocabulary, not a user call head.
+        // A bound value must not be absorbed into the multi-word run:
+        // `send note to messages` splits into `send(note) to messages` here,
+        // while the literal forms (`send "hello" to messages`) already split
+        // naturally. Parentheses remain the way to send a larger expression.
+        if callee.words.len() >= 2 && callee.words[0] == "send" {
+            let head = Name { words: vec![callee.words[0].clone()], span: callee.span };
+            let value = Name { words: callee.words[1..].to_vec(), span: callee.span };
+            let span = value.span;
+            let first = Box::new(Arg {
+                expr: Box::new(Expr::Name { name: value, span }),
+                span,
+            });
+            return self.finish_call_after_first(head, Some(first));
+        }
         // 7.1/S-14: `say`/`ask` are ordinary standard-module functions whose
         // readable sentence form puts the value after the head word. When a
         // multi-word run starts with one of them and an infix operator
@@ -3177,8 +3192,7 @@ impl Parser<'_> {
 
     /// The unified call grammar (7.15, R-1): first positional arg, prepositional
     /// args, `and`-separated args, then `with`-labeled suffixes.
-    fn finish_call(&mut self, mut callee: Name) -> PResult<Expr> {
-        let start = callee.span;
+    fn finish_call(&mut self, callee: Name) -> PResult<Expr> {
         let first = if self.starts_additive() {
             // R-4: arguments bind at the additive level — a comparison that
             // follows belongs to the enclosing context (7.15:
@@ -3190,6 +3204,17 @@ impl Parser<'_> {
         } else {
             None
         };
+        self.finish_call_after_first(callee, first)
+    }
+
+    /// The prep/`and`/`with`/`using`/`where` tail, reused when the caller has
+    /// already parsed the first argument (14.3's `send note to ch`).
+    fn finish_call_after_first(
+        &mut self,
+        mut callee: Name,
+        first: Option<Box<Arg>>,
+    ) -> PResult<Expr> {
+        let start = callee.span;
         let mut preps = Vec::new();
         loop {
             let prep = match self.peek_kw() {
@@ -3991,6 +4016,24 @@ mod tests {
                 }
                 other => panic!("{other:?}"),
             },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn send_to_accepts_a_bound_name_value() {
+        let p = parse_ok("send note to messages");
+        match single_expr(&p) {
+            Expr::Call(c) => {
+                assert_eq!(c.callee.display(), "send");
+                let first = c.first.as_deref().expect("the bound value is the first argument");
+                match first.expr.as_ref() {
+                    Expr::Name { name, .. } => assert_eq!(name.display(), "note"),
+                    other => panic!("{other:?}"),
+                }
+                assert_eq!(c.preps.len(), 1);
+                assert_eq!(c.preps[0].0, Prep::To);
+            }
             other => panic!("{other:?}"),
         }
     }

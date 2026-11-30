@@ -122,6 +122,38 @@ fn a_function_frame_pauses_with_its_parameters() {
     assert!(text.trim_end().ends_with("42"), "{text}");
 }
 
+/// A breakpoint inside a task body stops in the task's synthetic frame, not
+/// at the spawn in the enclosing frame; a channel send is reachable there.
+#[test]
+fn a_task_body_breakpoint_pauses_in_the_task_frame() {
+    let path = write(concat!(
+        "make messages equal to a channel of text\n",
+        "start a task\n",
+        "    make note equal to \"from task\"\n",
+        "    send note to messages\n",
+        "wait for all tasks\n",
+        "say receive from messages\n",
+    ));
+    let (code, text) = debug(
+        &[path.to_str().unwrap(), "--break", "4"],
+        "locals\ncontinue\n",
+    );
+    let _ = fs::remove_file(&path);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(
+        text.matches("paused at line").count(),
+        1,
+        "the spawn frame must not claim the task-body line:\n{text}"
+    );
+    assert!(
+        text.contains("paused at line 4 in a lambda in `main`"),
+        "{text}"
+    );
+    assert!(text.contains("note = from task"), "{text}");
+    assert!(!text.contains("%lambda"), "{text}");
+    assert!(text.trim_end().ends_with("from task"), "{text}");
+}
+
 /// The teaching pane reports the values that changed between two stops:
 /// the first sighting is new, the second is a change with both values.
 #[test]

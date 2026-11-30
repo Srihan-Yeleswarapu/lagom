@@ -19,11 +19,23 @@ use std::path::PathBuf;
 use lagom_diagnostics::Span;
 
 use super::args::{read_source, render_failure, report_outcome, CliError, CliResult};
+use super::profile::friendly_fn;
 use super::teaching::ChangeTracker;
 
 pub(crate) fn line_at(src: &str, offset: usize) -> usize {
     let end = offset.min(src.len());
     src.as_bytes()[..end].iter().filter(|b| **b == b'\n').count() + 1
+}
+
+/// A stopped frame's display label. User functions get source-style backticks;
+/// a friendly synthetic label (already naming its owner in backticks) is left
+/// alone so the prompt does not nest punctuation.
+pub(crate) fn frame_label(function: &str) -> String {
+    if function.contains('`') {
+        function.to_string()
+    } else {
+        format!("`{function}`")
+    }
 }
 
 struct TermDebug {
@@ -61,7 +73,7 @@ impl TermDebug {
     fn prompt(&mut self, function: &str, span: Span, locals: &[(String, String)]) -> bool {
         let line = line_at(&self.src, span.start);
         let source_line = self.src.lines().nth(line.saturating_sub(1)).unwrap_or("");
-        println!("\npaused at line {line} in `{function}`");
+        println!("\npaused at line {line} in {}", frame_label(function));
         println!("  {line:>3} | {source_line}");
         let changes = self.tracker.observe(function, locals);
         if !changes.is_empty() {
@@ -187,7 +199,7 @@ impl lagom_interp::DebugHook for TermDebug {
     }
 
     fn pause(&mut self, function: &str, span: Span, locals: &[(String, String)]) -> bool {
-        self.prompt(function, span, locals)
+        self.prompt(&friendly_fn(function), span, locals)
     }
 }
 

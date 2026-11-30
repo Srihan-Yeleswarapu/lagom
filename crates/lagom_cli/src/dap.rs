@@ -29,8 +29,9 @@ use lagom_diagnostics::Span;
 use serde_json::{json, Value};
 
 use super::args::{read_source, render_failure, CliError, CliResult};
-use super::debug::line_at;
+use super::debug::{frame_label, line_at};
 use super::lsp::read_message;
+use super::profile::friendly_fn;
 use super::teaching::ChangeTracker;
 
 /// One message from the client reader thread.
@@ -776,9 +777,10 @@ impl lagom_interp::DebugHook for DapHook {
             return false;
         }
         let reason = self.pending_reason;
-        let changes = self.tracker.observe(function, locals);
+        let function = friendly_fn(function);
+        let changes = self.tracker.observe(&function, locals);
         self.paused = Some(Paused {
-            function: function.to_string(),
+            function: function.clone(),
             span,
             locals: locals.to_vec(),
         });
@@ -791,7 +793,10 @@ impl lagom_interp::DebugHook for DapHook {
                     "reason": reason,
                     "threadId": 1,
                     "allThreadsStopped": true,
-                    "description": format!("paused at line {line} in `{function}`"),
+                    "description": format!(
+                        "paused at line {line} in {}",
+                        frame_label(&function)
+                    ),
                 }),
             );
             if !changes.is_empty() {
