@@ -202,6 +202,14 @@ fn a_breakpoint_reports_the_frame_scope_and_values_then_continues() {
         Some("breakpoint"),
         "the breakpoint is the stop reason: {stopped}"
     );
+    let teaching = session.event("lagom/teaching");
+    assert!(
+        teaching["body"]["text"]
+            .as_str()
+            .map(|text| text.contains("new score = 7"))
+            .unwrap_or(false),
+        "the teaching pane names the new binding: {teaching}"
+    );
 
     let threads = session.request("threads", json!({}));
     let threads = session.response(threads);

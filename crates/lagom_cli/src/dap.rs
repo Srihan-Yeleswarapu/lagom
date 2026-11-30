@@ -11,7 +11,9 @@
 //! continue, pause-at-next-instruction, one frame with `Locals`
 //! scopes/variables, `evaluate` for a local name, and terminate/disconnect.
 //! Program output streams as DAP `output` events; `ask` reads the lines
-//! supplied by `launch.arguments.stdin`.
+//! supplied by `launch.arguments.stdin`. The teaching pane is the custom
+//! `lagom/teaching` event after each stop (`teaching.rs`), which the VS Code
+//! extension writes to its Lagom output channel.
 //!
 //! Honest boundary: this is the interpreter adapter. Doc 09's native DWARF
 //! story (Cranelift debug info, multi-frame stacks) is the later upgrade; the
@@ -29,6 +31,7 @@ use serde_json::{json, Value};
 use super::args::{read_source, render_failure, CliError, CliResult};
 use super::debug::line_at;
 use super::lsp::read_message;
+use super::teaching::ChangeTracker;
 
 /// One message from the client reader thread.
 enum Incoming {
@@ -477,6 +480,8 @@ struct DapHook {
     pending_reason: &'static str,
     paused: Option<Paused>,
     terminating: bool,
+    /// The teaching pane's memory of the last stop in each function.
+    tracker: ChangeTracker,
 }
 
 impl DapHook {
@@ -502,6 +507,7 @@ impl DapHook {
             pending_reason: "entry",
             paused: None,
             terminating: false,
+            tracker: ChangeTracker::default(),
         }
     }
 
@@ -770,6 +776,7 @@ impl lagom_interp::DebugHook for DapHook {
             return false;
         }
         let reason = self.pending_reason;
+        let changes = self.tracker.observe(function, locals);
         self.paused = Some(Paused {
             function: function.to_string(),
             span,
@@ -787,6 +794,27 @@ impl lagom_interp::DebugHook for DapHook {
                     "description": format!("paused at line {line} in `{function}`"),
                 }),
             );
+            if !changes.is_empty() {
+                let items: Vec<Value> = changes
+                    .iter()
+                    .map(|change| {
+                        json!({
+                            "name": change.name.clone(),
+                            "kind": change.kind(),
+                            "before": change.before.clone(),
+                            "after": change.after.clone(),
+                        })
+                    })
+                    .collect();
+                out.event(
+                    "lagom/teaching",
+                    json!({
+                        "reason": reason,
+                        "text": ChangeTracker::render(&changes).join("\n"),
+                        "changes": items,
+                    }),
+                );
+            }
         }
         loop {
             match self.rx.recv() {

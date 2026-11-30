@@ -53,6 +53,9 @@ test("the manifest contributes the Lagom debugger", () => {
     manifest.activationEvents.includes("onDebugResolve:lagom"),
     "the extension wakes when the debugger resolves"
   );
+  const source = readFileSync(path.join(extension, "extension.js"), "utf8");
+  assert.match(source, /registerDebugAdapterTrackerFactory/, "the debugger tracker is registered");
+  assert.match(source, /lagom\/teaching/, "the tracker consumes the teaching event");
 });
 
 test("every grammar pattern compiles as a regular expression", () => {

@@ -22,6 +22,7 @@ mod fuzz;
 mod bind;
 mod dap;
 mod debug;
+mod teaching;
 mod audit;
 mod help;
 mod license;

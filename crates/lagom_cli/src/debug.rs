@@ -8,7 +8,9 @@
 //! instruction on that line; at the prompt you can continue, step one
 //! instruction, inspect locals, print a binding, add or delete breakpoints,
 //! or quit. `--dap` switches the same evaluator to the editor adapter (doc 09
-//! §5, `dap.rs`). The paused values are the values a normal run would see.
+//! §5, `dap.rs`). The paused values are the values a normal run would see,
+//! and each stop starts with the teaching pane's `what changed` summary
+//! (`teaching.rs`, shared with the adapter).
 
 use std::collections::HashSet;
 use std::io::{BufRead, Write};
@@ -17,6 +19,7 @@ use std::path::PathBuf;
 use lagom_diagnostics::Span;
 
 use super::args::{read_source, render_failure, report_outcome, CliError, CliResult};
+use super::teaching::ChangeTracker;
 
 pub(crate) fn line_at(src: &str, offset: usize) -> usize {
     let end = offset.min(src.len());
@@ -35,6 +38,8 @@ struct TermDebug {
     /// Breakpoint lines not yet hit on the current line visit (a loop body
     /// re-arms when control leaves the line, so it can stop again next time).
     armed: HashSet<usize>,
+    /// The teaching pane's memory of the last stop in each function.
+    tracker: ChangeTracker,
 }
 
 impl TermDebug {
@@ -49,6 +54,7 @@ impl TermDebug {
             started,
             last_line: None,
             armed: HashSet::new(),
+            tracker: ChangeTracker::default(),
         }
     }
 
@@ -57,6 +63,13 @@ impl TermDebug {
         let source_line = self.src.lines().nth(line.saturating_sub(1)).unwrap_or("");
         println!("\npaused at line {line} in `{function}`");
         println!("  {line:>3} | {source_line}");
+        let changes = self.tracker.observe(function, locals);
+        if !changes.is_empty() {
+            println!("what changed:");
+            for line in ChangeTracker::render(&changes) {
+                println!("  {line}");
+            }
+        }
         loop {
             print!("(lagom) ");
             let _ = std::io::stdout().flush();

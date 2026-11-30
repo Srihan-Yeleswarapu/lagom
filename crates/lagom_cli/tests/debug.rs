@@ -122,6 +122,23 @@ fn a_function_frame_pauses_with_its_parameters() {
     assert!(text.trim_end().ends_with("42"), "{text}");
 }
 
+/// The teaching pane reports the values that changed between two stops:
+/// the first sighting is new, the second is a change with both values.
+#[test]
+fn the_teaching_pane_reports_what_changed() {
+    let path = write("make changing score equal to 1\nincrease score by 1\nsay score\n");
+    let (code, text) = debug(
+        &[path.to_str().unwrap(), "--break", "2,3"],
+        "continue\ncontinue\n",
+    );
+    let _ = fs::remove_file(&path);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("what changed:"), "{text}");
+    assert!(text.contains("new score = 1"), "{text}");
+    assert!(text.contains("score: 1 -> 2"), "{text}");
+    assert!(text.trim_end().ends_with('2'), "{text}");
+}
+
 /// A file with only tests has no program body to debug.
 #[test]
 fn a_test_only_file_is_refused() {

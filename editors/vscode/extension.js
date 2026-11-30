@@ -42,6 +42,19 @@ function activate(context) {
           cwd: workspaceRoot() ?? undefined,
         });
       },
+    }),
+    // The adapter's custom teaching event is the pane: each stop's changes
+    // go to the same Lagom output channel the diagnostics use.
+    vscode.debug.registerDebugAdapterTrackerFactory("lagom", {
+      createDebugAdapterTracker() {
+        return {
+          onDidSendMessage(message) {
+            if (message.type !== "event" || message.event !== "lagom/teaching") return;
+            const text = message.body?.text;
+            if (text) serverOutput.appendLine(`[debug] ${text}`);
+          },
+        };
+      },
     })
   );
 
