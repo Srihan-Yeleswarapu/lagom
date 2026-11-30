@@ -612,6 +612,7 @@ impl Interp {
     /// to its pad (catchable by `attempt`, unhandled otherwise).
     fn drain_tasks(&mut self, functions: &HashMap<&str, &MirFunction>) -> Result<(), String> {
         let tasks = std::mem::take(&mut self.tasks);
+        let joined = tasks.len();
         let mut first_failure: Option<String> = None;
         for (task, keep_going) in tasks {
             let Value::Closure { function, captures } = task else {
@@ -622,15 +623,22 @@ impl Interp {
             // body's list is exactly its captures, which `MakeClosure` packed
             // in formals-then-captures order... zero formals → captures only).
             let list = Value::List(captures);
+            self.record_task(LomEvent::TaskStart {
+                function: function.clone(),
+            });
             // Task records are dev observability, not execution state: release
             // runs pay no clock read, and dev runs stop at a fixed budget.
             let started = self.dev.then(std::time::Instant::now);
             let outcome = self.call_user(&function, vec![list], functions);
+            let failed = matches!(
+                &outcome,
+                CallResult::Fail(_) | CallResult::Exit(Exit::Trap(_))
+            );
+            self.record_task(LomEvent::TaskEnd {
+                function: function.clone(),
+                failed,
+            });
             if let Some(started) = started {
-                let failed = matches!(
-                    &outcome,
-                    CallResult::Fail(_) | CallResult::Exit(Exit::Trap(_))
-                );
                 if self.task_runs.len() < TASK_RUN_BUDGET {
                     self.task_runs.push(TaskRun {
                         function: function.clone(),
@@ -663,6 +671,9 @@ impl Interp {
                     }
                 }
             }
+        }
+        if joined > 0 {
+            self.record_task(LomEvent::TaskJoin { count: joined });
         }
         match first_failure {
             Some(msg) => Err(msg),
@@ -894,6 +905,14 @@ impl Interp {
     fn record_bind(&mut self, name: &str, value: &str, site: usize) {
         if let Some(ring) = &mut self.ring {
             ring.push(LomEvent::Bind { name: name.to_string(), value: value.to_string(), site });
+        }
+    }
+
+    /// Task lifecycle events (doc 06 §10) share the LOM ring with function
+    /// and binding events; release runs have no ring and record nothing.
+    fn record_task(&mut self, event: LomEvent) {
+        if let Some(ring) = &mut self.ring {
+            ring.push(event);
         }
     }
 
@@ -1531,7 +1550,12 @@ impl Interp {
             Instr::SpawnTask { f, keep_going, span } => {
                 let fv = self.read(f, locals);
                 match fv {
-                    Value::Closure { .. } => {
+                    Value::Closure { ref function, .. } => {
+                        let function = function.clone();
+                        self.record_task(LomEvent::TaskSpawn {
+                            function,
+                            keep_going: *keep_going,
+                        });
                         self.tasks.push((fv, *keep_going));
                         Step::Continue
                     }

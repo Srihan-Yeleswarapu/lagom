@@ -939,6 +939,72 @@ otherwise
     assert_says("task_supervision", fail_src, &["caught: boom"]);
 }
 
+/// LOM task events (doc 06 §10) are observational and identical across
+/// backends: spawn, start, failed end, completed join. The interpreter's
+/// report and the native dev build's stderr are the same renderer over the
+/// same event sequence, including the synthetic task's internal name.
+#[test]
+fn task_lom_events_match_across_backends() {
+    let src = "\
+start a task
+    say \"from task\"
+    fail with \"task failed\"
+wait for all tasks
+";
+    let (host, outcome) = lagom_driver::run_interpreted(src, Vec::new(), Some(1));
+    assert!(
+        host.stdout.join("").contains("from task"),
+        "{:?}",
+        host.stdout
+    );
+    let lagom_interp::RunOutcome::Failed { message, report: Some(report) } = outcome else {
+        panic!("expected a dev failure report, got {outcome:?}");
+    };
+    assert!(message.contains("task failed"), "{message}");
+
+    let dev = build_exe("lom_task_events", src, true, true);
+    let (code, stdout, stderr) = run(&dev, "", &[]);
+    assert_ne!(code, 0, "the re-raised task failure must exit non-zero");
+    assert!(stdout.contains("from task"), "{stdout}");
+
+    let lifecycle = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|line| {
+                line.contains("started a task `")
+                    || line.contains("the task `")
+                    || line.contains("waited for ")
+            })
+            .map(str::to_string)
+            .collect()
+    };
+    let interpreted = lifecycle(&report);
+    assert_eq!(interpreted.len(), 4, "spawn/start/end/join: {report}");
+    assert!(interpreted[0].contains("started a task `%lambda"), "{report}");
+    assert!(interpreted[1].contains("began."), "{report}");
+    assert!(interpreted[2].contains("failed."), "{report}");
+    assert!(interpreted[3].contains("waited for 1 task."), "{report}");
+    assert_eq!(
+        interpreted,
+        lifecycle(&stderr),
+        "both backends must emit the same task events:\nnative stderr:\n{stderr}"
+    );
+
+    // The whole rendered report — not just the task lines — must match: the
+    // shared renderer is the contract, and the events feeding it include the
+    // task body's failure and the join's re-raise in the same order.
+    let body = |text: &str| {
+        let at = text
+            .find("— what happened —")
+            .unwrap_or_else(|| panic!("no report body in:\n{text}"));
+        text[at..].trim_end().to_string()
+    };
+    assert_eq!(
+        body(&report),
+        body(&stderr),
+        "both backends must render the same failure report:\nnative stderr:\n{stderr}"
+    );
+}
+
 /// 14.2 nesting: a task inside a task and a task inside a function each join
 /// lexically — the inner wait joins only the inner spawn; the outer region
 /// joins the outer spawn. Both backends agree.

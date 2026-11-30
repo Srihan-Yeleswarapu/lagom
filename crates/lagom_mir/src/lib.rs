@@ -2999,6 +2999,26 @@ pub enum LomEvent {
     FunctionEntry { function: String, args: Vec<(String, String)> },
     Bind { name: String, value: String, site: usize },
     Failure { message: String },
+    /// `start a task` queued its body (doc 06 §10). `keep_going` is the
+    /// supervision mode the spawn declared.
+    TaskSpawn {
+        function: String,
+        keep_going: bool,
+    },
+    /// The join reached the task and its body is about to run.
+    TaskStart {
+        function: String,
+    },
+    /// The task body returned; `failed` records a failure even when the
+    /// task declared `keep going` (the event is observational).
+    TaskEnd {
+        function: String,
+        failed: bool,
+    },
+    /// The region join completed, having run `count` task bodies.
+    TaskJoin {
+        count: usize,
+    },
 }
 
 /// Render a dev-build failure report from the ring (26.5's payoff artifact;
@@ -3044,6 +3064,30 @@ pub fn failure_report(ring: &EventRing, function: &str, src: &str) -> String {
             }
             LomEvent::Failure { message } => {
                 out.push_str(&format!("it failed with: {message}\n"));
+            }
+            LomEvent::TaskSpawn {
+                function,
+                keep_going,
+            } => {
+                out.push_str(&format!(
+                    "started a task `{function}`{}.\n",
+                    if *keep_going { " (keep going)" } else { "" }
+                ));
+            }
+            LomEvent::TaskStart { function } => {
+                out.push_str(&format!("the task `{function}` began.\n"));
+            }
+            LomEvent::TaskEnd { function, failed } => {
+                out.push_str(&format!(
+                    "the task `{function}` {}.\n",
+                    if *failed { "failed" } else { "finished" }
+                ));
+            }
+            LomEvent::TaskJoin { count } => {
+                out.push_str(&format!(
+                    "waited for {count} task{}.\n",
+                    if *count == 1 { "" } else { "s" }
+                ));
             }
         }
     }
@@ -3126,6 +3170,21 @@ pub enum TraceStep {
     Bind { name: String, value: String, line: usize },
     /// A failure was produced (handled or not — the trace shows the flow).
     Failure { message: String },
+    /// A task body was queued, began, ended, or the join completed.
+    TaskSpawn {
+        function: String,
+        keep_going: bool,
+    },
+    TaskStart {
+        function: String,
+    },
+    TaskEnd {
+        function: String,
+        failed: bool,
+    },
+    TaskJoin {
+        count: usize,
+    },
 }
 
 impl std::fmt::Display for TraceReport {
@@ -3151,6 +3210,36 @@ impl std::fmt::Display for TraceReport {
                 }
                 TraceStep::Failure { message } => {
                     writeln!(f, "{:>4}. failure: {message}", i + 1)?;
+                }
+                TraceStep::TaskSpawn {
+                    function,
+                    keep_going,
+                } => {
+                    writeln!(
+                        f,
+                        "{:>4}. started a task `{function}`{}",
+                        i + 1,
+                        if *keep_going { " (keep going)" } else { "" }
+                    )?;
+                }
+                TraceStep::TaskStart { function } => {
+                    writeln!(f, "{:>4}. the task `{function}` began", i + 1)?;
+                }
+                TraceStep::TaskEnd { function, failed } => {
+                    writeln!(
+                        f,
+                        "{:>4}. the task `{function}` {}",
+                        i + 1,
+                        if *failed { "failed" } else { "finished" }
+                    )?;
+                }
+                TraceStep::TaskJoin { count } => {
+                    writeln!(
+                        f,
+                        "{:>4}. waited for {count} task{}",
+                        i + 1,
+                        if *count == 1 { "" } else { "s" }
+                    )?;
                 }
             }
         }
@@ -3183,6 +3272,21 @@ pub fn trace_report(ring: &EventRing, ended: &TraceEnd, src: &str) -> TraceRepor
                 line: line_of(src, *site),
             },
             LomEvent::Failure { message } => TraceStep::Failure { message: message.clone() },
+            LomEvent::TaskSpawn {
+                function,
+                keep_going,
+            } => TraceStep::TaskSpawn {
+                function: function.clone(),
+                keep_going: *keep_going,
+            },
+            LomEvent::TaskStart { function } => TraceStep::TaskStart {
+                function: function.clone(),
+            },
+            LomEvent::TaskEnd { function, failed } => TraceStep::TaskEnd {
+                function: function.clone(),
+                failed: *failed,
+            },
+            LomEvent::TaskJoin { count } => TraceStep::TaskJoin { count: *count },
         })
         .collect();
     let ended = match ended {
@@ -3735,6 +3839,41 @@ mod tests {
         assert!(report.contains("line 1"), "{report}");
         assert!(report.contains("divided by zero"), "{report}");
         assert!(report.contains("in `divide`"), "{report}");
+    }
+
+    /// Task lifecycle events render in both the failure report and the
+    /// timeline, with the spawn's supervision mode and the end's failure.
+    #[test]
+    fn task_events_render_in_reports_and_traces() {
+        let src = "start a task\n";
+        let mut ring = EventRing::new(8);
+        ring.push(LomEvent::TaskSpawn {
+            function: "%lambda main 1".into(),
+            keep_going: true,
+        });
+        ring.push(LomEvent::TaskStart {
+            function: "%lambda main 1".into(),
+        });
+        ring.push(LomEvent::TaskEnd {
+            function: "%lambda main 1".into(),
+            failed: true,
+        });
+        ring.push(LomEvent::TaskJoin { count: 1 });
+
+        let report = failure_report(&ring, "main", src);
+        assert!(
+            report.contains("started a task `%lambda main 1` (keep going)."),
+            "{report}"
+        );
+        assert!(report.contains("the task `%lambda main 1` began."), "{report}");
+        assert!(report.contains("the task `%lambda main 1` failed."), "{report}");
+        assert!(report.contains("waited for 1 task."), "{report}");
+
+        let trace = format!("{}", trace_report(&ring, &TraceEnd::Completed, src));
+        assert!(trace.contains("started a task `%lambda main 1` (keep going)"), "{trace}");
+        assert!(trace.contains("the task `%lambda main 1` began"), "{trace}");
+        assert!(trace.contains("the task `%lambda main 1` failed"), "{trace}");
+        assert!(trace.contains("waited for 1 task"), "{trace}");
     }
 
     #[test]

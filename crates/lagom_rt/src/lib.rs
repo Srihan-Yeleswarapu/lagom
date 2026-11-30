@@ -294,6 +294,14 @@ fn set_fail_message(m: String) {
     FAIL_SLOT.with(|s| *s.borrow_mut() = Some(m));
 }
 
+/// Task lifecycle events (doc 06 §10), recorded on the same dev-only ring as
+/// function/binding/failure events so both backends produce one timeline.
+fn record_task(event: LomEvent) {
+    if dev() {
+        RING.with(|r| r.borrow_mut().push(event));
+    }
+}
+
 /// `fail with` — the message operand arrives as a value.
 #[no_mangle]
 pub extern "C" fn rt_set_fail(msg_tag: i64, msg_pay: i64) {
@@ -2044,11 +2052,17 @@ pub unsafe extern "C" fn rt_spawn_task(f_tag: i64, f_pay: i64, keep_going: i64) 
             0,
         );
     };
+    let function = c.0.clone();
+    let keep_going = keep_going != 0;
+    record_task(LomEvent::TaskSpawn {
+        function: function.clone(),
+        keep_going,
+    });
     TASKS.with(|q| {
         q.borrow_mut().push(Task {
-            function: c.0.clone(),
+            function,
             captures: c.1.iter().map(deep_clone).collect(),
-            keep_going: keep_going != 0,
+            keep_going,
         })
     });
 }
@@ -2058,6 +2072,7 @@ pub unsafe extern "C" fn rt_spawn_task(f_tag: i64, f_pay: i64, keep_going: i64) 
 /// consume (`keep going`) — 1 with the message stored, 0 when all passed.
 fn drain_tasks(line: i64) -> i64 {
     let mut tasks: Vec<Task> = TASKS.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    let joined = tasks.len();
     for task in tasks.drain(..) {
         // The uniform closure ABI: the packed args list is the synthetic
         // function's one parameter (formals first — a zero-param task body's
@@ -2077,8 +2092,15 @@ fn drain_tasks(line: i64) -> i64 {
             );
         };
         let mut slot = [0i64; 3];
+        record_task(LomEvent::TaskStart {
+            function: task.function.clone(),
+        });
         unsafe { f(slot.as_mut_ptr(), l_tag, l_pay) };
         let failed = slot[2] != 0;
+        record_task(LomEvent::TaskEnd {
+            function: task.function.clone(),
+            failed,
+        });
         if failed {
             let msg = FAIL_SLOT.with(|s| s.borrow_mut().take());
             if let Some(m) = msg {
@@ -2092,6 +2114,9 @@ fn drain_tasks(line: i64) -> i64 {
                 }
             }
         }
+    }
+    if joined > 0 {
+        record_task(LomEvent::TaskJoin { count: joined });
     }
     let failure = TASK_FAILURE.with(|t| t.borrow_mut().take());
     match failure {
