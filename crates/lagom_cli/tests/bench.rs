@@ -82,6 +82,44 @@ fn native_bench_times_whole_process_runs() {
 }
 
 #[test]
+fn compile_bench_times_the_compiler_without_running_or_requiring_stdin() {
+    let path = write("say ask \"name?\"\n");
+    let (code, text) = bench(&[
+        path.to_str().unwrap(),
+        "--compile",
+        "--runs",
+        "2",
+        "--warmup",
+        "0",
+    ]);
+    let _ = fs::remove_file(&path);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("bench compile") && text.contains("native release"), "{text}");
+    assert!(text.contains("samples: 2"), "{text}");
+    assert!(text.contains("front end + codegen"), "{text}");
+    assert!(
+        !text.contains("reads input"),
+        "compile mode must not refuse stdin: {text}"
+    );
+    assert!(text.contains("median:"), "{text}");
+}
+
+#[test]
+fn compile_bench_rejects_the_interpreter_flag() {
+    let path = write("say \"hello\"\n");
+    let (code, text) = bench(&[
+        path.to_str().unwrap(),
+        "--compile",
+        "--interpreter",
+        "--runs",
+        "1",
+    ]);
+    let _ = fs::remove_file(&path);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("cannot be combined"), "{text}");
+}
+
+#[test]
 fn bench_refuses_programs_that_need_input() {
     let path = write("say ask \"name?\"\n");
     let (code, text) = bench(&[path.to_str().unwrap(), "--runs", "1"]);

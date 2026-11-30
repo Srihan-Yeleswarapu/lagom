@@ -7,17 +7,20 @@
 //! the reported center is the median (robust to a stray scheduling spike), and
 //! the summary says what was measured.
 //!
-//! Two honest modes:
+//! Three honest modes:
 //! - **native release (default):** build one executable, then time whole
 //!   process runs — startup and runtime initialization included, because that
 //!   is what a student's program costs end to end.
 //! - **`--interpreter`:** time the evaluator in-process, excluding process
 //!   startup. Useful for algorithmic comparisons while iterating.
+//! - **`--compile`:** time the compiler itself, source through codegen to an
+//!   object, repeated. Linking and running are excluded, so this measures the
+//!   compiler rather than the linker or the program.
 //!
 //! Program output is discarded (a benchmark that prints a million lines is
-//! measuring the terminal); a program that reads input with `ask` is refused,
-//! because a benchmark must not wait for a person. `--seed` pins `random` for
-//! both backends.
+//! measuring the terminal); a program that reads input with `ask` is refused
+//! in the two run modes, because a benchmark must not wait for a person.
+//! `--seed` pins `random` for both run backends.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -133,6 +136,31 @@ fn print_summary(
     println!("measurements of {scope}, not cross-language performance claims (D-8).");
 }
 
+fn print_compile_summary(path: &Path, dev: bool, warmup: u64, runs: u64, samples: &[Duration]) {
+    let mode = if dev { "dev" } else { "release" };
+    println!(
+        "\n---- bench compile of {} (native {mode}) ----",
+        path.display()
+    );
+    println!(
+        "warmup: {warmup} compile{}, samples: {runs}",
+        plural(warmup)
+    );
+    if !samples.is_empty() {
+        let stats = stats(samples);
+        println!("median: {}", format_nanos(stats.median));
+        println!(
+            "min: {}   max: {}   mean: {}   sd: {}",
+            format_nanos(stats.min),
+            format_nanos(stats.max),
+            format_nanos(stats.mean),
+            format_nanos(stats.sd)
+        );
+    }
+    println!("\nprogram output and linking are excluded; these are local wall-clock");
+    println!("measurements of the compiler (front end + codegen), not cross-language performance claims (D-8).");
+}
+
 fn flag_value(rest: &[String], i: &mut usize, flag: &str) -> Result<String, CliError> {
     *i += 1;
     rest.get(*i).cloned().ok_or_else(|| {
@@ -148,13 +176,14 @@ fn number(rest: &[String], i: &mut usize, flag: &str) -> Result<u64, CliError> {
         .map_err(|_| CliError::Message(format!("`{flag}` needs a whole number, not `{text}`.")))
 }
 
-/// `lagom bench [file] [--runs N] [--warmup N] [--seed N] [--interpreter] [--dev]`.
+/// `lagom bench [file] [--runs N] [--warmup N] [--seed N] [--interpreter] [--compile] [--dev]`.
 pub fn cmd_bench(rest: &[String]) -> CliResult {
     let mut path: Option<PathBuf> = None;
     let mut runs = DEFAULT_RUNS;
     let mut warmup = DEFAULT_WARMUP;
     let mut seed = DEFAULT_SEED;
     let mut interpreter = false;
+    let mut compile = false;
     let mut dev = false;
 
     let mut i = 0;
@@ -164,18 +193,20 @@ pub fn cmd_bench(rest: &[String]) -> CliResult {
             "--warmup" => warmup = number(rest, &mut i, "--warmup")?,
             "--seed" => seed = number(rest, &mut i, "--seed")?,
             "--interpreter" => interpreter = true,
+            "--compile" => compile = true,
             "--dev" => dev = true,
             "--help" | "-h" => {
                 println!(
-                    "lagom bench [file] [--runs N] [--warmup N] [--seed N] [--interpreter] [--dev]\n\n\
+                    "lagom bench [file] [--runs N] [--warmup N] [--seed N] [--interpreter] [--compile] [--dev]\n\n\
                      Run a program repeatedly and report its wall-clock distribution.\n\
                      The default builds a native release executable once and times whole\n\
                      process runs (startup included); --interpreter times the evaluator\n\
-                     in-process instead. Warmup runs are discarded; median, min, max,\n\
-                     mean, and sample standard deviation are reported. Output is\n\
-                     discarded, and programs that use `ask` are refused because a\n\
-                     benchmark must not wait for input. These are local measurements,\n\
-                     not cross-language performance claims."
+                     in-process instead; --compile times the compiler (front end + codegen)\n\
+                     without linking or running the program. Warmup runs are discarded;\n\
+                     median, min, max, mean, and sample standard deviation are reported.\n\
+                     Output is discarded, and programs that use `ask` are refused in run\n\
+                     modes because a benchmark must not wait for input. These are local\n\
+                     measurements, not cross-language performance claims."
                 );
                 return Ok(());
             }
@@ -201,6 +232,12 @@ pub fn cmd_bench(rest: &[String]) -> CliResult {
             "`--runs` must be at least 1 — a benchmark with no samples proves nothing.".to_string(),
         ));
     }
+    if compile && interpreter {
+        return Err(CliError::Message(
+            "`--compile` times the compiler; it cannot be combined with `--interpreter`."
+                .to_string(),
+        ));
+    }
     let path = path.unwrap_or_else(|| PathBuf::from("main.lagom"));
     if !path.exists() {
         return Err(CliError::Message(format!(
@@ -209,7 +246,7 @@ pub fn cmd_bench(rest: &[String]) -> CliResult {
         )));
     }
     let src = read_source(&path)?;
-    if lagom_driver::needs_input(&src) {
+    if !compile && lagom_driver::needs_input(&src) {
         return Err(CliError::Message(format!(
             "{} reads input with `ask`, and a benchmark cannot wait for a person. \
              Remove the input for the benchmark, or use `lagom run`.",
@@ -217,11 +254,34 @@ pub fn cmd_bench(rest: &[String]) -> CliResult {
         )));
     }
 
-    if interpreter {
+    if compile {
+        bench_compile(&path, &src, runs, warmup, dev)
+    } else if interpreter {
         bench_interpreter(&path, &src, runs, warmup, seed, dev)
     } else {
         bench_native(&path, &src, runs, warmup, seed, dev)
     }
+}
+
+fn bench_compile(path: &Path, src: &str, runs: u64, warmup: u64, dev: bool) -> CliResult {
+    let mut samples = Vec::with_capacity(runs as usize);
+    for index in 0..(warmup + runs) {
+        let started = Instant::now();
+        let compiled = lagom_driver::compile_object(src, dev, true)
+            .map_err(|error| render_failure(path, src, &error))?;
+        let elapsed = started.elapsed();
+        if index == 0 && !compiled.has_entry {
+            return Err(CliError::Message(format!(
+                "{} has no program body to benchmark (it declares tests or functions only).",
+                path.display()
+            )));
+        }
+        if index >= warmup {
+            samples.push(elapsed);
+        }
+    }
+    print_compile_summary(path, dev, warmup, runs, &samples);
+    Ok(())
 }
 
 fn bench_interpreter(
