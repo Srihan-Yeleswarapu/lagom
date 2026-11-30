@@ -108,7 +108,7 @@ say double 21
 ";
     let text = profile(src);
     let time_block = text
-        .split_once("function time (inclusive):")
+        .split_once("function time (inclusive, slowest first):")
         .map(|(_, block)| block)
         .unwrap_or_else(|| panic!("no function-time block in:\n{text}"));
     let row = time_block

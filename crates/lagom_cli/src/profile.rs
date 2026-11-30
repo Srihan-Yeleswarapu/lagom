@@ -20,6 +20,23 @@ use super::args::{
 /// functions print as themselves; a compiler-synthesized lambda names the
 /// construct and where it sits, with the internal name kept after it for
 /// cross-reference against `--trace`.
+/// Keep only the most useful profile rows on screen: calls by frequency and
+/// function time by inclusive duration. Both sorts are stable, so equal
+/// values retain first-call order.
+const PROFILE_ROWS: usize = 15;
+
+fn ranked_calls(calls: &[(String, u64)]) -> Vec<(String, u64)> {
+    let mut ranked = calls.to_vec();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    ranked
+}
+
+fn ranked_times(times: &[lagom_interp::FunctionTime]) -> Vec<lagom_interp::FunctionTime> {
+    let mut ranked = times.to_vec();
+    ranked.sort_by(|a, b| b.elapsed.cmp(&a.elapsed));
+    ranked
+}
+
 pub fn friendly_fn(name: &str) -> String {
     if let Some(owner) = name.strip_prefix("%lambda fn:") {
         return format!("a lambda inside `{owner}`");
@@ -69,8 +86,8 @@ pub fn cmd_profile(rest: &[String]) -> CliResult {
             return report_outcome(outcome);
         }
     }
-    let calls = lagom_driver::call_counts(&interp).unwrap_or_default();
-    let times = interp.function_times();
+    let calls = ranked_calls(&lagom_driver::call_counts(&interp).unwrap_or_default());
+    let times = ranked_times(interp.function_times());
     let tasks = interp.task_runs();
 
     println!("\n---- profile of {} ----", Path::new(&path).display());
@@ -79,21 +96,33 @@ pub fn cmd_profile(rest: &[String]) -> CliResult {
         println!("no function calls recorded (straight-line script).");
     } else {
         let total: u64 = calls.iter().map(|(_, c)| c).sum();
-        println!("function calls ({total} total):");
-        for (name, count) in calls.iter().take(15) {
+        println!("function calls ({total} total, most frequent first):");
+        for (name, count) in calls.iter().take(PROFILE_ROWS) {
             let pct = if total > 0 { (*count as f64 / total as f64) * 100.0 } else { 0.0 };
             println!("  {:>28}  {count:>8}  ({pct:.1}%)  [{name}]", friendly_fn(name));
         }
+        if calls.len() > PROFILE_ROWS {
+            println!(
+                "  ({} more functions; the total above includes them.)",
+                calls.len() - PROFILE_ROWS
+            );
+        }
     }
     if !times.is_empty() {
-        println!("function time (inclusive):");
-        for time in times.iter().take(15) {
+        println!("function time (inclusive, slowest first):");
+        for time in times.iter().take(PROFILE_ROWS) {
             println!(
                 "  {:>28}  {:.2?}  ({} runs)  [{}]",
                 friendly_fn(&time.function),
                 time.elapsed,
                 time.runs,
                 time.function
+            );
+        }
+        if times.len() > PROFILE_ROWS {
+            println!(
+                "  ({} more functions were timed.)",
+                times.len() - PROFILE_ROWS
             );
         }
         if interp.function_times_dropped() > 0 {
@@ -125,4 +154,53 @@ pub fn cmd_profile(rest: &[String]) -> CliResult {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lagom_interp::FunctionTime;
+    use std::time::Duration;
+
+    #[test]
+    fn calls_are_ranked_by_count() {
+        let calls = vec![
+            ("cold".to_string(), 1),
+            ("hot".to_string(), 7),
+            ("warm".to_string(), 3),
+        ];
+        let ranked = ranked_calls(&calls);
+        let names: Vec<&str> = ranked
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(names, ["hot", "warm", "cold"]);
+    }
+
+    #[test]
+    fn times_are_ranked_slowest_first() {
+        let times = vec![
+            FunctionTime {
+                function: "quick".into(),
+                elapsed: Duration::from_millis(1),
+                runs: 1,
+            },
+            FunctionTime {
+                function: "slow".into(),
+                elapsed: Duration::from_millis(9),
+                runs: 2,
+            },
+            FunctionTime {
+                function: "middle".into(),
+                elapsed: Duration::from_millis(4),
+                runs: 1,
+            },
+        ];
+        let ranked = ranked_times(&times);
+        let names: Vec<&str> = ranked
+            .iter()
+            .map(|time| time.function.as_str())
+            .collect();
+        assert_eq!(names, ["slow", "middle", "quick"]);
+    }
 }
