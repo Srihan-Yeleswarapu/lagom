@@ -12,6 +12,7 @@
 //! at the command list.
 
 mod args;
+mod bench;
 mod check;
 mod doc_cmd;
 mod explain;
@@ -77,6 +78,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         "add" => packages::cmd_add(rest),
         "remove" => packages::cmd_remove(rest),
         "profile" => profile::cmd_profile(rest),
+        "bench" => bench::cmd_bench(rest),
         "fuzz" => fuzz::cmd_fuzz(rest),
         "bind" => bind::cmd_bind(rest),
         "debug" => debug::cmd_debug(rest),

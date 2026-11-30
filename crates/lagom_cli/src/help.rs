@@ -40,6 +40,7 @@ commands:
   add <package>             record a dependency (path, git+<url>, owner/repo, or version)
   remove <package>          drop a dependency
   profile [file]            run with the teaching profiler (call counts)
+  bench [file]              repeat a program and report its timing distribution
   fuzz [file]               fuzz stdin inputs and report a failing case
   bind <header.h>          emit Lagom C declarations from a C header
   debug [file] [--dap]     run with line breakpoints and stepping (--dap: editor adapter)
