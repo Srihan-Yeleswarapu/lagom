@@ -584,7 +584,7 @@ pub fn merged_sources(root: &Path) -> Option<(String, Vec<PathBuf>)> {
 /// Where one dependency's sources live, resolved like the lock says: git
 /// deps from their vendored clone, path deps in place, registry versions
 /// from the `.lagom/<name>-<version>/` pack.
-fn dependency_dir(root: &Path, dep: &Dependency) -> Option<PathBuf> {
+pub(crate) fn dependency_dir(root: &Path, dep: &Dependency) -> Option<PathBuf> {
     if is_git_source(&dep.source) {
         let vendored = root.join(VENDOR_DIR).join(&dep.name);
         return vendored.is_dir().then_some(vendored);

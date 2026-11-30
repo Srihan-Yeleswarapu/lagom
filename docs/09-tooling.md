@@ -89,6 +89,12 @@ Both backends now record the task lifecycle named in doc 06 §10 on the same dev
 
 Honest boundary: this is deterministic black-box input fuzzing, not coverage-guided fuzzing, structured generation, or corpus minimization; the fixed token set and printable alphabet keep failures teachable and reproducible. Pinned by `crates/lagom_cli/tests/fuzz.rs` (7/7): clean runs, a panic finding with its input, a timeout, exact `--only` selection, replay flags with a non-default line budget, zero-run refusal, and compile errors before fuzzing.
 
+## M3 package-audit record (2026-11)
+
+`lagom audit` checks a project's recorded dependencies against a local JSON advisory feed, reports git dependencies without a lock pin, and applies the `contains unsafe = true` visibility rule (00 §28.3). Dependency sources are resolved the same way the build resolves them: path dependencies in place, git clones under `.lagom/<name>/`, and registry packs under `.lagom/<name>-<version>/`; the unsafe scan is therefore not limited to path dependencies. Advisory `affected` accepts `*`, an exact dotted version, or one `<`/`<=`/`>`/`>=` bound. A git dependency has no semver, so only `*` can match it; commit-aware advisories need a commit-aware feed.
+
+Honest boundary: the feed is local, unsigned JSON — not a hosted advisory service — and version ranges are single comparators. Private-registry authentication and a signed registry advisory feed remain outside this local tool. Pinned by `crates/lagom_cli/tests/audit.rs` (10/10): matching/non-matching advisories, unpinned and pinned git sources, path versions, undeclared unsafe in path and registry packs, declared unsafe, the `lagom add` warning, and the missing-manifest error.
+
 ## M2 explainer ledger (2026-10)
 
 The "no diagnostic the compiler can produce goes unexplained" property is now a test, not an intention: `every_emitted_code_has_a_page` sweeps every compiler crate's source for `"E####"` literals and asserts each resolves to a `lagom explain` page ([`crates/lagom_cli/src/explain.rs`](../crates/lagom_cli/src/explain.rs)). Indicator probes (the `E9998`/`E9999` renderer fixtures) live under `crates/*/tests/`, which the sweep excludes. What M2 added to the ledger:

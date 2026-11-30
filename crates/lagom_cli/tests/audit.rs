@@ -174,6 +174,32 @@ fn undeclared_unsafe_in_a_dependency_fails() {
     assert!(text.contains("contains unsafe = true"), "{text}");
 }
 
+/// A registry pack is a real dependency too: its sources are scanned for
+/// undeclared `unsafe`, not skipped because it is not a path dependency.
+#[test]
+fn undeclared_unsafe_in_a_registry_pack_fails() {
+    let dir = project("registryunsafe");
+    let pack = dir.join(".lagom").join("cards-0.1.0");
+    fs::create_dir_all(&pack).unwrap();
+    fs::write(
+        pack.join("Lagom.toml"),
+        "[package]\nname = \"cards\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(pack.join("lib.lagom"), "unsafe because testing\n    say 1\n").unwrap();
+    fs::write(
+        dir.join("Lagom.toml"),
+        "[dependencies]\ncards = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join("Lagom.lock"), "cards = \"0.1.0\"\n").unwrap();
+    let (code, text) = audit(&dir, &[]);
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("cards 0.1.0"), "{text}");
+    assert!(text.contains("uses `unsafe`"), "{text}");
+}
+
 /// A declared dependency passes the visibility check.
 #[test]
 fn declared_unsafe_passes() {

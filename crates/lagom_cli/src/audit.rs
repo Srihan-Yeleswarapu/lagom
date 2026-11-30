@@ -25,8 +25,8 @@ use serde_json::Value;
 
 use super::args::{CliError, CliResult};
 use super::packages::{
-    contains_unsafe, declares_unsafe, read_dependencies, read_lock, Dependency, LOCK, MANIFEST,
-    VENDOR_DIR,
+    contains_unsafe, declares_unsafe, dependency_dir, read_dependencies, read_lock, Dependency,
+    LOCK, MANIFEST,
 };
 
 #[derive(Debug)]
@@ -165,14 +165,9 @@ fn collect_findings(
     for dep in deps {
         let version = dep_version(dir, dep);
         // 28.3: a dependency that uses `unsafe` must say so in its manifest.
-        let package_dir = if is_git(&dep.source) {
-            let vendored = dir.join(VENDOR_DIR).join(&dep.name);
-            vendored.is_dir().then_some(vendored)
-        } else {
-            let path = dir.join(&dep.source);
-            path.is_dir().then_some(path)
-        };
-        if let Some(package_dir) = package_dir {
+        // Resolve the same way the build does: git clones, path deps in
+        // place, and registry packs under `.lagom/<name>-<version>/`.
+        if let Some(package_dir) = dependency_dir(dir, dep) {
             if contains_unsafe(&package_dir) && !declares_unsafe(&package_dir) {
                 findings.push(Finding {
                     package: dep.name.clone(),
