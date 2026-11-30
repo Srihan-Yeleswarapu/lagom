@@ -323,8 +323,8 @@ fn a_task_body_breakpoint_reports_the_task_frame() {
     );
     assert_eq!(
         stack["body"]["stackFrames"][0]["name"].as_str(),
-        Some("a lambda in `main`"),
-        "the synthetic task frame gets a student-facing label: {stack}"
+        Some("a task started in `main`"),
+        "the task frame names its spawning function: {stack}"
     );
     let variables = session.request("variables", json!({ "variablesReference": 1 }));
     let variables = session.response(variables);

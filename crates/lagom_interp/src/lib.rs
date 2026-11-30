@@ -238,6 +238,18 @@ enum Exit {
 pub trait DebugHook {
     fn wants(&mut self, function: &str, span: Span) -> bool;
     fn pause(&mut self, function: &str, span: Span, locals: &[(String, String)]) -> bool;
+    /// A pause inside a task body. The default keeps the ordinary frame
+    /// behavior; frontends override it to name the spawning function.
+    fn pause_task(
+        &mut self,
+        function: &str,
+        task_owner: &str,
+        span: Span,
+        locals: &[(String, String)],
+    ) -> bool {
+        let _ = task_owner;
+        self.pause(function, span, locals)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -409,7 +421,12 @@ pub struct Interp {
     /// one region at a time); the join consumes the queue. Tasks spawned by
     /// different functions of one run share the queue — the join at the
     /// innermost region drains what that region spawned.
-    tasks: Vec<(Value, bool)>,
+    tasks: Vec<(Value, bool, String)>,
+    /// The spawning function and synthetic body of the task currently being
+    /// run, if any. The debugger uses them to label only the task's own frame,
+    /// not helpers it calls; execution ignores both.
+    task_owner: Option<String>,
+    task_body: Option<String>,
     /// `lagom debug`'s breakpoint/step hook; `None` for every other run.
     debug: Option<Box<dyn DebugHook>>,
     /// Completed task bodies in execution order — `lagom profile`'s per-task
@@ -503,6 +520,8 @@ impl Interp {
                 .collect(),
             id: NEXT_INTERP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             tasks: Vec::new(),
+            task_owner: None,
+            task_body: None,
             debug: None,
             task_runs: Vec::new(),
             task_runs_dropped: 0,
@@ -697,7 +716,7 @@ impl Interp {
         let tasks = std::mem::take(&mut self.tasks);
         let joined = tasks.len();
         let mut first_failure: Option<String> = None;
-        for (task, keep_going) in tasks {
+        for (task, keep_going, owner) in tasks {
             let Value::Closure { function, captures } = task else {
                 continue;
             };
@@ -712,7 +731,11 @@ impl Interp {
             // Task records are dev observability, not execution state: release
             // runs pay no clock read, and dev runs stop at a fixed budget.
             let started = self.dev.then(std::time::Instant::now);
+            let previous_owner = self.task_owner.replace(owner);
+            let previous_body = self.task_body.replace(function.clone());
             let outcome = self.call_user(&function, vec![list], functions);
+            self.task_body = previous_body;
+            self.task_owner = previous_owner;
             let failed = matches!(
                 &outcome,
                 CallResult::Fail(_) | CallResult::Exit(Exit::Trap(_))
@@ -894,7 +917,16 @@ impl Interp {
                                 )
                             })
                             .collect();
-                        if !hook.pause(&f.name, instr.span(), &snapshot) {
+                        let task_owner = self
+                            .task_body
+                            .as_deref()
+                            .filter(|body| *body == f.name)
+                            .and(self.task_owner.as_deref());
+                        let stopped = match task_owner {
+                            Some(owner) => hook.pause_task(&f.name, owner, instr.span(), &snapshot),
+                            None => hook.pause(&f.name, instr.span(), &snapshot),
+                        };
+                        if !stopped {
                             return Err(Exit::DebugStop);
                         }
                     }
@@ -1742,10 +1774,10 @@ impl Interp {
                             .unwrap_or_else(|| "main".to_string());
                         self.record_task(LomEvent::TaskSpawn {
                             function,
-                            owner,
+                            owner: owner.clone(),
                             keep_going: *keep_going,
                         });
-                        self.tasks.push((fv, *keep_going));
+                        self.tasks.push((fv, *keep_going, owner));
                         Step::Continue
                     }
                     other => Step::Exit(Exit::Trap(Trap {

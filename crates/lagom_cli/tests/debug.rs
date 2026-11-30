@@ -146,12 +146,66 @@ fn a_task_body_breakpoint_pauses_in_the_task_frame() {
         "the spawn frame must not claim the task-body line:\n{text}"
     );
     assert!(
-        text.contains("paused at line 4 in a lambda in `main`"),
+        text.contains("paused at line 4 in a task started in `main`"),
         "{text}"
     );
     assert!(text.contains("note = from task"), "{text}");
     assert!(!text.contains("%lambda"), "{text}");
     assert!(text.trim_end().ends_with("from task"), "{text}");
+}
+
+/// A task spawned inside a function names that function, not `main` and
+/// not the synthetic closure.
+#[test]
+fn a_task_body_breakpoint_names_the_spawning_function() {
+    let path = write(concat!(
+        "function launch\n",
+        "    start a task\n",
+        "        make note equal to \"from task\"\n",
+        "        say note\n",
+        "    wait for all tasks\n",
+        "launch\n",
+    ));
+    let (code, text) = debug(
+        &[path.to_str().unwrap(), "--break", "4"],
+        "locals\ncontinue\n",
+    );
+    let _ = fs::remove_file(&path);
+    assert_eq!(code, 0, "{text}");
+    assert!(
+        text.contains("paused at line 4 in a task started in `launch`"),
+        "{text}"
+    );
+    assert!(text.contains("note = from task"), "{text}");
+    assert!(text.trim_end().ends_with("from task"), "{text}");
+}
+
+/// A helper called by a task body is still its own frame; the task label
+/// belongs only to the synthetic body.
+#[test]
+fn a_helper_called_by_a_task_keeps_its_own_frame() {
+    let path = write(concat!(
+        "function helper\n",
+        "    say \"help\"\n",
+        "\n",
+        "function launch\n",
+        "    start a task\n",
+        "        helper\n",
+        "    wait for all tasks\n",
+        "\n",
+        "launch\n",
+    ));
+    let (code, text) = debug(
+        &[path.to_str().unwrap(), "--break", "2"],
+        "locals\ncontinue\n",
+    );
+    let _ = fs::remove_file(&path);
+    assert_eq!(code, 0, "{text}");
+    assert!(
+        text.contains("paused at line 2 in `helper`"),
+        "a task's helper must not borrow the task label: {text}"
+    );
+    assert!(text.trim_end().ends_with("help"), "{text}");
 }
 
 /// The teaching pane reports the values that changed between two stops:

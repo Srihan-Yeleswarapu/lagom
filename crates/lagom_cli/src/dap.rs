@@ -773,11 +773,27 @@ impl lagom_interp::DebugHook for DapHook {
     }
 
     fn pause(&mut self, function: &str, span: Span, locals: &[(String, String)]) -> bool {
+        self.show(friendly_fn(function), span, locals)
+    }
+
+    fn pause_task(
+        &mut self,
+        _function: &str,
+        task_owner: &str,
+        span: Span,
+        locals: &[(String, String)],
+    ) -> bool {
+        let owner = frame_label(&friendly_fn(task_owner));
+        self.show(format!("a task started in {owner}"), span, locals)
+    }
+}
+
+impl DapHook {
+    fn show(&mut self, function: String, span: Span, locals: &[(String, String)]) -> bool {
         if self.terminating {
             return false;
         }
         let reason = self.pending_reason;
-        let function = friendly_fn(function);
         let changes = self.tracker.observe(&function, locals);
         self.paused = Some(Paused {
             function: function.clone(),

@@ -201,6 +201,17 @@ impl lagom_interp::DebugHook for TermDebug {
     fn pause(&mut self, function: &str, span: Span, locals: &[(String, String)]) -> bool {
         self.prompt(&friendly_fn(function), span, locals)
     }
+
+    fn pause_task(
+        &mut self,
+        _function: &str,
+        task_owner: &str,
+        span: Span,
+        locals: &[(String, String)],
+    ) -> bool {
+        let owner = frame_label(&friendly_fn(task_owner));
+        self.prompt(&format!("a task started in {owner}"), span, locals)
+    }
 }
 
 fn parse_breaks(value: &str) -> Result<HashSet<usize>, CliError> {
