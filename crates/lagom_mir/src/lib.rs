@@ -3076,7 +3076,12 @@ pub fn failure_report(ring: &EventRing, function: &str, src: &str) -> String {
         ));
     }
     out.push_str("— what the program was doing —\n");
-    for e in ring.events() {
+    let events = ring.events();
+    let mut skip_until = 0;
+    for (index, e) in events.iter().enumerate() {
+        if index < skip_until {
+            continue;
+        }
         match e {
             LomEvent::FunctionEntry { function, args } => {
                 out.push_str(&format!("called `{function}` with {}.\n", fmt_args(args)));
@@ -3094,7 +3099,21 @@ pub fn failure_report(ring: &EventRing, function: &str, src: &str) -> String {
                 out.push_str(&row);
             }
             LomEvent::Failure { message } => {
-                out.push_str(&format!("it failed with: {message}\n"));
+                let mut repeated = 1;
+                while let Some(LomEvent::Failure { message: next }) = events.get(index + repeated) {
+                    if next != message {
+                        break;
+                    }
+                    repeated += 1;
+                }
+                skip_until = index + repeated;
+                out.push_str(&format!("it failed with: {message}"));
+                if repeated > 1 {
+                    out.push_str(&format!(
+                        " (the same failure propagated through {repeated} recorded events)"
+                    ));
+                }
+                out.push('\n');
             }
             LomEvent::TaskSpawn {
                 function,
@@ -3236,7 +3255,11 @@ impl std::fmt::Display for TraceReport {
         if self.steps.is_empty() {
             writeln!(f, "(no recorded steps — nothing bound or called during the run.)")?;
         }
+        let mut skip_until = 0;
         for (i, step) in self.steps.iter().enumerate() {
+            if i < skip_until {
+                continue;
+            }
             match step {
                 TraceStep::Call { function, args } => {
                     writeln!(f, "{:>4}. call {} ({})", i + 1, function, fmt_args(args))?;
@@ -3248,7 +3271,24 @@ impl std::fmt::Display for TraceReport {
                     writeln!(f, "{:>4}. `{function}` returned {value}", i + 1)?;
                 }
                 TraceStep::Failure { message } => {
-                    writeln!(f, "{:>4}. failure: {message}", i + 1)?;
+                    let mut repeated = 1;
+                    while let Some(TraceStep::Failure { message: next }) =
+                        self.steps.get(i + repeated)
+                    {
+                        if next != message {
+                            break;
+                        }
+                        repeated += 1;
+                    }
+                    skip_until = i + repeated;
+                    write!(f, "{:>4}. failure: {message}", i + 1)?;
+                    if repeated > 1 {
+                        write!(
+                            f,
+                            " (the same failure propagated through {repeated} recorded events)"
+                        )?;
+                    }
+                    writeln!(f)?;
                 }
                 TraceStep::TaskSpawn {
                     function,
@@ -3829,6 +3869,30 @@ mod tests {
                 _ => None,
             });
         assert_eq!(exit.map(String::as_str), Some("double"));
+    }
+
+    #[test]
+    fn repeated_failures_are_grouped_in_reports_and_traces() {
+        let src = "say 1\n";
+        let mut ring = EventRing::new(8);
+        for _ in 0..3 {
+            ring.push(LomEvent::Failure {
+                message: "boom".into(),
+            });
+        }
+        let report = failure_report(&ring, "main", src);
+        assert_eq!(report.matches("it failed with: boom").count(), 1, "{report}");
+        assert!(
+            report.contains("propagated through 3 recorded events"),
+            "{report}"
+        );
+
+        let trace = format!("{}", trace_report(&ring, &TraceEnd::Completed, src));
+        assert_eq!(trace.matches("failure: boom").count(), 1, "{trace}");
+        assert!(
+            trace.contains("propagated through 3 recorded events"),
+            "{trace}"
+        );
     }
 
     #[test]

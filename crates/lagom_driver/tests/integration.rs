@@ -939,6 +939,33 @@ otherwise
     assert_says("task_supervision", fail_src, &["caught: boom"]);
 }
 
+/// A handled failure propagates through several frames, but it is one
+/// failure: the trace groups the consecutive propagation events instead of
+/// printing the same line four times.
+#[test]
+fn trace_groups_repeated_failure_events() {
+    let src = "\
+function inner
+    can fail
+    fail with \"boom\"
+
+function outer
+    can fail
+    attempt inner and pass the problem on
+    say \"ok\"
+
+attempt outer if it fails then
+    say \"caught: {problem}\"
+";
+    let trace = lagom_driver::run_traced(src, Vec::new(), Some(1)).expect("trace");
+    let rendered = format!("{trace}");
+    assert_eq!(rendered.matches("failure: boom").count(), 1, "{rendered}");
+    assert!(
+        rendered.contains("the same failure propagated through"),
+        "{rendered}"
+    );
+}
+
 /// Function exits (26.5's entry/exit snapshots) show the returned value in
 /// the teaching timeline, so a function call has both ends.
 #[test]
