@@ -62,6 +62,27 @@ fn a_panicking_case_is_reported_with_its_input() {
     assert!(text.contains("--only 0"), "{text}");
 }
 
+/// The replay command carries the generation flags that affect the input,
+/// so a case generated with a non-default line budget is reproducible.
+#[test]
+fn a_replay_command_includes_the_generation_flags() {
+    let path = write("say 1 divided by 0\n");
+    let (code, text) = lagom(&[
+        "fuzz",
+        path.to_str().unwrap(),
+        "--runs",
+        "1",
+        "--max-lines",
+        "3",
+        "--timeout-ms",
+        "250",
+    ]);
+    let _ = fs::remove_file(&path);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("--max-lines 3"), "{text}");
+    assert!(text.contains("--timeout-ms 250"), "{text}");
+}
+
 /// A hang is reported as a timeout instead of blocking the fuzzer.
 #[test]
 fn a_hanging_case_times_out() {
@@ -95,6 +116,19 @@ fn only_selects_the_named_case() {
     let _ = fs::remove_file(&path);
     assert_eq!(code, 0, "{text}");
     assert!(text.contains("1 case"), "{text}");
+}
+
+/// Zero runs would prove nothing; `--only` is still one selected case.
+#[test]
+fn zero_runs_is_refused() {
+    let path = write("say \"hello\"\n");
+    let (code, text) = lagom(&["fuzz", path.to_str().unwrap(), "--runs", "0"]);
+    let _ = fs::remove_file(&path);
+    assert_eq!(code, 1, "{text}");
+    assert!(
+        text.contains("--runs 0") && text.contains("prove nothing"),
+        "{text}"
+    );
 }
 
 /// Compile errors surface before any fuzz case runs.

@@ -7,7 +7,8 @@
 //! Each case runs in its own `lagom run --trace` process so a hang can be
 //! killed; the parent never blocks inside an infinite loop. Inputs are drawn
 //! from a fixed corpus plus random text, and every case's input depends only
-//! on `(seed, case index)`, so `--only <n>` reproduces a reported case exactly.
+//! on `(seed, case index, max-lines)`, so `--only <n>` with the same flags
+//! reproduces a reported case exactly.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -222,6 +223,13 @@ pub fn cmd_fuzz(rest: &[String]) -> CliResult {
         i += 1;
     }
 
+    if runs == 0 && only.is_none() {
+        return Err(CliError::Message(
+            "`--runs 0` would prove nothing; run at least one case or use `--only <n>`."
+                .to_string(),
+        ));
+    }
+
     let path = path.unwrap_or_else(|| PathBuf::from("main.lagom"));
     if !path.exists() {
         return Err(CliError::Message(format!(
@@ -285,7 +293,7 @@ pub fn cmd_fuzz(rest: &[String]) -> CliResult {
             }
         }
         println!(
-            "\nreplay this case:\n    lagom fuzz {} --seed {seed} --only {case}",
+            "\nreplay this case:\n    lagom fuzz {} --seed {seed} --only {case} --max-lines {max_lines} --timeout-ms {timeout_ms}",
             path.display()
         );
         return Err(CliError::Exit(1));
