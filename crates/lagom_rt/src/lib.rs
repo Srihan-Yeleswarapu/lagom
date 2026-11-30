@@ -1641,6 +1641,20 @@ pub extern "C" fn rt_lom_entry_end() {
     });
 }
 
+/// Record a normal function exit with its returned value snapshot.
+/// # Safety
+/// `f_ptr` must point to `f_len` bytes of valid UTF-8; `v_pay` must be a
+/// live value box.
+#[no_mangle]
+pub unsafe extern "C" fn rt_lom_exit(f_ptr: *const u8, f_len: i64, v_tag: i64, v_pay: i64) {
+    let function = read_str(f_ptr, f_len);
+    let value = format_value(&unbox(v_tag, v_pay));
+    RING.with(|r| {
+        r.borrow_mut()
+            .push(LomEvent::FunctionExit { function, value })
+    });
+}
+
 /// A binding record (26.5's value provenance).
 /// # Safety
 /// Range must be valid UTF-8.

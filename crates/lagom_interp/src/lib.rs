@@ -545,6 +545,7 @@ impl Interp {
                 RunOutcome::Failed { message, report }
             }
             Err(Exit::Trap(t)) => {
+                self.record_panic(&t.message);
                 let report = self.ring.as_ref().map(|r| failure_report(r, &main.name, src));
                 RunOutcome::Panicked { message: t.render(src), report }
             }
@@ -590,15 +591,18 @@ impl Interp {
                         .as_ref()
                         .map(|r| failure_report(r, &t.name, src)),
                 },
-                Err(Exit::Trap(trap)) => TestOutcome {
-                    name: t.name.clone(),
-                    passed: false,
-                    message: Some(trap.render(src)),
-                    report: self
-                        .ring
-                        .as_ref()
-                        .map(|r| failure_report(r, &t.name, src)),
-                },
+                Err(Exit::Trap(trap)) => {
+                    self.record_panic(&trap.message);
+                    TestOutcome {
+                        name: t.name.clone(),
+                        passed: false,
+                        message: Some(trap.render(src)),
+                        report: self
+                            .ring
+                            .as_ref()
+                            .map(|r| failure_report(r, &t.name, src)),
+                    }
+                }
             });
         }
         out
@@ -893,11 +897,30 @@ impl Interp {
         }
     }
 
+    /// A trap records its failure exactly like the native runtime's report
+    /// boundary: only when the ring does not already end with a failure.
+    fn record_panic(&mut self, message: &str) {
+        if let Some(ring) = &mut self.ring {
+            if !matches!(ring.events().last(), Some(LomEvent::Failure { .. })) {
+                ring.push(LomEvent::Failure { message: message.to_string() });
+            }
+        }
+    }
+
     fn record_entry(&mut self, function: &str, args: &[(String, String)]) {
         if let Some(ring) = &mut self.ring {
             ring.push(LomEvent::FunctionEntry {
                 function: function.to_string(),
                 args: args.to_vec(),
+            });
+        }
+    }
+
+    fn record_exit(&mut self, function: &str, value: &str) {
+        if let Some(ring) = &mut self.ring {
+            ring.push(LomEvent::FunctionExit {
+                function: function.to_string(),
+                value: value.to_string(),
             });
         }
     }
@@ -1810,6 +1833,13 @@ impl Interp {
                         rendered.push((n.clone(), v.format()));
                     }
                     self.record_entry(function, &rendered);
+                }
+                Step::Continue
+            }
+            Instr::EventFunctionExit { function, value } => {
+                if self.dev {
+                    let v = self.read(value, locals);
+                    self.record_exit(function, &v.format());
                 }
                 Step::Continue
             }

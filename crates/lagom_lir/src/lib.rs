@@ -248,6 +248,8 @@ pub enum LirInstr {
     // them in this very lowering (the release-identity boundary) -----
     /// Function-entry probe with argument snapshots.
     LomEntry { function: StrId, args: Vec<(StrId, LirOperand)> },
+    /// Function-exit probe with the returned value's snapshot.
+    LomExit { function: StrId, value: LirOperand },
     /// Binding-record probe (`site` = byte offset for the line number).
     LomBind { name: StrId, value: LirOperand, site: i64 },
     /// Failure-record probe (before a `Fail` term / routed failure).
@@ -693,6 +695,10 @@ fn lower_instr(
                 .map(|(n, v)| (inr.intern(n), lower_operand(v, inr)))
                 .collect(),
         }),
+        M::EventFunctionExit { function, value } if dev => out.push(LirInstr::LomExit {
+            function: inr.intern(function),
+            value: lower_operand(value, inr),
+        }),
         M::EventBind { name, value, site } if dev => out.push(LirInstr::LomBind {
             name: inr.intern(name),
             value: lower_operand(value, inr),
@@ -701,7 +707,10 @@ fn lower_instr(
         M::EventFail { message } if dev => out.push(LirInstr::LomFail {
             message: lower_operand(message, inr),
         }),
-        M::EventFunctionEntry { .. } | M::EventBind { .. } | M::EventFail { .. } => {}
+        M::EventFunctionEntry { .. }
+        | M::EventFunctionExit { .. }
+        | M::EventBind { .. }
+        | M::EventFail { .. } => {}
 
         // ----- M1 instructions: pure carriers (one MIR op = one LIR op) -----
         M::VariantTag { dest, value, span } => out.push(LirInstr::VariantTag {
@@ -967,7 +976,13 @@ mod tests {
         let has_probes = lir.functions.iter().any(|f| {
             f.blocks.iter().any(|b| {
                 b.instrs.iter().any(|i| {
-                    matches!(i, LirInstr::LomBind { .. } | LirInstr::LomEntry { .. } | LirInstr::LomFail { .. })
+                    matches!(
+                        i,
+                        LirInstr::LomBind { .. }
+                            | LirInstr::LomEntry { .. }
+                            | LirInstr::LomExit { .. }
+                            | LirInstr::LomFail { .. }
+                    )
                 })
             })
         });

@@ -309,6 +309,7 @@ struct RtFns {
     lom_entry: FuncId,
     lom_entry_arg: FuncId,
     lom_entry_end: FuncId,
+    lom_exit: FuncId,
     lom_bind: FuncId,
 }
 
@@ -397,6 +398,7 @@ impl RtFns {
             lom_entry: imp(module, "rt_lom_entry", 2, 0),
             lom_entry_arg: imp(module, "rt_lom_entry_arg", 4, 0),
             lom_entry_end: imp(module, "rt_lom_entry_end", 0, 0),
+            lom_exit: imp(module, "rt_lom_exit", 4, 0),
             lom_bind: imp(module, "rt_lom_bind", 5, 0),
         }
     }
@@ -1593,6 +1595,11 @@ impl<'a> Backend<'a> {
                     self.rt_call(fb, self.rt.lom_entry_arg, &[nptr, nlen, vt, vp]);
                 }
                 self.rt_call(fb, self.rt.lom_entry_end, &[]);
+            }
+            LirInstr::LomExit { function, value } => {
+                let (fptr, flen) = self.declare_ro_i(fb, *function);
+                let (vt, vp) = self.operand(fb, st, pad, value);
+                self.rt_call(fb, self.rt.lom_exit, &[fptr, flen, vt, vp]);
             }
             LirInstr::LomBind { name, value, site } => {
                 let (nptr, nlen) = self.declare_ro_i(fb, *name);

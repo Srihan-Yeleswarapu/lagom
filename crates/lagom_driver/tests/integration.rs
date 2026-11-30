@@ -939,6 +939,57 @@ otherwise
     assert_says("task_supervision", fail_src, &["caught: boom"]);
 }
 
+/// Function exits (26.5's entry/exit snapshots) show the returned value in
+/// the teaching timeline, so a function call has both ends.
+#[test]
+fn trace_reports_function_returns() {
+    let src = "\
+function double
+    takes number called n
+    gives back n times 2
+say double of 3
+";
+    let trace = lagom_driver::run_traced(src, Vec::new(), Some(1)).expect("trace");
+    let rendered = format!("{trace}");
+    assert!(rendered.contains("call double"), "{rendered}");
+    assert!(rendered.contains("`double` returned 6"), "{rendered}");
+}
+
+/// The exit event is part of the failure report too, and both backends emit
+/// it at the same point: a function returns, then a later failure is reported.
+#[test]
+fn function_exit_events_match_across_backends() {
+    let src = "\
+function add one
+    takes number called n
+    gives back n plus 1
+make total equal to add one of 2
+make xs equal to a list of 1
+say xs at 5
+";
+    let (_, outcome) = lagom_driver::run_interpreted(src, Vec::new(), Some(1));
+    let lagom_interp::RunOutcome::Panicked { report: Some(report), .. } = outcome else {
+        panic!("expected a dev failure report, got {outcome:?}");
+    };
+    assert!(report.contains("`add one` returned 3."), "{report}");
+
+    let dev = build_exe("lom_function_exit", src, true, true);
+    let (code, stdout, stderr) = run(&dev, "", &[]);
+    assert_ne!(code, 0, "the unhandled failure must exit non-zero");
+    assert_eq!(stdout, "", "{stdout}");
+    let body = |text: &str| {
+        let at = text
+            .find("— what happened —")
+            .unwrap_or_else(|| panic!("no report body in:\n{text}"));
+        text[at..].trim_end().to_string()
+    };
+    assert_eq!(
+        body(&report),
+        body(&stderr),
+        "both backends must render the same return event:\nnative stderr:\n{stderr}"
+    );
+}
+
 /// LOM task events (doc 06 §10) are observational and identical across
 /// backends: spawn, start, failed end, completed join. The interpreter's
 /// report and the native dev build's stderr are the same renderer over the

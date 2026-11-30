@@ -421,6 +421,10 @@ pub enum Instr {
     /// Function entry with argument snapshots (provenance: the parameter's
     /// own binding site).
     EventFunctionEntry { function: String, args: Vec<(String, Operand)> },
+    /// Function exit with the returned value's snapshot, immediately before
+    /// a normal `Return` terminator. Failures unwind without an exit event:
+    /// the failing frame is still part of what the report shows.
+    EventFunctionExit { function: String, value: Operand },
     /// A binding record: where a value came from (26.5's value provenance).
     EventBind { name: String, value: Operand, site: Span },
     /// A failure about to propagate (the ring's payoff record).
@@ -475,7 +479,9 @@ impl Instr {
             | Instr::KeepList { span, .. }
             | Instr::CombineList { span, .. }
             | Instr::Check { span, .. } => *span,
-            Instr::EventFunctionEntry { .. } | Instr::EventFail { .. } => Span::default(),
+            Instr::EventFunctionEntry { .. }
+            | Instr::EventFunctionExit { .. }
+            | Instr::EventFail { .. } => Span::default(),
             Instr::EventBind { site, .. } => *site,
         }
     }
@@ -2885,8 +2891,11 @@ pub fn instrument(prog: &mut MirProgram, cfg: LomConfig) -> usize {
                 | MirItem::Test(f)
                 | MirItem::Comptime(f) => f,
                 };
-                // Function entry: snapshot the parameters (entries have none).
-                if !f.params.is_empty() {
+                // Function entry: snapshot the parameters. The script entry
+                // (`main`) is not a called function, so it stays out of the
+                // profile's call counts; every other function is recorded,
+                // including zero-parameter functions.
+                if !f.params.is_empty() || !f.is_entry {
                     let args: Vec<(String, Operand)> = f
                         .params
                         .iter()
@@ -2924,8 +2933,19 @@ pub fn instrument(prog: &mut MirProgram, cfg: LomConfig) -> usize {
                     f.blocks[bi].instrs.insert(ii, probe);
                     added += 1;
                 }
-                // Failure events: before every Fail terminator.
+                // Function exits and failures: before their terminators.
+                // `main` has no entry probe, so it gets no exit probe either.
+                let exit_function = (!f.is_entry).then(|| f.name.clone());
                 for b in &mut f.blocks {
+                    if let Term::Return { value } = &b.term {
+                        if let Some(function) = &exit_function {
+                            b.instrs.push(Instr::EventFunctionExit {
+                                function: function.clone(),
+                                value: value.clone(),
+                            });
+                            added += 1;
+                        }
+                    }
                     if let Term::Fail { message, .. } = &b.term {
                         b.instrs.push(Instr::EventFail { message: message.clone() });
                         added += 1;
@@ -2940,7 +2960,10 @@ pub fn instrument(prog: &mut MirProgram, cfg: LomConfig) -> usize {
 pub fn is_event(i: &Instr) -> bool {
     matches!(
         i,
-        Instr::EventFunctionEntry { .. } | Instr::EventBind { .. } | Instr::EventFail { .. }
+        Instr::EventFunctionEntry { .. }
+            | Instr::EventFunctionExit { .. }
+            | Instr::EventBind { .. }
+            | Instr::EventFail { .. }
     )
 }
 
@@ -2997,6 +3020,11 @@ impl EventRing {
 #[derive(Debug, Clone, PartialEq)]
 pub enum LomEvent {
     FunctionEntry { function: String, args: Vec<(String, String)> },
+    /// A function returned normally; failures unwind without this event.
+    FunctionExit {
+        function: String,
+        value: String,
+    },
     Bind { name: String, value: String, site: usize },
     Failure { message: String },
     /// `start a task` queued its body (doc 06 §10). `keep_going` is the
@@ -3052,6 +3080,9 @@ pub fn failure_report(ring: &EventRing, function: &str, src: &str) -> String {
         match e {
             LomEvent::FunctionEntry { function, args } => {
                 out.push_str(&format!("called `{function}` with {}.\n", fmt_args(args)));
+            }
+            LomEvent::FunctionExit { function, value } => {
+                out.push_str(&format!("`{function}` returned {value}.\n"));
             }
             LomEvent::Bind { name, value, site } => {
                 let line = line_of(src, *site);
@@ -3168,6 +3199,11 @@ pub enum TraceStep {
     Call { function: String, args: Vec<(String, String)> },
     /// A binding was made (26.5's provenance: the value and its site).
     Bind { name: String, value: String, line: usize },
+    /// A function returned normally, with its returned value.
+    FunctionExit {
+        function: String,
+        value: String,
+    },
     /// A failure was produced (handled or not — the trace shows the flow).
     Failure { message: String },
     /// A task body was queued, began, ended, or the join completed.
@@ -3207,6 +3243,9 @@ impl std::fmt::Display for TraceReport {
                 }
                 TraceStep::Bind { name, value, line } => {
                     writeln!(f, "{:>4}. bound `{name}` = {value} (line {line})", i + 1)?;
+                }
+                TraceStep::FunctionExit { function, value } => {
+                    writeln!(f, "{:>4}. `{function}` returned {value}", i + 1)?;
                 }
                 TraceStep::Failure { message } => {
                     writeln!(f, "{:>4}. failure: {message}", i + 1)?;
@@ -3265,6 +3304,10 @@ pub fn trace_report(ring: &EventRing, ended: &TraceEnd, src: &str) -> TraceRepor
             LomEvent::FunctionEntry { function, args } => TraceStep::Call {
                 function: function.clone(),
                 args: args.clone(),
+            },
+            LomEvent::FunctionExit { function, value } => TraceStep::FunctionExit {
+                function: function.clone(),
+                value: value.clone(),
             },
             LomEvent::Bind { name, value, site } => TraceStep::Bind {
                 name: name.clone(),
@@ -3762,6 +3805,44 @@ mod tests {
             Instr::EventFunctionEntry { function, args }
                 if function == "greet well" && args.len() == 1 && args[0].0 == "name"
         ));
+    }
+
+    #[test]
+    fn function_exit_probe_snapshots_the_return_value() {
+        let src = "function double\n    takes number called n\n    gives back n times 2\ndouble of 3";
+        let mut prog = build(src);
+        instrument(&mut prog, LomConfig::DEV);
+        let double = prog
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MirItem::Function(f) if f.name == "double" => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        let exit = double
+            .blocks
+            .iter()
+            .flat_map(|b| b.instrs.iter())
+            .find_map(|i| match i {
+                Instr::EventFunctionExit { function, .. } => Some(function),
+                _ => None,
+            });
+        assert_eq!(exit.map(String::as_str), Some("double"));
+    }
+
+    #[test]
+    fn function_exits_render_in_reports_and_traces() {
+        let src = "function double\n";
+        let mut ring = EventRing::new(8);
+        ring.push(LomEvent::FunctionExit {
+            function: "double".into(),
+            value: "6".into(),
+        });
+        let report = failure_report(&ring, "main", src);
+        assert!(report.contains("`double` returned 6."), "{report}");
+        let trace = format!("{}", trace_report(&ring, &TraceEnd::Completed, src));
+        assert!(trace.contains("`double` returned 6"), "{trace}");
     }
 
     #[test]
