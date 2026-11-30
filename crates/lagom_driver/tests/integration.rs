@@ -545,6 +545,80 @@ say xs at 5
     assert!(report.contains("`xs` became [1] (line 3)"), "{report}");
 }
 
+/// The report's "what the program was doing" section names the active call
+/// chain, from the entry frame to the failing function, on both backends.
+#[test]
+fn failure_report_names_the_call_chain_on_both_backends() {
+    let src = r#"
+function inner
+    say 1 divided by 0
+
+function outer
+    inner
+
+outer
+"#;
+    let (_, outcome) = lagom_driver::run_interpreted(src, Vec::new(), None);
+    let report = match outcome {
+        lagom_interp::RunOutcome::Panicked { report, .. } => report.expect("dev builds report"),
+        other => panic!("expected a panic, got {other:?}"),
+    };
+    assert!(
+        report.contains("call chain: main → outer → inner"),
+        "{report}"
+    );
+
+    let dev = build_exe("lom_call_chain", src, true, true);
+    let (code, stdout, stderr) = run(&dev, "", &[]);
+    assert_ne!(code, 0, "the unhandled failure must exit non-zero");
+    assert_eq!(stdout, "", "{stdout}");
+    assert!(
+        stderr.contains("call chain: main → outer → inner"),
+        "{stderr}"
+    );
+}
+
+/// A handled failure unwinds its frame before the caller continues, so a
+/// later trap's chain must not still contain the handled function.
+#[test]
+fn handled_failure_unwinds_before_a_later_call_chain() {
+    let src = r#"
+function failer
+    can fail
+    fail with "handled"
+
+function trap
+    say 1 divided by 0
+
+function handle
+    attempt failer if it fails then
+        say "caught"
+    otherwise
+        say "no"
+    trap
+
+handle
+"#;
+    let (_, outcome) = lagom_driver::run_interpreted(src, Vec::new(), None);
+    let report = match outcome {
+        lagom_interp::RunOutcome::Panicked { report, .. } => report.expect("dev builds report"),
+        other => panic!("expected a panic, got {other:?}"),
+    };
+    assert!(
+        report.contains("call chain: main → handle → trap"),
+        "{report}"
+    );
+
+    let dev = build_exe("lom_unwind_chain", src, true, true);
+    let (code, stdout, stderr) = run(&dev, "", &[]);
+    assert_ne!(code, 0, "the trap must exit non-zero");
+    assert!(stdout.contains("caught"), "{stdout}");
+    assert!(
+        stderr.contains("call chain: main → handle → trap"),
+        "{stderr}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The LOM failure report (26.5) on the native backend — D-32's M3 item:
 // provenance in native dev builds. Same renderer, same source, same stderr
@@ -1039,6 +1113,10 @@ wait for all tasks
         panic!("expected a dev failure report, got {outcome:?}");
     };
     assert!(message.contains("task failed"), "{message}");
+    assert!(
+        report.contains("call chain: main → %lambda"),
+        "the task body's frame must be in the chain: {report}"
+    );
 
     let dev = build_exe("lom_task_events", src, true, true);
     let (code, stdout, stderr) = run(&dev, "", &[]);

@@ -310,6 +310,7 @@ struct RtFns {
     lom_entry_arg: FuncId,
     lom_entry_end: FuncId,
     lom_exit: FuncId,
+    lom_unwind: FuncId,
     lom_bind: FuncId,
 }
 
@@ -399,6 +400,7 @@ impl RtFns {
             lom_entry_arg: imp(module, "rt_lom_entry_arg", 4, 0),
             lom_entry_end: imp(module, "rt_lom_entry_end", 0, 0),
             lom_exit: imp(module, "rt_lom_exit", 4, 0),
+            lom_unwind: imp(module, "rt_lom_unwind", 0, 0),
             lom_bind: imp(module, "rt_lom_bind", 5, 0),
         }
     }
@@ -873,11 +875,17 @@ impl<'a> Backend<'a> {
             None if propagate_when_no_pad => {
                 // Propagate to the caller: failed = 1, the message rides
                 // the fail slot (13.1; the interpreter's `Exit::Fail`).
+                // The failure was recorded while this frame was active;
+                // unwind before returning so the caller's next failure sees
+                // the caller's chain.
                 let zero = fb.ins().iconst(I64, 0);
                 let out = fb.use_var(st.out_ptr);
                 fb.ins().store(MemFlags::new(), zero, out, 0);
                 fb.ins().store(MemFlags::new(), zero, out, 8);
                 fb.ins().store(MemFlags::new(), one, out, 16);
+                if self.dev {
+                    self.rt_call(fb, self.rt.lom_unwind, &[]);
+                }
                 fb.ins().return_(&[]);
             }
             None => {
@@ -1646,12 +1654,17 @@ impl<'a> Backend<'a> {
                 let (mt, mp) = self.operand(fb, st, None, message);
                 self.rt_call(fb, self.rt.set_fail, &[mt, mp]);
                 // Propagate: failed = 1, the message stays in the fail slot.
+                // The failure event was recorded with this frame active;
+                // unwind after it, before the caller resumes.
                 let zero = fb.ins().iconst(I64, 0);
                 let one = fb.ins().iconst(I64, 1);
                 let out = fb.use_var(st.out_ptr);
                 fb.ins().store(MemFlags::new(), zero, out, 0);
                 fb.ins().store(MemFlags::new(), zero, out, 8);
                 fb.ins().store(MemFlags::new(), one, out, 16);
+                if self.dev {
+                    self.rt_call(fb, self.rt.lom_unwind, &[]);
+                }
                 fb.ins().return_(&[]);
                 let _ = line;
             }

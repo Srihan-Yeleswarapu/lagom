@@ -422,6 +422,9 @@ pub struct Interp {
     /// Calls not timed because the [`FUNCTION_TIME_BUDGET`] name table was
     /// already full.
     function_times_dropped: usize,
+    /// Active called functions, outermost first (the entry frame `main` is
+    /// implicit). Failure events snapshot it for the report's call chain.
+    call_stack: Vec<String>,
 }
 
 /// The interpreter's net registry: open listeners and connections by
@@ -495,6 +498,7 @@ impl Interp {
             profile: false,
             function_times: Vec::new(),
             function_times_dropped: 0,
+            call_stack: Vec::new(),
         }
     }
 
@@ -771,6 +775,10 @@ impl Interp {
         args: &[Value],
         functions: &HashMap<&str, &MirFunction>,
     ) -> Result<(), Exit> {
+        let track_frame = !f.is_entry;
+        if track_frame {
+            self.call_stack.push(f.name.clone());
+        }
         let started = self.profile.then(std::time::Instant::now);
         let result = self.call_function_inner(f, args, functions);
         if let Some(started) = started {
@@ -793,6 +801,11 @@ impl Interp {
                     self.function_times_dropped += 1;
                 }
             }
+        }
+        // A trap ends the run and its report keeps the whole active stack;
+        // every other result has left this frame, so pop it.
+        if track_frame && !matches!(result, Err(Exit::Trap(_))) {
+            self.call_stack.pop();
         }
         result
     }
@@ -969,17 +982,37 @@ impl Interp {
     }
 
     fn record_fail(&mut self, message: &str) {
+        let function = self
+            .call_stack
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "main".to_string());
+        let stack = self.call_stack.clone();
         if let Some(ring) = &mut self.ring {
-            ring.push(LomEvent::Failure { message: message.to_string() });
+            ring.push(LomEvent::Failure {
+                message: message.to_string(),
+                function,
+                stack,
+            });
         }
     }
 
     /// A trap records its failure exactly like the native runtime's report
     /// boundary: only when the ring does not already end with a failure.
     fn record_panic(&mut self, message: &str) {
+        let function = self
+            .call_stack
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "main".to_string());
+        let stack = self.call_stack.clone();
         if let Some(ring) = &mut self.ring {
             if !matches!(ring.events().last(), Some(LomEvent::Failure { .. })) {
-                ring.push(LomEvent::Failure { message: message.to_string() });
+                ring.push(LomEvent::Failure {
+                    message: message.to_string(),
+                    function,
+                    stack,
+                });
             }
         }
     }

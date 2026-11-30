@@ -289,9 +289,27 @@ fn dev() -> bool {
 /// the streams are equivalent, pinned by the differential tests).
 fn set_fail_message(m: String) {
     if dev() {
-        RING.with(|r| r.borrow_mut().push(LomEvent::Failure { message: m.clone() }));
+        let (function, stack) = failure_context();
+        RING.with(|r| {
+            r.borrow_mut().push(LomEvent::Failure {
+                message: m.clone(),
+                function,
+                stack,
+            })
+        });
     }
     FAIL_SLOT.with(|s| *s.borrow_mut() = Some(m));
+}
+
+/// The failing frame and the active called-function stack. `main` is the
+/// implicit root when no called frame is active.
+fn failure_context() -> (String, Vec<String>) {
+    let stack = CALL_STACK.with(|s| s.borrow().clone());
+    let function = stack
+        .last()
+        .cloned()
+        .unwrap_or_else(|| "main".to_string());
+    (function, stack)
 }
 
 /// Task lifecycle events (doc 06 §10), recorded on the same dev-only ring as
@@ -362,7 +380,12 @@ fn print_lom_report(message: &str) {
     RING.with(|r| {
         let mut ring = r.borrow_mut();
         if !matches!(ring.events().last(), Some(LomEvent::Failure { .. })) {
-            ring.push(LomEvent::Failure { message: message.to_string() });
+            let (function, stack) = failure_context();
+            ring.push(LomEvent::Failure {
+                message: message.to_string(),
+                function,
+                stack,
+            });
         }
         if ring.is_empty() {
             return;
@@ -1596,6 +1619,9 @@ thread_local! {
     /// Scratch accumulating the current entry event's args.
     static ENTRY_ARGS: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
     static ENTRY_FN: RefCell<String> = RefCell::new(String::new());
+    /// Active called functions, outermost first (the entry frame `main` is
+    /// implicit). Failure events snapshot it for the report's call chain.
+    static CALL_STACK: RefCell<Vec<String>> = RefCell::new(Vec::new());
 }
 
 fn borrow_source() -> String {
@@ -1635,10 +1661,13 @@ pub unsafe extern "C" fn rt_lom_entry_arg(n_ptr: *const u8, n_len: i64, v_tag: i
 pub extern "C" fn rt_lom_entry_end() {
     let args = ENTRY_ARGS.with(|a| std::mem::take(&mut *a.borrow_mut()));
     let function = ENTRY_FN.with(|s| s.borrow().clone());
-    RING.with(|r| {
-        r.borrow_mut()
-            .push(LomEvent::FunctionEntry { function, args })
-    });
+    if dev() {
+        CALL_STACK.with(|s| s.borrow_mut().push(function.clone()));
+        RING.with(|r| {
+            r.borrow_mut()
+                .push(LomEvent::FunctionEntry { function, args })
+        });
+    }
 }
 
 /// Record a normal function exit with its returned value snapshot.
@@ -1649,10 +1678,27 @@ pub extern "C" fn rt_lom_entry_end() {
 pub unsafe extern "C" fn rt_lom_exit(f_ptr: *const u8, f_len: i64, v_tag: i64, v_pay: i64) {
     let function = read_str(f_ptr, f_len);
     let value = format_value(&unbox(v_tag, v_pay));
-    RING.with(|r| {
-        r.borrow_mut()
-            .push(LomEvent::FunctionExit { function, value })
-    });
+    if dev() {
+        RING.with(|r| {
+            r.borrow_mut()
+                .push(LomEvent::FunctionExit { function, value })
+        });
+        CALL_STACK.with(|s| {
+            s.borrow_mut().pop();
+        });
+    }
+}
+
+/// A function is leaving by failure, not by a normal return. Pop its frame so
+/// a later failure in the caller records the caller's chain; the failure
+/// event itself was recorded before this hook, while the frame was active.
+#[no_mangle]
+pub extern "C" fn rt_lom_unwind() {
+    if dev() {
+        CALL_STACK.with(|s| {
+            s.borrow_mut().pop();
+        });
+    }
 }
 
 /// A binding record (26.5's value provenance).
@@ -1675,9 +1721,13 @@ pub unsafe extern "C" fn rt_lom_bind(n_ptr: *const u8, n_len: i64, v_tag: i64, v
 #[no_mangle]
 pub extern "C" fn rt_lom_fail(m_tag: i64, m_pay: i64) {
     let m = unsafe { unbox(m_tag, m_pay) };
+    let (function, stack) = failure_context();
     RING.with(|r| {
-        r.borrow_mut()
-            .push(LomEvent::Failure { message: format_value(&m) })
+        r.borrow_mut().push(LomEvent::Failure {
+            message: format_value(&m),
+            function,
+            stack,
+        })
     });
 }
 

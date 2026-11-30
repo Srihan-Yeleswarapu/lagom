@@ -2980,6 +2980,18 @@ pub struct EventRing {
     dropped: usize,
 }
 
+impl LomEvent {
+    /// A failure event with no recorded frame context, for tests and legacy
+    /// callers that only exercise the message shape.
+    pub fn failure(message: impl Into<String>) -> LomEvent {
+        LomEvent::Failure {
+            message: message.into(),
+            function: "main".into(),
+            stack: Vec::new(),
+        }
+    }
+}
+
 impl EventRing {
     pub fn new(capacity: usize) -> EventRing {
         EventRing { events: Vec::new(), capacity, dropped: 0 }
@@ -3026,7 +3038,16 @@ pub enum LomEvent {
         value: String,
     },
     Bind { name: String, value: String, site: usize },
-    Failure { message: String },
+    /// A failure and the frame that produced it. `stack` is the active
+    /// called-function stack from outermost to innermost (the entry frame is
+    /// not stored; the renderer adds the report root). Propagation records
+    /// the caller's stack on each re-raise, so the first event of a grouped
+    /// propagation keeps the failing frame's chain.
+    Failure {
+        message: String,
+        function: String,
+        stack: Vec<String>,
+    },
     /// `start a task` queued its body (doc 06 §10). `keep_going` is the
     /// supervision mode the spawn declared.
     TaskSpawn {
@@ -3098,9 +3119,15 @@ pub fn failure_report(ring: &EventRing, function: &str, src: &str) -> String {
                 row.push('\n');
                 out.push_str(&row);
             }
-            LomEvent::Failure { message } => {
+            LomEvent::Failure {
+                message,
+                function: failing_function,
+                stack,
+            } => {
                 let mut repeated = 1;
-                while let Some(LomEvent::Failure { message: next }) = events.get(index + repeated) {
+                while let Some(LomEvent::Failure { message: next, .. }) =
+                    events.get(index + repeated)
+                {
                     if next != message {
                         break;
                     }
@@ -3114,6 +3141,15 @@ pub fn failure_report(ring: &EventRing, function: &str, src: &str) -> String {
                     ));
                 }
                 out.push('\n');
+                let mut chain = if stack.is_empty() {
+                    vec![failing_function.clone()]
+                } else {
+                    stack.clone()
+                };
+                if chain.first().map(String::as_str) != Some(function) {
+                    chain.insert(0, function.to_string());
+                }
+                out.push_str(&format!("  call chain: {}\n", chain.join(" → ")));
             }
             LomEvent::TaskSpawn {
                 function,
@@ -3143,7 +3179,7 @@ pub fn failure_report(ring: &EventRing, function: &str, src: &str) -> String {
     }
     // 26.5's answer 8: the concept, linked from the failure's own words.
     if let Some(failure) = ring.events().iter().rev().find_map(|e| match e {
-        LomEvent::Failure { message } => Some(message.as_str()),
+        LomEvent::Failure { message, .. } => Some(message.as_str()),
         _ => None,
     }) {
         if let Some(lesson) = concept_for_message(failure) {
@@ -3272,7 +3308,7 @@ impl std::fmt::Display for TraceReport {
                 }
                 TraceStep::Failure { message } => {
                     let mut repeated = 1;
-                    while let Some(TraceStep::Failure { message: next }) =
+                    while let Some(TraceStep::Failure { message: next, .. }) =
                         self.steps.get(i + repeated)
                     {
                         if next != message {
@@ -3354,7 +3390,9 @@ pub fn trace_report(ring: &EventRing, ended: &TraceEnd, src: &str) -> TraceRepor
                 value: value.clone(),
                 line: line_of(src, *site),
             },
-            LomEvent::Failure { message } => TraceStep::Failure { message: message.clone() },
+            LomEvent::Failure { message, .. } => TraceStep::Failure {
+                message: message.clone(),
+            },
             LomEvent::TaskSpawn {
                 function,
                 keep_going,
@@ -3872,13 +3910,38 @@ mod tests {
     }
 
     #[test]
+    fn failure_report_renders_the_active_call_chain() {
+        let src = "say 1";
+        let mut ring = EventRing::new(8);
+        ring.push(LomEvent::Failure {
+            message: "boom".into(),
+            function: "inner".into(),
+            stack: vec!["outer".into(), "inner".into()],
+        });
+        ring.push(LomEvent::Failure {
+            message: "boom".into(),
+            function: "outer".into(),
+            stack: vec!["outer".into()],
+        });
+        ring.push(LomEvent::Failure {
+            message: "boom".into(),
+            function: "main".into(),
+            stack: Vec::new(),
+        });
+        let report = failure_report(&ring, "main", src);
+        assert_eq!(report.matches("it failed with: boom").count(), 1, "{report}");
+        assert!(
+            report.contains("call chain: main → outer → inner"),
+            "the first event of a propagation group keeps the failing frame: {report}"
+        );
+    }
+
+    #[test]
     fn repeated_failures_are_grouped_in_reports_and_traces() {
         let src = "say 1\n";
         let mut ring = EventRing::new(8);
         for _ in 0..3 {
-            ring.push(LomEvent::Failure {
-                message: "boom".into(),
-            });
+            ring.push(LomEvent::failure("boom"));
         }
         let report = failure_report(&ring, "main", src);
         assert_eq!(report.matches("it failed with: boom").count(), 1, "{report}");
@@ -3930,9 +3993,7 @@ mod tests {
             value: "0".to_string(),
             site: src.find("bottom").unwrap_or(0),
         });
-        ring.push(LomEvent::Failure {
-            message: "cannot divide by zero.".to_string(),
-        });
+        ring.push(LomEvent::failure("cannot divide by zero."));
         let report = failure_report(&ring, "main", src);
         assert!(report.contains("`bottom` became 0 (line 1): `make bottom equal to 0`"), "{report}");
     }
@@ -3960,15 +4021,15 @@ mod tests {
     fn failure_report_links_the_concept_only_when_known() {
         let src = "say 1";
         let mut ring = EventRing::new(8);
-        ring.push(LomEvent::Failure {
-            message: "index 5 is past the end of this list (2 items).".to_string(),
-        });
+        ring.push(LomEvent::failure(
+            "index 5 is past the end of this list (2 items).",
+        ));
         let report = failure_report(&ring, "main", src);
         assert!(report.contains("— the concept —"), "{report}");
         assert!(report.contains("counts from 0"), "{report}");
 
         let mut quiet = EventRing::new(8);
-        quiet.push(LomEvent::Failure { message: "something no lesson covers".to_string() });
+        quiet.push(LomEvent::failure("something no lesson covers"));
         let report = failure_report(&quiet, "main", src);
         assert!(!report.contains("the concept"), "{report}");
     }
@@ -3978,7 +4039,7 @@ mod tests {
         let src = "make bottom equal to 0\nsay bottom";
         let mut ring = EventRing::new(16);
         ring.push(LomEvent::Bind { name: "bottom".into(), value: "0".into(), site: 5 });
-        ring.push(LomEvent::Failure { message: "divided by zero".into() });
+        ring.push(LomEvent::failure("divided by zero"));
         let report = failure_report(&ring, "divide", src);
         assert!(report.contains("`bottom` became 0"), "{report}");
         assert!(report.contains("line 1"), "{report}");
