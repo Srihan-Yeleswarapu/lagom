@@ -58,6 +58,42 @@ say count of b
     assert!(row.contains("[%lambda mains"), "row must keep the internal name: {row}");
 }
 
+/// Completed task bodies get their own per-task wall-clock view, with the
+/// same friendly owner label and the internal name kept for `--trace`.
+#[test]
+fn task_runs_report_the_per_task_view() {
+    let src = "\
+start a task
+    say \"from task\"
+wait for all tasks
+";
+    let text = profile(src);
+    assert!(text.contains("task runs (1)"), "{text}");
+    assert!(text.contains("task 1: a lambda in `main`"), "{text}");
+    assert!(text.contains("[%lambda mains"), "{text}");
+    assert!(text.contains("from task"), "{text}");
+}
+
+/// A task failure consumed by `keep going` is still visible in the per-task
+/// view; the region completes normally.
+#[test]
+fn task_runs_mark_a_kept_going_failure() {
+    let src = "\
+start a task keep going
+    fail with \"handled\"
+wait for all tasks
+say \"done\"
+";
+    let text = profile(src);
+    assert!(text.contains("task runs (1)"), "{text}");
+    assert!(text.contains("task 1: a lambda in `main`"), "{text}");
+    assert!(text.contains(" (failed)"), "{text}");
+    assert!(
+        text.lines().any(|line| line == "done"),
+        "the region still completes:\n{text}"
+    );
+}
+
 /// A student's own function is never relabeled.
 #[test]
 fn student_function_prints_as_itself() {

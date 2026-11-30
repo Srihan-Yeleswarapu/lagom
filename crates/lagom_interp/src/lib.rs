@@ -329,6 +329,20 @@ pub struct TestOutcome {
     pub report: Option<String>,
 }
 
+/// The fixed budget for task-run records (26.5: observability never grows
+/// without bound). The profile reports what was omitted.
+pub const TASK_RUN_BUDGET: usize = 256;
+
+/// One completed `start a task` body, for `lagom profile`'s per-task view.
+/// Durations are wall-clock and include the task body's own function calls;
+/// `failed` records a task failure even when `keep going` consumed it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskRun {
+    pub function: String,
+    pub elapsed: std::time::Duration,
+    pub failed: bool,
+}
+
 pub struct Interp {
     pub host: Host,
     /// The LOM ring — present only in dev builds (release records nothing:
@@ -377,6 +391,12 @@ pub struct Interp {
     tasks: Vec<(Value, bool)>,
     /// `lagom debug`'s breakpoint/step hook; `None` for every other run.
     debug: Option<Box<dyn DebugHook>>,
+    /// Completed task bodies in execution order — `lagom profile`'s per-task
+    /// view, capped at [`TASK_RUN_BUDGET`]. Purely observational: recording
+    /// never changes task semantics.
+    task_runs: Vec<TaskRun>,
+    /// Task runs omitted after the budget was exhausted.
+    task_runs_dropped: usize,
 }
 
 /// The interpreter's net registry: open listeners and connections by
@@ -445,6 +465,8 @@ impl Interp {
             id: NEXT_INTERP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             tasks: Vec::new(),
             debug: None,
+            task_runs: Vec::new(),
+            task_runs_dropped: 0,
         }
     }
 
@@ -454,6 +476,16 @@ impl Interp {
 
     pub fn ring(&self) -> Option<&EventRing> {
         self.ring.as_ref()
+    }
+
+    /// Completed task bodies in execution order (wall-clock durations).
+    pub fn task_runs(&self) -> &[TaskRun] {
+        &self.task_runs
+    }
+
+    /// Task runs omitted after [`TASK_RUN_BUDGET`] was reached.
+    pub fn task_runs_dropped(&self) -> usize {
+        self.task_runs_dropped
     }
 
     /// Install the debugger hook (`lagom debug`). The hook sees every
@@ -590,7 +622,26 @@ impl Interp {
             // body's list is exactly its captures, which `MakeClosure` packed
             // in formals-then-captures order... zero formals → captures only).
             let list = Value::List(captures);
-            match self.call_user(&function, vec![list], functions) {
+            // Task records are dev observability, not execution state: release
+            // runs pay no clock read, and dev runs stop at a fixed budget.
+            let started = self.dev.then(std::time::Instant::now);
+            let outcome = self.call_user(&function, vec![list], functions);
+            if let Some(started) = started {
+                let failed = matches!(
+                    &outcome,
+                    CallResult::Fail(_) | CallResult::Exit(Exit::Trap(_))
+                );
+                if self.task_runs.len() < TASK_RUN_BUDGET {
+                    self.task_runs.push(TaskRun {
+                        function: function.clone(),
+                        elapsed: started.elapsed(),
+                        failed,
+                    });
+                } else {
+                    self.task_runs_dropped += 1;
+                }
+            }
+            match outcome {
                 CallResult::Done | CallResult::Value(_) => {}
                 CallResult::Fail(msg) => {
                     if !keep_going && first_failure.is_none() {

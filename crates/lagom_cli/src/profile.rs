@@ -4,7 +4,8 @@
 //! `lagom profile` (doc 09 §6, M2 slice): run the program on the interpreter
 //! with the LOM ring live and report where the calls went — per-function
 //! call counts from the ring's function events, plus the compile-time
-//! breakdown. A teaching profiler: exact counts, honest boundaries, no
+//! breakdown. Tasks get their own wall-clock view from the interpreter's
+//! task drain. A teaching profiler: exact counts, honest boundaries, no
 //! sampling magic.
 
 use std::path::Path;
@@ -69,6 +70,7 @@ pub fn cmd_profile(rest: &[String]) -> CliResult {
         }
     }
     let calls = lagom_driver::call_counts(&interp).unwrap_or_default();
+    let tasks = interp.task_runs();
 
     println!("\n---- profile of {} ----", Path::new(&path).display());
     println!("compile (parse+check+lower): {:.2?}", compile_time);
@@ -80,6 +82,26 @@ pub fn cmd_profile(rest: &[String]) -> CliResult {
         for (name, count) in calls.iter().take(15) {
             let pct = if total > 0 { (*count as f64 / total as f64) * 100.0 } else { 0.0 };
             println!("  {:>28}  {count:>8}  ({pct:.1}%)  [{name}]", friendly_fn(name));
+        }
+    }
+    if !tasks.is_empty() {
+        println!("task runs ({}):", tasks.len());
+        for (index, task) in tasks.iter().enumerate() {
+            println!(
+                "  task {}: {} — {:.2?}{} [{}]",
+                index + 1,
+                friendly_fn(&task.function),
+                task.elapsed,
+                if task.failed { " (failed)" } else { "" },
+                task.function
+            );
+        }
+        if interp.task_runs_dropped() > 0 {
+            println!(
+                "  ({} later task runs were not recorded — the fixed budget is {}.)",
+                interp.task_runs_dropped(),
+                lagom_interp::TASK_RUN_BUDGET
+            );
         }
     }
     Ok(())
