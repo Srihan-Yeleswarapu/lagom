@@ -141,13 +141,17 @@ pub fn needs_input(src: &str) -> bool {
     src.split(|c: char| !c.is_alphanumeric()).any(|w| w == "ask")
 }
 
-/// Per-function call counts from the LOM ring of one dev run — `lagom
-/// profile`'s data (26.5's events, M2's teaching profiler). The counts come
-/// from the run the caller just showed (pass the returned `Interp`), not
-/// from a second execution. `None` when the front end rejects the source.
+/// Per-function call counts from one dev run — `lagom profile`'s data
+/// (26.5's events, M2's teaching profiler). A profiled run supplies its own
+/// exact counters (independent of the bounded ring's eviction); other dev
+/// runs fall back to the ring events. The counts come from the run the caller
+/// just showed (pass the returned `Interp`), not from a second execution.
 pub fn call_counts(
     it: &lagom_interp::Interp,
 ) -> Option<Vec<(String, u64)>> {
+    if it.is_profiled() {
+        return Some(it.function_calls().to_vec());
+    }
     let ring = it.ring()?;
     let mut counts: Vec<(String, u64)> = Vec::new();
     for event in ring.events() {

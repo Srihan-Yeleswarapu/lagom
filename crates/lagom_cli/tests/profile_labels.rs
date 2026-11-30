@@ -94,6 +94,34 @@ say \"done\"
     );
 }
 
+/// Call counts are exact even after the bounded 256-event LOM ring has
+/// evicted the oldest function-entry events: the profiled interpreter keeps
+/// its own counters.
+#[test]
+fn call_counts_are_exact_past_the_event_ring_capacity() {
+    let src = "\
+function tick
+    takes number called n
+    returns number
+    gives back n plus 1
+
+make changing total equal to 0
+repeat 300 times using i
+    set total to tick total
+say total
+";
+    let text = profile(src);
+    assert!(
+        text.contains("function calls (300 total"),
+        "counts must survive ring eviction:\n{text}"
+    );
+    let row = text
+        .lines()
+        .find(|line| line.contains("[tick]"))
+        .unwrap_or_else(|| panic!("no tick row in:\n{text}"));
+    assert!(row.contains("300"), "{row}");
+}
+
 /// The profiler also reports inclusive wall-clock time beside the exact
 /// call counts, with the same friendly labels.
 #[test]

@@ -2,11 +2,12 @@
 // Source available under the Lagom License (LICENSE.md).
 
 //! `lagom profile` (doc 09 §6, M2 slice): run the program on the interpreter
-//! with the LOM ring live and report where the calls went — per-function
-//! call counts from the ring's function events, inclusive wall-clock time
-//! from the profiled interpreter, plus the compile-time breakdown. Tasks
-//! get their own wall-clock view from the interpreter's task drain. A
-//! teaching profiler: exact counts, honest boundaries, no sampling magic.
+//! with the LOM ring live and report where the calls went — exact
+//! per-function call counts from the profiled interpreter (independent of
+//! ring eviction), inclusive wall-clock time from that run, plus the
+//! compile-time breakdown. Tasks get their own wall-clock view from the
+//! interpreter's task drain. A teaching profiler: exact counts, honest
+//! boundaries, no sampling magic.
 
 use std::path::Path;
 use std::time::Instant;
@@ -105,6 +106,13 @@ pub fn cmd_profile(rest: &[String]) -> CliResult {
             println!(
                 "  ({} more functions; the total above includes them.)",
                 calls.len() - PROFILE_ROWS
+            );
+        }
+        if interp.function_calls_dropped() > 0 {
+            println!(
+                "  ({} calls were not counted — the fixed function-name budget is {}.)",
+                interp.function_calls_dropped(),
+                lagom_interp::FUNCTION_CALL_BUDGET
             );
         }
     }

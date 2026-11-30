@@ -348,6 +348,11 @@ pub struct TaskRun {
 /// any omitted names rather than hiding truncation.
 pub const FUNCTION_TIME_BUDGET: usize = 256;
 
+/// The fixed budget for distinct functions in the profile's call-count
+/// table. Counts themselves are exact; names beyond this budget are counted
+/// as omitted calls so the profile can say its view is incomplete.
+pub const FUNCTION_CALL_BUDGET: usize = 256;
+
 /// Inclusive wall-clock time spent in one called function across a profiled
 /// run. `elapsed` includes callees and excludes the entry frame (`main`),
 /// matching the call-count rows. A recursive function's time is counted in
@@ -422,6 +427,12 @@ pub struct Interp {
     /// Calls not timed because the [`FUNCTION_TIME_BUDGET`] name table was
     /// already full.
     function_times_dropped: usize,
+    /// Exact called-function counts when profiling; independent of the
+    /// bounded LOM ring, whose oldest events are evicted on long runs.
+    function_calls: Vec<(String, u64)>,
+    /// Calls not counted because the [`FUNCTION_CALL_BUDGET`] name table was
+    /// already full.
+    function_calls_dropped: usize,
     /// Active called functions, outermost first (the entry frame `main` is
     /// implicit). Failure events snapshot it for the report's call chain.
     call_stack: Vec<String>,
@@ -498,6 +509,8 @@ impl Interp {
             profile: false,
             function_times: Vec::new(),
             function_times_dropped: 0,
+            function_calls: Vec::new(),
+            function_calls_dropped: 0,
             call_stack: Vec::new(),
         }
     }
@@ -524,6 +537,23 @@ impl Interp {
     /// `run`; ordinary dev and debug runs leave it off.
     pub fn set_profile(&mut self, on: bool) {
         self.profile = on;
+    }
+
+    /// Whether this run has the profiler's exact counters enabled.
+    pub fn is_profiled(&self) -> bool {
+        self.profile
+    }
+
+    /// Exact per-function call counts in first-call order. Only populated
+    /// when [`Interp::set_profile`] was enabled before the run.
+    pub fn function_calls(&self) -> &[(String, u64)] {
+        &self.function_calls
+    }
+
+    /// Calls not counted because [`FUNCTION_CALL_BUDGET`] names were already
+    /// recorded.
+    pub fn function_calls_dropped(&self) -> usize {
+        self.function_calls_dropped
     }
 
     /// Inclusive per-function time in first-call order.
@@ -778,6 +808,9 @@ impl Interp {
         let track_frame = !f.is_entry;
         if track_frame {
             self.call_stack.push(f.name.clone());
+            if self.profile {
+                self.record_call(&f.name);
+            }
         }
         let started = self.profile.then(std::time::Instant::now);
         let result = self.call_function_inner(f, args, functions);
@@ -808,6 +841,23 @@ impl Interp {
             self.call_stack.pop();
         }
         result
+    }
+
+    /// Count a called function for `lagom profile`. Keeping this beside the
+    /// profiled timing (rather than deriving it from the ring) is what makes
+    /// the counts exact after the bounded ring starts evicting events.
+    fn record_call(&mut self, function: &str) {
+        if let Some(row) = self
+            .function_calls
+            .iter_mut()
+            .find(|(name, _)| name == function)
+        {
+            row.1 += 1;
+        } else if self.function_calls.len() < FUNCTION_CALL_BUDGET {
+            self.function_calls.push((function.to_string(), 1));
+        } else {
+            self.function_calls_dropped += 1;
+        }
     }
 
     fn call_function_inner(
