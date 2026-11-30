@@ -10,7 +10,7 @@
 //! on `(seed, case index, max-lines)`, so `--only <n>` with the same flags
 //! reproduces a reported case exactly.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -125,24 +125,37 @@ fn run_case(exe: &Path, path: &Path, lines: &[String], timeout: Duration) -> std
             let _ = writeln!(stdin, "{line}");
         }
     }
+    // Drain stderr while the child runs. Reading only after exit can fill
+    // the pipe on a large failure report and turn a completed run into a
+    // false timeout.
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "child stderr missing"))?;
+    let stderr_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
     let start = Instant::now();
     loop {
-        if let Some(_status) = child.try_wait()? {
-            let out = child.wait_with_output()?;
+        if let Some(status) = child.try_wait()? {
+            let stderr = stderr_reader.join().unwrap_or_default();
             return Ok(CaseResult {
-                status: Some(out.status),
+                status: Some(status),
                 timed_out: false,
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                stderr,
                 elapsed: start.elapsed(),
             });
         }
         if start.elapsed() >= timeout {
             let _ = child.kill();
-            let out = child.wait_with_output()?;
+            let status = child.wait()?;
+            let stderr = stderr_reader.join().unwrap_or_default();
             return Ok(CaseResult {
-                status: Some(out.status),
+                status: Some(status),
                 timed_out: true,
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                stderr,
                 elapsed: start.elapsed(),
             });
         }

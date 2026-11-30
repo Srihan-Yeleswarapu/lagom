@@ -105,6 +105,26 @@ fn a_replay_quotes_a_path_with_spaces() {
     );
 }
 
+/// A failure report larger than the pipe buffer is still read while the
+/// child runs; it must be a finding, not a false timeout.
+#[test]
+fn a_large_failure_report_is_not_a_timeout() {
+    let huge = "x".repeat(100_000);
+    let path = write(&format!("make huge equal to \"{huge}\"\nsay 1 divided by 0\n"));
+    let (code, text) = lagom(&[
+        "fuzz",
+        path.to_str().unwrap(),
+        "--runs",
+        "1",
+        "--timeout-ms",
+        "2000",
+    ]);
+    let _ = fs::remove_file(&path);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("fuzz found a failure"), "{text}");
+    assert!(!text.contains("timed out"), "large report blocked the child: {text}");
+}
+
 /// A hang is reported as a timeout instead of blocking the fuzzer.
 #[test]
 fn a_hanging_case_times_out() {
