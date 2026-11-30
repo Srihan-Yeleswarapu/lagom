@@ -343,6 +343,22 @@ pub struct TaskRun {
     pub failed: bool,
 }
 
+/// The fixed budget for distinct functions in the profile's inclusive-time
+/// table. At most this many user functions are named; the profile reports
+/// any omitted names rather than hiding truncation.
+pub const FUNCTION_TIME_BUDGET: usize = 256;
+
+/// Inclusive wall-clock time spent in one called function across a profiled
+/// run. `elapsed` includes callees and excludes the entry frame (`main`),
+/// matching the call-count rows. A recursive function's time is counted in
+/// every active call, so this table is not additive.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionTime {
+    pub function: String,
+    pub elapsed: std::time::Duration,
+    pub runs: u64,
+}
+
 pub struct Interp {
     pub host: Host,
     /// The LOM ring — present only in dev builds (release records nothing:
@@ -397,6 +413,15 @@ pub struct Interp {
     task_runs: Vec<TaskRun>,
     /// Task runs omitted after the budget was exhausted.
     task_runs_dropped: usize,
+    /// Whether this run records per-function wall-clock time. Off for
+    /// ordinary dev/debug runs (no clock read per call); `lagom profile`
+    /// turns it on before the run starts.
+    profile: bool,
+    /// Inclusive function time for `lagom profile`, in first-call order.
+    function_times: Vec<FunctionTime>,
+    /// Calls not timed because the [`FUNCTION_TIME_BUDGET`] name table was
+    /// already full.
+    function_times_dropped: usize,
 }
 
 /// The interpreter's net registry: open listeners and connections by
@@ -467,6 +492,9 @@ impl Interp {
             debug: None,
             task_runs: Vec::new(),
             task_runs_dropped: 0,
+            profile: false,
+            function_times: Vec::new(),
+            function_times_dropped: 0,
         }
     }
 
@@ -486,6 +514,23 @@ impl Interp {
     /// Task runs omitted after [`TASK_RUN_BUDGET`] was reached.
     pub fn task_runs_dropped(&self) -> usize {
         self.task_runs_dropped
+    }
+
+    /// Enable per-function inclusive-time recording. Must be set before
+    /// `run`; ordinary dev and debug runs leave it off.
+    pub fn set_profile(&mut self, on: bool) {
+        self.profile = on;
+    }
+
+    /// Inclusive per-function time in first-call order.
+    pub fn function_times(&self) -> &[FunctionTime] {
+        &self.function_times
+    }
+
+    /// Calls not timed because the [`FUNCTION_TIME_BUDGET`] name table was
+    /// already full.
+    pub fn function_times_dropped(&self) -> usize {
+        self.function_times_dropped
     }
 
     /// Install the debugger hook (`lagom debug`). The hook sees every
@@ -721,6 +766,38 @@ impl Interp {
     }
 
     fn call_function(
+        &mut self,
+        f: &MirFunction,
+        args: &[Value],
+        functions: &HashMap<&str, &MirFunction>,
+    ) -> Result<(), Exit> {
+        let started = self.profile.then(std::time::Instant::now);
+        let result = self.call_function_inner(f, args, functions);
+        if let Some(started) = started {
+            if !f.is_entry {
+                let elapsed = started.elapsed();
+                if let Some(record) = self
+                    .function_times
+                    .iter_mut()
+                    .find(|record| record.function == f.name)
+                {
+                    record.elapsed += elapsed;
+                    record.runs += 1;
+                } else if self.function_times.len() < FUNCTION_TIME_BUDGET {
+                    self.function_times.push(FunctionTime {
+                        function: f.name.clone(),
+                        elapsed,
+                        runs: 1,
+                    });
+                } else {
+                    self.function_times_dropped += 1;
+                }
+            }
+        }
+        result
+    }
+
+    fn call_function_inner(
         &mut self,
         f: &MirFunction,
         args: &[Value],

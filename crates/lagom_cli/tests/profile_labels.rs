@@ -94,6 +94,31 @@ say \"done\"
     );
 }
 
+/// The profiler also reports inclusive wall-clock time beside the exact
+/// call counts, with the same friendly labels.
+#[test]
+fn function_time_reports_inclusive_time() {
+    let src = "\
+function double
+    takes number called n
+    returns number
+    gives back n times 2
+
+say double 21
+";
+    let text = profile(src);
+    let time_block = text
+        .split_once("function time (inclusive):")
+        .map(|(_, block)| block)
+        .unwrap_or_else(|| panic!("no function-time block in:\n{text}"));
+    let row = time_block
+        .lines()
+        .find(|line| line.contains("[double]"))
+        .unwrap_or_else(|| panic!("no double time row in:\n{text}"));
+    assert!(row.contains("double"), "{row}");
+    assert!(row.contains("runs"), "{row}");
+}
+
 /// A student's own function is never relabeled.
 #[test]
 fn student_function_prints_as_itself() {

@@ -3,10 +3,10 @@
 
 //! `lagom profile` (doc 09 §6, M2 slice): run the program on the interpreter
 //! with the LOM ring live and report where the calls went — per-function
-//! call counts from the ring's function events, plus the compile-time
-//! breakdown. Tasks get their own wall-clock view from the interpreter's
-//! task drain. A teaching profiler: exact counts, honest boundaries, no
-//! sampling magic.
+//! call counts from the ring's function events, inclusive wall-clock time
+//! from the profiled interpreter, plus the compile-time breakdown. Tasks
+//! get their own wall-clock view from the interpreter's task drain. A
+//! teaching profiler: exact counts, honest boundaries, no sampling magic.
 
 use std::path::Path;
 use std::time::Instant;
@@ -58,7 +58,7 @@ pub fn cmd_profile(rest: &[String]) -> CliResult {
     // One execution supplies the rest: the program output and the
     // per-function call counts from the LOM ring of that same run — counts
     // describe the run the student saw.
-    let (host, outcome, interp) = lagom_driver::run_fe(fe, &src, stdin, None);
+    let (host, outcome, interp) = lagom_driver::run_fe_profiled(fe, &src, stdin, None);
     // Program output first — profiling must not swallow the run itself.
     for line in &host.stdout {
         println!("{line}");
@@ -70,6 +70,7 @@ pub fn cmd_profile(rest: &[String]) -> CliResult {
         }
     }
     let calls = lagom_driver::call_counts(&interp).unwrap_or_default();
+    let times = interp.function_times();
     let tasks = interp.task_runs();
 
     println!("\n---- profile of {} ----", Path::new(&path).display());
@@ -82,6 +83,25 @@ pub fn cmd_profile(rest: &[String]) -> CliResult {
         for (name, count) in calls.iter().take(15) {
             let pct = if total > 0 { (*count as f64 / total as f64) * 100.0 } else { 0.0 };
             println!("  {:>28}  {count:>8}  ({pct:.1}%)  [{name}]", friendly_fn(name));
+        }
+    }
+    if !times.is_empty() {
+        println!("function time (inclusive):");
+        for time in times.iter().take(15) {
+            println!(
+                "  {:>28}  {:.2?}  ({} runs)  [{}]",
+                friendly_fn(&time.function),
+                time.elapsed,
+                time.runs,
+                time.function
+            );
+        }
+        if interp.function_times_dropped() > 0 {
+            println!(
+                "  ({} calls were not timed — the fixed function-name budget is {}.)",
+                interp.function_times_dropped(),
+                lagom_interp::FUNCTION_TIME_BUDGET
+            );
         }
     }
     if !tasks.is_empty() {
