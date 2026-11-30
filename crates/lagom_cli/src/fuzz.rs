@@ -150,6 +150,21 @@ fn run_case(exe: &Path, path: &Path, lines: &[String], timeout: Duration) -> std
     }
 }
 
+/// Quote a path for the replay command so spaces and quotes survive a
+/// copy into a shell. Safe paths stay bare for readability.
+fn shell_quote(path: &Path) -> String {
+    let text = path.display().to_string();
+    if !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
+    {
+        text
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
 fn flag_value(rest: &[String], i: &mut usize, flag: &str) -> Result<String, CliError> {
     *i += 1;
     rest.get(*i).cloned().ok_or_else(|| {
@@ -294,7 +309,7 @@ pub fn cmd_fuzz(rest: &[String]) -> CliResult {
         }
         println!(
             "\nreplay this case:\n    lagom fuzz {} --seed {seed} --only {case} --max-lines {max_lines} --timeout-ms {timeout_ms}",
-            path.display()
+            shell_quote(&path)
         );
         return Err(CliError::Exit(1));
     }

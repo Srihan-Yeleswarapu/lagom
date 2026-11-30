@@ -83,6 +83,28 @@ fn a_replay_command_includes_the_generation_flags() {
     assert!(text.contains("--timeout-ms 250"), "{text}");
 }
 
+/// A path with spaces is quoted in the replay command; copying the command
+/// must not split it into extra arguments.
+#[test]
+fn a_replay_quotes_a_path_with_spaces() {
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!(
+        "lagom_fuzz_spaces_{}_{}",
+        std::process::id(),
+        n
+    ));
+    fs::create_dir_all(&dir).expect("create spaced dir");
+    let path = dir.join("main program.lagom");
+    fs::write(&path, "say 1 divided by 0\n").expect("write program");
+    let (code, text) = lagom(&["fuzz", path.to_str().unwrap(), "--runs", "1"]);
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(code, 1, "{text}");
+    assert!(
+        text.contains("lagom fuzz '") && text.contains("main program.lagom'"),
+        "the replay path must be one shell argument: {text}"
+    );
+}
+
 /// A hang is reported as a timeout instead of blocking the fuzzer.
 #[test]
 fn a_hanging_case_times_out() {
