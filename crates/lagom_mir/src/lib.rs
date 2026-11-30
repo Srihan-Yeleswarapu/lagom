@@ -3127,13 +3127,21 @@ pub fn failure_report(ring: &EventRing, function: &str, src: &str) -> String {
                 stack,
             } => {
                 let mut repeated = 1;
-                while let Some(LomEvent::Failure { message: next, .. }) =
-                    events.get(index + repeated)
+                let initial_stack = stack;
+                let mut previous_stack = stack;
+                while let Some(LomEvent::Failure {
+                    message: next,
+                    stack: next_stack,
+                    ..
+                }) = events.get(index + repeated)
                 {
-                    if next != message {
+                    if next != message
+                        || !is_unwind_continuation(initial_stack, previous_stack, next_stack)
+                    {
                         break;
                     }
                     repeated += 1;
+                    previous_stack = next_stack;
                 }
                 skip_until = index + repeated;
                 out.push_str(&format!("it failed with: {message}"));
@@ -3190,6 +3198,22 @@ pub fn failure_report(ring: &EventRing, function: &str, src: &str) -> String {
         }
     }
     out
+}
+
+/// Whether `next` continues a propagation group that began at `initial`:
+/// the message can be re-raised while the failing stack shrinks, and the
+/// call-return boundary may record the new shallower stack twice. An equal
+/// non-empty stack at the group's initial depth is a separate failure, not
+/// propagation; repeated empty stacks are allowed because the entry frame
+/// has no stored frame to pop.
+fn is_unwind_continuation(initial: &[String], previous: &[String], next: &[String]) -> bool {
+    if next.len() > previous.len() {
+        return false;
+    }
+    if next.len() == previous.len() {
+        return next.is_empty() || (next == previous && previous.len() < initial.len());
+    }
+    previous[..next.len()] == *next
 }
 
 /// The trimmed source line containing byte offset `off` (the report's
@@ -3263,8 +3287,12 @@ pub enum TraceStep {
         value: String,
     },
     /// A failure was produced (handled or not — the trace shows the flow),
-    /// with the frame that produced it.
-    Failure { message: String, function: String },
+    /// with the frame that produced it and its active call stack.
+    Failure {
+        message: String,
+        function: String,
+        stack: Vec<String>,
+    },
     /// A task body was queued, began, ended, or the join completed.
     TaskSpawn {
         function: String,
@@ -3311,15 +3339,27 @@ impl std::fmt::Display for TraceReport {
                 TraceStep::FunctionExit { function, value } => {
                     writeln!(f, "{:>4}. `{function}` returned {value}", i + 1)?;
                 }
-                TraceStep::Failure { message, function } => {
+                TraceStep::Failure {
+                    message,
+                    function,
+                    stack,
+                } => {
                     let mut repeated = 1;
-                    while let Some(TraceStep::Failure { message: next, .. }) =
-                        self.steps.get(i + repeated)
+                    let initial_stack = stack;
+                    let mut previous_stack = stack;
+                    while let Some(TraceStep::Failure {
+                        message: next,
+                        stack: next_stack,
+                        ..
+                    }) = self.steps.get(i + repeated)
                     {
-                        if next != message {
+                        if next != message
+                            || !is_unwind_continuation(initial_stack, previous_stack, next_stack)
+                        {
                             break;
                         }
                         repeated += 1;
+                        previous_stack = next_stack;
                     }
                     skip_until = i + repeated;
                     write!(f, "{:>4}. failure: {message} in `{function}`", i + 1)?;
@@ -3397,10 +3437,13 @@ pub fn trace_report(ring: &EventRing, ended: &TraceEnd, src: &str) -> TraceRepor
                 line: line_of(src, *site),
             },
             LomEvent::Failure {
-                message, function, ..
+                message,
+                function,
+                stack,
             } => TraceStep::Failure {
                 message: message.clone(),
                 function: function.clone(),
+                stack: stack.clone(),
             },
             LomEvent::TaskSpawn {
                 function,
@@ -3944,6 +3987,21 @@ mod tests {
         assert!(
             report.contains("call chain: main → outer → inner"),
             "the first event of a propagation group keeps the failing frame: {report}"
+        );
+
+        let mut independent = EventRing::new(8);
+        for _ in 0..2 {
+            independent.push(LomEvent::Failure {
+                message: "boom".into(),
+                function: "inner".into(),
+                stack: vec!["inner".into()],
+            });
+        }
+        let report = failure_report(&independent, "main", src);
+        assert_eq!(
+            report.matches("it failed with: boom").count(),
+            2,
+            "equal stacks are independent failures: {report}"
         );
     }
 
