@@ -20,6 +20,7 @@ mod fmt;
 mod fmt_cmd;
 mod fuzz;
 mod bind;
+mod dap;
 mod debug;
 mod audit;
 mod help;

@@ -19,7 +19,8 @@
     "beginners"
   ],
   "activationEvents": [
-    "onLanguage:lagom"
+    "onLanguage:lagom",
+    "onDebugResolve:lagom"
   ],
   "main": "./extension.js",
   "contributes": {
@@ -60,7 +61,7 @@
         "lagom.check.path": {
           "type": "string",
           "default": "lagom",
-          "description": "The `lagom` binary to invoke. Use an absolute path if `lagom` is not on the editor's PATH."
+          "description": "The `lagom` binary to invoke (diagnostics and debugger). Use an absolute path if `lagom` is not on the editor's PATH."
         },
         "lagom.check.debounce": {
           "type": "number",
@@ -68,6 +69,50 @@
           "description": "Milliseconds to wait after the last keystroke before checking."
         }
       }
-    }
+    },
+    "debuggers": [
+      {
+        "type": "lagom",
+        "label": "Lagom",
+        "languages": [
+          "lagom"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "program"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "The .lagom file to debug.",
+                "default": "${file}"
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "default": false,
+                "description": "Stop before the first instruction."
+              },
+              "stdin": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Lines supplied to `ask` while debugging."
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "lagom",
+            "request": "launch",
+            "name": "Debug Lagom program",
+            "program": "${file}",
+            "stopOnEntry": false
+          }
+        ]
+      }
+    ]
   }
 }

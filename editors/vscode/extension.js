@@ -30,6 +30,21 @@ function activate(context) {
   // The server wins when it starts; otherwise the fallback stands in.
   tryStartClient(context);
 
+  // The debugger is the same binary: `lagom debug --dap` speaks DAP over
+  // stdio, and the launch configuration supplies `program`/`stopOnEntry`.
+  context.subscriptions.push(
+    vscode.debug.registerDebugAdapterDescriptorFactory("lagom", {
+      createDebugAdapterDescriptor() {
+        const binary = vscode.workspace
+          .getConfiguration("lagom")
+          .get("check.path", "lagom");
+        return new vscode.DebugAdapterExecutable(binary, ["debug", "--dap"], {
+          cwd: workspaceRoot() ?? undefined,
+        });
+      },
+    })
+  );
+
   context.subscriptions.push(
     vscode.languages.registerHoverProvider("lagom", {
       provideHover(document, position) {

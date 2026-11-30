@@ -4,11 +4,11 @@
 //! `lagom debug` (26.3, the M3 teaching debugger): run the program on the
 //! interpreter with line breakpoints and instruction stepping.
 //!
-//! This is a terminal debugger, not a DAP server: `--break <line>` stops
-//! before the first instruction on that line; at the prompt you can continue,
-//! step one instruction, inspect locals, print a binding, add or delete
-//! breakpoints, or quit. The program still runs on the one evaluator, so the
-//! paused values are the values a normal run would see.
+//! This is a terminal debugger: `--break <line>` stops before the first
+//! instruction on that line; at the prompt you can continue, step one
+//! instruction, inspect locals, print a binding, add or delete breakpoints,
+//! or quit. `--dap` switches the same evaluator to the editor adapter (doc 09
+//! §5, `dap.rs`). The paused values are the values a normal run would see.
 
 use std::collections::HashSet;
 use std::io::{BufRead, Write};
@@ -18,7 +18,7 @@ use lagom_diagnostics::Span;
 
 use super::args::{read_source, render_failure, report_outcome, CliError, CliResult};
 
-fn line_at(src: &str, offset: usize) -> usize {
+pub(crate) fn line_at(src: &str, offset: usize) -> usize {
     let end = offset.min(src.len());
     src.as_bytes()[..end].iter().filter(|b| **b == b'\n').count() + 1
 }
@@ -201,6 +201,7 @@ fn parse_breaks(value: &str) -> Result<HashSet<usize>, CliError> {
 pub fn cmd_debug(rest: &[String]) -> CliResult {
     let mut path: Option<PathBuf> = None;
     let mut breaks = HashSet::new();
+    let mut dap = false;
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -211,13 +212,15 @@ pub fn cmd_debug(rest: &[String]) -> CliResult {
                 })?;
                 breaks.extend(parse_breaks(&value)?);
             }
+            "--dap" => dap = true,
             "--help" | "-h" => {
                 println!(
-                    "lagom debug [file] [--break LINE[,LINE…]]\n\n\
+                    "lagom debug [file] [--break LINE[,LINE…]] [--dap]\n\n\
                      Run the program on the interpreter with line breakpoints.\n\
                      At the prompt: continue, step, locals, print NAME, break N,\n\
                      delete N, quit. The first instruction always stops, so a\n\
-                     breakpoint is optional."
+                     breakpoint is optional. `--dap` speaks the Debug Adapter\n\
+                     Protocol on stdio for editors instead of the prompt."
                 );
                 return Ok(());
             }
@@ -239,6 +242,11 @@ pub fn cmd_debug(rest: &[String]) -> CliResult {
     }
 
     let path = path.unwrap_or_else(|| PathBuf::from("main.lagom"));
+    if dap {
+        // The launch request may name the program, so a missing default path
+        // is a `launch` error (a DAP response), not a CLI-level failure.
+        return super::dap::run(path, breaks);
+    }
     if !path.exists() {
         return Err(CliError::Message(format!(
             "no such file: {} — pass a .lagom file, or run from a project directory.",

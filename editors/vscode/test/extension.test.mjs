@@ -40,6 +40,21 @@ test("the manifest references files that exist", () => {
   );
 });
 
+test("the manifest contributes the Lagom debugger", () => {
+  const manifest = readJson("package.json");
+  const debuggers = manifest.contributes.debuggers ?? [];
+  const lagom = debuggers.find((entry) => entry.type === "lagom");
+  assert.ok(lagom, "a `lagom` debugger is contributed");
+  assert.ok(lagom.languages.includes("lagom"), "it owns .lagom files");
+  const launch = lagom.configurationAttributes.launch.properties;
+  assert.equal(launch.program.default, "${file}", "the current file is the default program");
+  assert.ok(lagom.initialConfigurations.length > 0, "New launch.json has a starting point");
+  assert.ok(
+    manifest.activationEvents.includes("onDebugResolve:lagom"),
+    "the extension wakes when the debugger resolves"
+  );
+});
+
 test("every grammar pattern compiles as a regular expression", () => {
   const grammar = readJson("syntaxes/lagom.tmLanguage.json");
   assert.equal(grammar.scopeName, "source.lagom");

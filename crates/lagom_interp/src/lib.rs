@@ -252,6 +252,11 @@ pub struct Host {
     pub stdin: Vec<String>,
     /// Everything `say` printed, in order.
     pub stdout: Vec<String>,
+    /// A live tap for each line just printed, before the run ends (the DAP
+    /// adapter turns these into `output` events while the program runs).
+    /// `stdout` remains the full transcript; a run without a tap behaves
+    /// exactly as before.
+    pub on_output: Option<Box<dyn FnMut(&str)>>,
     /// The working directory for file operations (§19.1's `files` module).
     /// Tests point it at a temp dir; the CLI leaves it at the process cwd.
     pub workdir: std::path::PathBuf,
@@ -268,18 +273,18 @@ pub type AskHook = Box<dyn FnMut(&str, &[String]) -> Option<String>>;
 
 impl Host {
     pub fn new(stdin: Vec<String>) -> Host {
-        Host { stdin, stdout: Vec::new(), workdir: std::env::current_dir().unwrap_or_default(), ask_hook: None, rng: 0x2545_F491_4F6C_DD1D }
+        Host { stdin, stdout: Vec::new(), on_output: None, workdir: std::env::current_dir().unwrap_or_default(), ask_hook: None, rng: 0x2545_F491_4F6C_DD1D }
     }
 
     /// A fixed seed, for replay-determinism tests.
     pub fn with_seed(stdin: Vec<String>, seed: u64) -> Host {
-        Host { stdin, stdout: Vec::new(), workdir: std::env::current_dir().unwrap_or_default(), ask_hook: None, rng: seed | 1 }
+        Host { stdin, stdout: Vec::new(), on_output: None, workdir: std::env::current_dir().unwrap_or_default(), ask_hook: None, rng: seed | 1 }
     }
 
     /// A host pinned to a working directory (file-op tests, validation
     /// projects running in a sandbox dir).
     pub fn with_workdir(stdin: Vec<String>, dir: std::path::PathBuf) -> Host {
-        Host { stdin, stdout: Vec::new(), workdir: dir, ask_hook: None, rng: 0x2545_F491_4F6C_DD1D }
+        Host { stdin, stdout: Vec::new(), on_output: None, workdir: dir, ask_hook: None, rng: 0x2545_F491_4F6C_DD1D }
     }
 
 
@@ -927,7 +932,11 @@ impl Interp {
             }
             Instr::Say { value, .. } => {
                 let v = self.read(value, locals);
-                self.host.stdout.push(v.format());
+                let line = v.format();
+                self.host.stdout.push(line.clone());
+                if let Some(sink) = &mut self.host.on_output {
+                    sink(&line);
+                }
                 Step::Continue
             }
             Instr::Ask { dest, question, span } => {
@@ -937,6 +946,9 @@ impl Interp {
                 let prompt = q.format();
                 let transcript_before = if self.host.stdin.is_empty() { self.host.stdout.clone() } else { Vec::new() };
                 self.host.stdout.push(prompt.clone());
+                if let Some(sink) = &mut self.host.on_output {
+                    sink(&prompt);
+                }
                 let answer = match self.host.stdin.pop_front_line() {
                     Some(line) => Some(line),
                     None => match self.host.ask_hook.as_mut() {
