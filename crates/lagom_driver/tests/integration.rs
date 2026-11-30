@@ -1139,7 +1139,10 @@ wait for all tasks
     };
     let interpreted = lifecycle(&report);
     assert_eq!(interpreted.len(), 4, "spawn/start/end/join: {report}");
-    assert!(interpreted[0].contains("started a task `%lambda"), "{report}");
+    assert!(
+        interpreted[0].contains("started a task `%lambda") && interpreted[0].contains("in `main`"),
+        "{report}"
+    );
     assert!(interpreted[1].contains("began."), "{report}");
     assert!(interpreted[2].contains("failed."), "{report}");
     assert!(interpreted[3].contains("waited for 1 task."), "{report}");

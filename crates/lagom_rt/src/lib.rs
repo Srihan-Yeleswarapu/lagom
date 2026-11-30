@@ -2118,8 +2118,10 @@ pub unsafe extern "C" fn rt_spawn_task(f_tag: i64, f_pay: i64, keep_going: i64) 
     };
     let function = c.0.clone();
     let keep_going = keep_going != 0;
+    let (owner, _) = failure_context();
     record_task(LomEvent::TaskSpawn {
         function: function.clone(),
+        owner,
         keep_going,
     });
     TASKS.with(|q| {

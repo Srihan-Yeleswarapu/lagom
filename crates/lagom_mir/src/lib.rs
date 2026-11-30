@@ -3048,10 +3048,12 @@ pub enum LomEvent {
         function: String,
         stack: Vec<String>,
     },
-    /// `start a task` queued its body (doc 06 §10). `keep_going` is the
-    /// supervision mode the spawn declared.
+    /// `start a task` queued its body (doc 06 §10). `owner` is the function
+    /// that executed the spawn; `keep_going` is the supervision mode the
+    /// spawn declared.
     TaskSpawn {
         function: String,
+        owner: String,
         keep_going: bool,
     },
     /// The join reached the task and its body is about to run.
@@ -3153,10 +3155,11 @@ pub fn failure_report(ring: &EventRing, function: &str, src: &str) -> String {
             }
             LomEvent::TaskSpawn {
                 function,
+                owner,
                 keep_going,
             } => {
                 out.push_str(&format!(
-                    "started a task `{function}`{}.\n",
+                    "started a task `{function}` in `{owner}`{}.\n",
                     if *keep_going { " (keep going)" } else { "" }
                 ));
             }
@@ -3265,6 +3268,7 @@ pub enum TraceStep {
     /// A task body was queued, began, ended, or the join completed.
     TaskSpawn {
         function: String,
+        owner: String,
         keep_going: bool,
     },
     TaskStart {
@@ -3329,11 +3333,12 @@ impl std::fmt::Display for TraceReport {
                 }
                 TraceStep::TaskSpawn {
                     function,
+                    owner,
                     keep_going,
                 } => {
                     writeln!(
                         f,
-                        "{:>4}. started a task `{function}`{}",
+                        "{:>4}. started a task `{function}` in `{owner}`{}",
                         i + 1,
                         if *keep_going { " (keep going)" } else { "" }
                     )?;
@@ -3399,9 +3404,11 @@ pub fn trace_report(ring: &EventRing, ended: &TraceEnd, src: &str) -> TraceRepor
             },
             LomEvent::TaskSpawn {
                 function,
+                owner,
                 keep_going,
             } => TraceStep::TaskSpawn {
                 function: function.clone(),
+                owner: owner.clone(),
                 keep_going: *keep_going,
             },
             LomEvent::TaskStart { function } => TraceStep::TaskStart {
@@ -4059,6 +4066,7 @@ mod tests {
         let mut ring = EventRing::new(8);
         ring.push(LomEvent::TaskSpawn {
             function: "%lambda main 1".into(),
+            owner: "main".into(),
             keep_going: true,
         });
         ring.push(LomEvent::TaskStart {
@@ -4072,7 +4080,7 @@ mod tests {
 
         let report = failure_report(&ring, "main", src);
         assert!(
-            report.contains("started a task `%lambda main 1` (keep going)."),
+            report.contains("started a task `%lambda main 1` in `main` (keep going)."),
             "{report}"
         );
         assert!(report.contains("the task `%lambda main 1` began."), "{report}");
@@ -4080,9 +4088,15 @@ mod tests {
         assert!(report.contains("waited for 1 task."), "{report}");
 
         let trace = format!("{}", trace_report(&ring, &TraceEnd::Completed, src));
-        assert!(trace.contains("started a task `%lambda main 1` (keep going)"), "{trace}");
+        assert!(
+            trace.contains("started a task `%lambda main 1` in `main` (keep going)"),
+            "{trace}"
+        );
         assert!(trace.contains("the task `%lambda main 1` began"), "{trace}");
-        assert!(trace.contains("the task `%lambda main 1` failed"), "{trace}");
+        assert!(
+            trace.contains("the task `%lambda main 1` failed"),
+            "{trace}"
+        );
         assert!(trace.contains("waited for 1 task"), "{trace}");
     }
 

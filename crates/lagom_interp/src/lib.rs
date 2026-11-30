@@ -1735,8 +1735,14 @@ impl Interp {
                 match fv {
                     Value::Closure { ref function, .. } => {
                         let function = function.clone();
+                        let owner = self
+                            .call_stack
+                            .last()
+                            .cloned()
+                            .unwrap_or_else(|| "main".to_string());
                         self.record_task(LomEvent::TaskSpawn {
                             function,
+                            owner,
                             keep_going: *keep_going,
                         });
                         self.tasks.push((fv, *keep_going));
