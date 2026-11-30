@@ -1035,6 +1035,10 @@ attempt outer if it fails then
     let rendered = format!("{trace}");
     assert_eq!(rendered.matches("failure: boom").count(), 1, "{rendered}");
     assert!(
+        rendered.contains("failure: boom in `inner`"),
+        "the trace names the failing frame: {rendered}"
+    );
+    assert!(
         rendered.contains("the same failure propagated through"),
         "{rendered}"
     );

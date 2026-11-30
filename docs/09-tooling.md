@@ -71,7 +71,7 @@ The interpreter pushes a called function around `call_function` and pops it on e
 
 ## M3 LOM propagation grouping record (2026-11)
 
-One handled failure can propagate through several frames, and each propagation records the same `Failure` event. The failure report and `lagom run --trace` now group only *consecutive identical* failure events into one line that states how many recorded events the propagation covered; the ring still keeps every event and the report formatter still reads the last failure for its concept link. This is presentation, not event compression: a different message or any intervening event ends the group. Pinned by the `lagom_mir` grouping test and `crates/lagom_driver/tests/integration.rs::trace_groups_repeated_failure_events`.
+One handled failure can propagate through several frames, and each propagation records the same `Failure` event. The failure report and `lagom run --trace` now group only *consecutive identical* failure events into one line that states how many recorded events the propagation covered; the trace line also names the first (failing) frame, while the report renders the full chain; the ring still keeps every event and the report formatter still reads the last failure for its concept link. This is presentation, not event compression: a different message or any intervening event ends the group. Pinned by the `lagom_mir` grouping test and `crates/lagom_driver/tests/integration.rs::trace_groups_repeated_failure_events`.
 
 ## M3 LOM task-event record (2026-11)
 

@@ -3259,8 +3259,9 @@ pub enum TraceStep {
         function: String,
         value: String,
     },
-    /// A failure was produced (handled or not — the trace shows the flow).
-    Failure { message: String },
+    /// A failure was produced (handled or not — the trace shows the flow),
+    /// with the frame that produced it.
+    Failure { message: String, function: String },
     /// A task body was queued, began, ended, or the join completed.
     TaskSpawn {
         function: String,
@@ -3306,7 +3307,7 @@ impl std::fmt::Display for TraceReport {
                 TraceStep::FunctionExit { function, value } => {
                     writeln!(f, "{:>4}. `{function}` returned {value}", i + 1)?;
                 }
-                TraceStep::Failure { message } => {
+                TraceStep::Failure { message, function } => {
                     let mut repeated = 1;
                     while let Some(TraceStep::Failure { message: next, .. }) =
                         self.steps.get(i + repeated)
@@ -3317,7 +3318,7 @@ impl std::fmt::Display for TraceReport {
                         repeated += 1;
                     }
                     skip_until = i + repeated;
-                    write!(f, "{:>4}. failure: {message}", i + 1)?;
+                    write!(f, "{:>4}. failure: {message} in `{function}`", i + 1)?;
                     if repeated > 1 {
                         write!(
                             f,
@@ -3390,8 +3391,11 @@ pub fn trace_report(ring: &EventRing, ended: &TraceEnd, src: &str) -> TraceRepor
                 value: value.clone(),
                 line: line_of(src, *site),
             },
-            LomEvent::Failure { message, .. } => TraceStep::Failure {
+            LomEvent::Failure {
+                message, function, ..
+            } => TraceStep::Failure {
                 message: message.clone(),
+                function: function.clone(),
             },
             LomEvent::TaskSpawn {
                 function,
