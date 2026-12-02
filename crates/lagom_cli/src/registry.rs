@@ -60,6 +60,16 @@ fn index_path(root: &Path, name: &str) -> PathBuf {
     root.join("index").join(format!("{name}.json"))
 }
 
+/// The result of resolving a registry pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fetched {
+    /// The verified content address (`sha256:…`).
+    pub hash: String,
+    /// Whether this call copied the pack (false: it was already present
+    /// and verified).
+    pub copied: bool,
+}
+
 /// The files a pack carries: the manifest and the top-level `.lagom`
 /// sources, exactly the set a build merges. Symlinks and nested
 /// directories are refused: a pack is plain text, never a way to smuggle
@@ -215,14 +225,20 @@ pub fn cmd_publish(rest: &[String]) -> CliResult {
             "no `[package] name` in {MANIFEST} — a registry package needs a name and a version."
         ))
     })?;
+    if !packages::valid_package_name(&name) {
+        return Err(CliError::Message(format!(
+            "`{name}` is not a valid package name — a registry name is one path component, never a separator or a leading dot."
+        )));
+    }
     let version = packages::manifest_version(&ctx.package).ok_or_else(|| {
         CliError::Message(format!(
             "no `[package] version` in {MANIFEST} — add one under [package] before publishing (for example `version = \"0.1.0\"`)."
         ))
     })?;
-    if version_triple(&version).is_none() {
+    if !packages::looks_like_version(&version) {
         return Err(CliError::Message(format!(
-            "`{version}` is not a dotted version — a registry version is numbers and dots (for example 0.1.0)."
+            "`{version}` is not a registry version — use dotted numbers (for example 0.1.0).\n\
+             Prerelease and build-metadata suffixes are not supported yet: they need a resolver that can order them."
         )));
     }
     let registry = configured(registry.as_deref()).ok_or_else(|| {
@@ -318,39 +334,65 @@ fn write_index(root: &Path, name: &str, index: &Value) -> CliResult {
 }
 
 /// Fetch `name version` from a configured registry into the vendored pack
-/// directory. Returns `Ok(false)` when no registry (or no index entry) is
-/// configured — the caller then reports the missing pack honestly. A pack
-/// already present is left alone; a hash mismatch is an error and leaves
-/// nothing behind.
+/// directory. Returns `Ok(None)` when no registry (or no index entry) is
+/// configured — the caller then reports the missing pack honestly.
+///
+/// `expected` is the hash the lock pins. When present it must equal the
+/// index's hash before anything is copied, so a registry that replaced a
+/// pack under the same version cannot silently change a locked build. A
+/// pack already present is verified against the same hash; a mismatch
+/// removes it so the next call can refetch, and is an error rather than a
+/// silent substitution.
 ///
 /// `ctx` is used for the shared vendor directory; the registry comes from
 /// `LAGOM_REGISTRY`/the user-level default.
-pub fn fetch_pack(ctx: &Context, name: &str, version: &str) -> Result<bool, String> {
+pub fn fetch_pack(
+    ctx: &Context,
+    name: &str,
+    version: &str,
+    expected: Option<&str>,
+) -> Result<Option<Fetched>, String> {
+    if !packages::valid_package_name(name) || !packages::looks_like_version(version) {
+        return Err(format!(
+            "`{name}` `{version}` is not a safe registry reference (name and dotted version only)"
+        ));
+    }
     let dest = ctx.vendor().join(pack_name(name, version));
     let Some(root) = configured(None) else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(index) = read_index(&root, name)? else {
-        return Ok(false);
+        return Ok(None);
     };
-    let Some(expected) = indexed_hash(&index, version) else {
+    let Some(indexed) = indexed_hash(&index, version) else {
         return Err(format!(
             "the registry at {} has {name}, but not version {version}",
             root.display()
         ));
     };
-    if dest.is_dir() {
-        // Already vendored: verify it still matches the index rather than
-        // trusting a directory someone may have edited.
-        let actual = pack_hash(&dest)?;
-        if actual != expected {
-            let _ = std::fs::remove_dir_all(&dest);
+    if let Some(pinned) = expected {
+        if pinned != indexed {
             return Err(format!(
-                "the vendored pack {} does not match the registry ({actual} vs {expected}); it was removed — run the command again to refetch",
-                dest.display()
+                "{name} {version} is pinned to {pinned} in {LOCK}, but the registry index now says {indexed}.\n\
+                 The registry changed a published version; remove the pin and re-add the dependency deliberately.",
+                LOCK = packages::LOCK
             ));
         }
-        return Ok(false);
+    }
+    let want = expected.unwrap_or(&indexed);
+    if dest.is_dir() {
+        let actual = pack_hash(&dest)?;
+        if actual == want {
+            return Ok(Some(Fetched {
+                hash: actual,
+                copied: false,
+            }));
+        }
+        let _ = std::fs::remove_dir_all(&dest);
+        return Err(format!(
+            "the vendored pack {} does not match the pinned content ({actual} vs {want}); it was removed — run the command again to refetch",
+            dest.display()
+        ));
     }
     let source = root.join("packs").join(pack_name(name, version));
     if !source.is_dir() {
@@ -368,15 +410,18 @@ pub fn fetch_pack(ctx: &Context, name: &str, version: &str) -> Result<bool, Stri
     let _ = std::fs::remove_dir_all(&staging);
     copy_pack_files(&files, &staging)?;
     let actual = pack_hash(&staging)?;
-    if actual != expected {
+    if actual != want {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(format!(
-            "{name} {version} failed its content check ({actual} vs {expected}); nothing was recorded"
+            "{name} {version} failed its content check ({actual} vs {want}); nothing was recorded"
         ));
     }
     std::fs::create_dir_all(&ctx.vendor()).map_err(|e| format!("creating .lagom: {e}"))?;
     std::fs::rename(&staging, &dest).map_err(|e| format!("installing {}: {e}", dest.display()))?;
-    Ok(true)
+    Ok(Some(Fetched {
+        hash: actual,
+        copied: true,
+    }))
 }
 
 // ---------------------------------------------------------------------------

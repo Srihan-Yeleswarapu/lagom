@@ -64,9 +64,11 @@ fn write_workspace(root: &Path, members: &[&str]) {
         .map(|m| format!("\"{m}\""))
         .collect::<Vec<_>>()
         .join(", ");
+    // The trailing comment on the header is ordinary TOML; a workspace
+    // parser must still see the table.
     fs::write(
         root.join("Lagom.toml"),
-        format!("[workspace]\nmembers = [{list}]\n"),
+        format!("[workspace] # shared\nmembers = [{list}]\n"),
     )
     .expect("workspace manifest");
 }
@@ -124,6 +126,10 @@ fn a_virtual_root_points_at_the_members() {
     assert!(out.contains("cd app && lagom <command>"), "{out}");
 
     let (code, out) = run_in(&root, &["test"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("workspace root"), "{out}");
+
+    let (code, out) = run_in(&root, &["audit"]);
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("workspace root"), "{out}");
 

@@ -26,7 +26,7 @@ use serde_json::Value;
 use super::args::{CliError, CliResult};
 use super::packages::{
     contains_unsafe, context, declares_unsafe, dependency_dir, read_dependencies, read_lock,
-    Dependency, LOCK, MANIFEST,
+    resolve_with_lock, valid_package_name, workspace_error, Dependency, LOCK, MANIFEST,
 };
 
 #[derive(Debug)]
@@ -140,8 +140,9 @@ fn dep_version(package: &Path, dep: &Dependency) -> Option<String> {
 fn read_feed(path: &Path) -> Result<Vec<Value>, CliError> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| CliError::Message(format!("reading advisories {}: {e}", path.display())))?;
-    let parsed: Value = serde_json::from_str(&text)
-        .map_err(|e| CliError::Message(format!("advisories {} is not JSON: {e}", path.display())))?;
+    let parsed: Value = serde_json::from_str(&text).map_err(|e| {
+        CliError::Message(format!("advisories {} is not JSON: {e}", path.display()))
+    })?;
     let list = if let Some(list) = parsed.as_array() {
         list.clone()
     } else if let Some(list) = parsed.get("advisories").and_then(|v| v.as_array()) {
@@ -166,11 +167,23 @@ fn collect_findings(
     let lock = read_lock(root);
     let mut findings = Vec::new();
     for dep in deps {
-        let version = dep_version(package, dep);
+        if !valid_package_name(&dep.name) {
+            findings.push(Finding {
+                package: dep.name.clone(),
+                version: None,
+                detail:
+                    "is not a valid package name (one path component, no separators or leading dot)"
+                        .to_string(),
+            });
+            continue;
+        }
+        // The lock's resolved version is what the build uses.
+        let resolved = resolve_with_lock(dep, &lock);
+        let version = dep_version(package, &resolved);
         // 28.3: a dependency that uses `unsafe` must say so in its manifest.
         // Resolve the same way the build does: git clones, path deps in
         // place, and registry packs under `.lagom/<name>-<version>/`.
-        if let Some(package_dir) = dependency_dir(package, root, dep) {
+        if let Some(package_dir) = dependency_dir(package, root, &resolved) {
             if contains_unsafe(&package_dir) && !declares_unsafe(&package_dir) {
                 findings.push(Finding {
                     package: dep.name.clone(),
@@ -268,6 +281,9 @@ pub fn cmd_audit(rest: &[String]) -> CliResult {
     }
 
     let ctx = context(Path::new("."));
+    if ctx.is_virtual_workspace() {
+        return Err(workspace_error(&ctx));
+    }
     let dir = &ctx.package;
     if !dir.join(MANIFEST).exists() {
         return Err(CliError::Message(format!(

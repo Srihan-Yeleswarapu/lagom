@@ -48,6 +48,45 @@ pub const LOCK: &str = "Lagom.lock";
 /// Machine-local vendored sources (git clones, registry packs).
 pub const VENDOR_DIR: &str = ".lagom";
 
+/// A dependency/package name is one path component: letters, digits, `_`
+/// and `-`, never a separator, a leading dot, or an empty string. Every
+/// vendor path is built from this name, so validation here is what keeps a
+/// hand-edited manifest from writing outside `.lagom/`.
+pub fn valid_package_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && trimmed == name
+        && name != "."
+        && name != ".."
+        && !name.starts_with('-')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.chars().any(char::is_control)
+}
+
+/// A workspace member is a relative path inside the root: no absolute
+/// path, no `.`/`..` component, no empty component. Nested directories are
+/// allowed (`crates/core`); the leaf package name is validated when it is
+/// used.
+fn valid_member_path(member: &str) -> bool {
+    !member.is_empty()
+        && !member.starts_with('/')
+        && !member.starts_with('\\')
+        && member
+            .split(['/', '\\'])
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// The lock's registry pin: `0.1.0` or `0.1.0@sha256:<hex>`. A git pin
+/// (`git+…@<sha>`) never parses as one: its prefix is not a version.
+pub(crate) fn registry_pin(source: &str) -> Option<(String, Option<String>)> {
+    let (version, hash) = match source.split_once("@sha256:") {
+        Some((version, hash)) => (version, Some(format!("sha256:{hash}"))),
+        None => (source, None),
+    };
+    looks_like_version(version).then(|| (version.to_string(), hash))
+}
+
 /// Where one package operation reads and writes. `package` owns the
 /// manifest and the sources; `root` owns `Lagom.lock` and `.lagom/`. For a
 /// standalone project the two are the same directory; inside a workspace
@@ -87,7 +126,10 @@ pub fn context(start: &Path) -> Context {
             .unwrap_or_else(|_| start.to_path_buf())
     };
     let root = workspace_root(&absolute).unwrap_or_else(|| absolute.clone());
-    Context { package: absolute, root }
+    Context {
+        package: absolute,
+        root,
+    }
 }
 
 /// Walk upward to the nearest workspace root. A member manifest may itself
@@ -121,7 +163,8 @@ pub fn workspace_members(root: &Path) -> Option<Vec<String>> {
     let mut in_members = false;
     let mut members = Vec::new();
     for line in text.lines() {
-        let line = line.trim();
+        // A header may carry a trailing comment (`[workspace] # shared`).
+        let line = line.split('#').next().unwrap_or("").trim();
         if line.starts_with('[') {
             in_workspace = line == "[workspace]";
             saw_workspace |= in_workspace;
@@ -176,7 +219,8 @@ fn declares_package(dir: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(dir.join(MANIFEST)) else {
         return false;
     };
-    text.lines().any(|line| line.trim() == "[package]")
+    text.lines()
+        .any(|line| line.split('#').next().unwrap_or("").trim() == "[package]")
 }
 
 /// Every package directory the shared lock covers: the declared members,
@@ -187,6 +231,7 @@ fn lock_packages(ctx: &Context) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = workspace_members(&ctx.root)
         .unwrap_or_default()
         .into_iter()
+        .filter(|m| valid_member_path(m))
         .map(|m| ctx.root.join(m))
         .filter(|d| d.is_dir())
         .collect();
@@ -196,21 +241,49 @@ fn lock_packages(ctx: &Context) -> Vec<PathBuf> {
     dirs
 }
 
-/// The union of the members' `[dependencies]` tables, first declaration of
-/// a name winning. The lock records one entry per name; two members asking
-/// for the same name with different sources would make a single shared pin
-/// dishonest, so the first is kept and the build of the other reports its
-/// own resolution failure.
-fn all_dependencies(ctx: &Context) -> Vec<Dependency> {
+/// The union of the members' `[dependencies]` tables. The lock records one
+/// entry per name, so two members asking for the same name with different
+/// sources is an error: a shared pin cannot honestly describe both builds.
+/// `replace_in_current` skips this package's old row for a name `lagom add`
+/// is about to rewrite.
+fn collect_dependencies(
+    ctx: &Context,
+    replace_in_current: Option<&str>,
+) -> Result<Vec<Dependency>, CliError> {
     let mut out: Vec<Dependency> = Vec::new();
     for dir in lock_packages(ctx) {
         for dep in read_dependencies(&dir) {
-            if !out.iter().any(|d| d.name == dep.name) {
-                out.push(dep);
+            // `lagom add` replaces its own package's declaration; preflight
+            // the rest of the workspace so a conflict is reported before a
+            // manifest changes.
+            if dir == ctx.package && replace_in_current == Some(dep.name.as_str()) {
+                continue;
+            }
+            if !valid_package_name(&dep.name) {
+                return Err(CliError::Message(format!(
+                    "`{}` is not a valid package name — a dependency name is one path component (letters, digits, `_`, `-`), never a separator or a leading dot.\n\
+                     Fix the [dependencies] table in {MANIFEST}.",
+                    dep.name
+                )));
+            }
+            match out.iter().position(|d| d.name == dep.name) {
+                Some(pos) if out[pos].source != dep.source => {
+                    return Err(CliError::Message(format!(
+                        "two workspace packages declare `{}` with different sources:\n  {}\n  {}\n\
+                         A shared lock pins one source per name; rename one dependency or make the sources identical.",
+                        dep.name, out[pos].source, dep.source
+                    )));
+                }
+                Some(_) => {}
+                None => out.push(dep),
             }
         }
     }
-    out
+    Ok(out)
+}
+
+fn all_dependencies(ctx: &Context) -> Result<Vec<Dependency>, CliError> {
+    collect_dependencies(ctx, None)
 }
 
 /// Does some *other* package in the workspace still declare `name`? A
@@ -290,7 +363,10 @@ pub fn read_dependencies(dir: &Path) -> Vec<Dependency> {
         if in_deps {
             if let Some((name, source)) = line.split_once('=') {
                 let source = source.trim().trim_matches('"').to_string();
-                deps.push(Dependency { name: name.trim().to_string(), source });
+                deps.push(Dependency {
+                    name: name.trim().to_string(),
+                    source,
+                });
             }
         }
     }
@@ -331,10 +407,10 @@ pub fn github_shorthand(source: &str) -> Option<String> {
 
 /// `0.1.1`, `2.0` — digits and dots only: a registry version, not a path.
 pub fn looks_like_version(source: &str) -> bool {
-    !source.is_empty()
-        && source.contains('.')
-        && source
-            .split('.')
+    let parts: Vec<&str> = source.split('.').collect();
+    (2..=3).contains(&parts.len())
+        && parts
+            .iter()
             .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
 }
 
@@ -372,7 +448,10 @@ fn vendored_sha(dest: &Path) -> Result<String, String> {
 }
 
 fn dep(name: &str, source: &str) -> Dependency {
-    Dependency { name: name.to_string(), source: source.to_string() }
+    Dependency {
+        name: name.to_string(),
+        source: source.to_string(),
+    }
 }
 
 /// Read (or synthesize) the manifest and add one dependency.
@@ -454,6 +533,16 @@ pub fn cmd_add(rest: &[String]) -> CliResult {
         }
         (name, requested)
     };
+    if !valid_package_name(&name) {
+        return Err(CliError::Message(format!(
+            "`{name}` is not a valid package name — a dependency name is one path component, never a separator or a leading dot.\n\
+             Pick a name the vendor directory can hold: `lagom add <name> <path|version>`."
+        )));
+    }
+    // Refuse to record anything while members disagree about some other
+    // name: the shared lock can pin only one source. This package's old row
+    // for `name` is being replaced, so it does not count.
+    collect_dependencies(&ctx, Some(&name))?;
     upsert_manifest(&ctx.package)?;
 
     if is_git_source(&requested) {
@@ -474,14 +563,26 @@ pub fn cmd_add(rest: &[String]) -> CliResult {
         // missing or tampered pack never leaves a dependency behind. With
         // no registry configured the version is recorded for a later
         // `lagom build` (which reports the missing pack honestly).
-        let fetched = fetch_registry_pack(&ctx, &name, &requested)?;
+        if !looks_like_version(&requested) {
+            return Err(CliError::Message(format!(
+                "`{requested}` is not a registry version — use dotted numbers (for example 0.1.0).\n\
+                 Prerelease and build-metadata suffixes are not supported yet."
+            )));
+        }
+        let fetched = fetch_registry_pack(&ctx, &name, &requested, None)?;
+        let pinned_source = match &fetched {
+            Some(fetched) => format!("{requested}@{}", fetched.hash),
+            None => requested.clone(),
+        };
         _ = record(&ctx.package, &name, &requested)?;
         println!("added {name} ({requested}) to {MANIFEST}");
-        if fetched {
-            println!("vendored {name} {requested} from the local registry into {VENDOR_DIR}/{name}-{requested}");
+        if let Some(fetched) = &fetched {
+            if fetched.copied {
+                println!("vendored {name} {requested} from the local registry into {VENDOR_DIR}/{name}-{requested}");
+            }
             report_unsafe_visibility(&name, &ctx.vendor().join(format!("{name}-{requested}")));
         }
-        refresh_lock(&ctx, &name, Some(dep(&name, &requested)))?;
+        refresh_lock(&ctx, &name, Some(dep(&name, &pinned_source)))?;
     }
     Ok(())
 }
@@ -517,7 +618,9 @@ fn add_git(ctx: &Context, name: &str, requested: &str) -> Result<Dependency, Cli
         )));
     }
     let sha = vendored_sha(&dest).map_err(|e| {
-        CliError::Message(format!("could not resolve the fetched commit for {name}: {e}"))
+        CliError::Message(format!(
+            "could not resolve the fetched commit for {name}: {e}"
+        ))
     })?;
     let short: String = sha.chars().take(12).collect();
 
@@ -555,7 +658,7 @@ fn refresh_lock(
     let old = read_lock(&ctx.root);
     let keep_for_another = entry.is_none() && another_package_declares(ctx, name);
     let mut lock: Vec<Dependency> = Vec::new();
-    for declared in all_dependencies(ctx) {
+    for declared in all_dependencies(ctx)? {
         let chosen = if declared.name == name {
             match &entry {
                 Some(pinned) => pinned.clone(),
@@ -619,11 +722,33 @@ pub(crate) fn manifest_version(dir: &Path) -> Option<String> {
     manifest_field(dir, "version")
 }
 
-/// Fetch one registry pack into the shared vendor directory. `Ok(false)`
+/// Fetch one registry pack into the shared vendor directory. `Ok(None)`
 /// when no registry is configured or the package is not in it — the build
-/// reports that gap with its own teaching message.
-fn fetch_registry_pack(ctx: &Context, name: &str, version: &str) -> Result<bool, CliError> {
-    super::registry::fetch_pack(ctx, name, version).map_err(CliError::Message)
+/// reports that gap with its own teaching message. `expected` is the
+/// lock's content address, which must match the registry's index.
+fn fetch_registry_pack(
+    ctx: &Context,
+    name: &str,
+    version: &str,
+    expected: Option<&str>,
+) -> Result<Option<super::registry::Fetched>, CliError> {
+    super::registry::fetch_pack(ctx, name, version, expected).map_err(CliError::Message)
+}
+
+/// Use the lock's resolved version for a registry dependency (the lock is
+/// authoritative for reproducibility); path and git sources are untouched.
+pub(crate) fn resolve_with_lock(dep: &Dependency, lock: &[Dependency]) -> Dependency {
+    if is_git_source(&dep.source) || !looks_like_version(&dep.source) {
+        return dep.clone();
+    }
+    lock.iter()
+        .find(|l| l.name == dep.name)
+        .and_then(|l| registry_pin(&l.source))
+        .map(|(version, _)| Dependency {
+            name: dep.name.clone(),
+            source: version,
+        })
+        .unwrap_or_else(|| dep.clone())
 }
 
 /// A directory cannot be vendored: it has no manifest, so no declared name
@@ -653,6 +778,11 @@ pub fn cmd_remove(rest: &[String]) -> CliResult {
     let Some(name) = rest.first() else {
         return Err(CliError::Message("usage: lagom remove <package>".into()));
     };
+    if !valid_package_name(name) {
+        return Err(CliError::Message(format!(
+            "`{name}` is not a valid package name, so there is nothing safe to remove."
+        )));
+    }
     let ctx = context(Path::new("."));
     if ctx.is_virtual_workspace() {
         return Err(workspace_error(&ctx));
@@ -684,14 +814,18 @@ fn upsert_manifest(dir: &Path) -> CliResult {
         .ok()
         .and_then(|d| d.file_name().map(|n| n.to_string_lossy().to_string()))
         .unwrap_or_else(|| "project".to_string());
-    std::fs::write(&path, format!("[package]\nname = \"{name}\"\n\n[dependencies]\n"))
-        .map_err(|e| CliError::Message(format!("writing {MANIFEST}: {e}")))
+    std::fs::write(
+        &path,
+        format!("[package]\nname = \"{name}\"\n\n[dependencies]\n"),
+    )
+    .map_err(|e| CliError::Message(format!("writing {MANIFEST}: {e}")))
 }
 
 /// Rewrite only the `[dependencies]` table, preserving every other line.
 fn write_dependencies(dir: &Path, deps: &[Dependency]) -> CliResult {
     let path = dir.join(MANIFEST);
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| "[package]\nname = \"project\"\n".into());
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|_| "[package]\nname = \"project\"\n".into());
     let mut out: Vec<String> = Vec::new();
     let mut written = false;
     let mut in_deps = false;
@@ -739,9 +873,11 @@ pub fn contains_unsafe(dir: &Path) -> bool {
             continue;
         };
         let lexed = lagom_lexer::lex(&text);
-        if lexed.items.iter().any(|(item, _)| {
-            matches!(item, lagom_lexer::Item::Kw(lagom_lexer::Kw::Unsafe))
-        }) {
+        if lexed
+            .items
+            .iter()
+            .any(|(item, _)| matches!(item, lagom_lexer::Item::Kw(lagom_lexer::Kw::Unsafe)))
+        {
             return true;
         }
     }
@@ -794,9 +930,8 @@ pub fn read_lock(dir: &Path) -> Vec<Dependency> {
 /// context decides whether that directory is the package or a workspace
 /// root.
 pub fn write_lock_in(dir: &Path, deps: &[Dependency]) -> CliResult {
-    let mut lines = vec![
-        "# Lagom.lock — resolved dependencies. Edit via `lagom add`/`remove`.".to_string(),
-    ];
+    let mut lines =
+        vec!["# Lagom.lock — resolved dependencies. Edit via `lagom add`/`remove`.".to_string()];
     let mut sorted: Vec<&Dependency> = deps.iter().collect();
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
     for d in sorted {
@@ -814,10 +949,12 @@ pub fn write_lock_in(dir: &Path, deps: &[Dependency]) -> CliResult {
 /// merged source text and the files consumed (for messages).
 pub fn merged_sources(ctx: &Context) -> Option<(String, Vec<PathBuf>)> {
     let deps = read_dependencies(&ctx.package);
+    let lock = read_lock(&ctx.root);
     let mut files: Vec<PathBuf> = Vec::new();
     let mut merged = String::new();
     for dep in &deps {
-        let Some(dir) = dependency_dir(&ctx.package, &ctx.root, dep) else {
+        let resolved = resolve_with_lock(dep, &lock);
+        let Some(dir) = dependency_dir(&ctx.package, &ctx.root, &resolved) else {
             continue; // the build reports the missing dependency source
         };
         let mut sources: Vec<PathBuf> = list_lagom(&dir);
@@ -849,6 +986,9 @@ pub fn merged_sources(ctx: &Context) -> Option<(String, Vec<PathBuf>)> {
 /// deps from the root's vendored clone, path deps relative to the package,
 /// registry versions from the root's `.lagom/<name>-<version>/` pack.
 pub(crate) fn dependency_dir(package: &Path, root: &Path, dep: &Dependency) -> Option<PathBuf> {
+    if !valid_package_name(&dep.name) {
+        return None;
+    }
     if is_git_source(&dep.source) {
         let vendored = root.join(VENDOR_DIR).join(&dep.name);
         return vendored.is_dir().then_some(vendored);
@@ -858,7 +998,9 @@ pub(crate) fn dependency_dir(package: &Path, root: &Path, dep: &Dependency) -> O
         return Some(plain);
     }
     if looks_like_version(&dep.source) {
-        let vendored = root.join(VENDOR_DIR).join(format!("{}-{}", dep.name, dep.source));
+        let vendored = root
+            .join(VENDOR_DIR)
+            .join(format!("{}-{}", dep.name, dep.source));
         return vendored.is_dir().then_some(vendored);
     }
     None
@@ -881,16 +1023,22 @@ pub fn ensure_vendored(ctx: &Context) -> Result<(), CliError> {
         return Ok(());
     }
     let lock = read_lock(&ctx.root);
-    let lock_pin = |dep_name: &str| {
+    let lock_git_pin = |dep_name: &str| {
         lock.iter()
             .find(|l| l.name == dep_name)
             .and_then(|l| l.source.rsplit_once('@'))
             .map(|(_, sha)| sha.to_string())
     };
     for dep in &deps {
+        if !valid_package_name(&dep.name) {
+            return Err(CliError::Message(format!(
+                "`{}` is not a valid package name — a dependency name is one path component, never a separator or a leading dot.",
+                dep.name
+            )));
+        }
         if is_git_source(&dep.source) {
             let dest = ctx.vendor().join(&dep.name);
-            let pin = lock_pin(&dep.name);
+            let pin = lock_git_pin(&dep.name);
             let vendored = dest.is_dir() && !list_lagom(&dest).is_empty();
             match (vendored, pin) {
                 (true, None) => {}
@@ -903,19 +1051,51 @@ pub fn ensure_vendored(ctx: &Context) -> Result<(), CliError> {
                     refetch_at(dest.clone(), &dep.name, &dep.source, pin.as_deref())?;
                 }
             }
-        } else if looks_like_version(&dep.source)
-            && dependency_dir(&ctx.package, &ctx.root, dep).is_none()
-        {
-            // A pack can appear without `lagom add` (a lock committed by a
-            // teammate on another machine): fetch it when a registry is
-            // configured, otherwise report the gap honestly.
-            if !fetch_registry_pack(ctx, &dep.name, &dep.source)? {
-                return Err(CliError::Message(format!(
-                    "dependency `{} {}` is recorded but not vendored, and no local registry has that pack.\n\
-                     Publish/fetch it with a registry (`lagom publish --registry <dir>` and LAGOM_REGISTRY), or vendor it at {VENDOR_DIR}/{}-{}.",
-                    dep.name, dep.source, dep.name, dep.source
-                )));
+            continue;
+        }
+        // Path dependencies are dev-owned and simply must exist as recorded.
+        if ctx.package.join(&dep.source).is_dir() {
+            continue;
+        }
+        if !looks_like_version(&dep.source) {
+            return Err(CliError::Message(format!(
+                "dependency `{}` names `{}`, which is neither a directory here nor a git location nor a dotted registry version.\n\
+                 Fix it in {MANIFEST}: `lagom add` records the source in the shape the build can resolve.",
+                dep.name, dep.source
+            )));
+        }
+        // The lock is authoritative: its version and content address win
+        // over the manifest's "latest asked-for" version.
+        let (version, want_hash) = lock
+            .iter()
+            .find(|l| l.name == dep.name)
+            .and_then(|l| registry_pin(&l.source))
+            .unwrap_or((dep.source.clone(), None));
+        if !looks_like_version(&version) {
+            return Err(CliError::Message(format!(
+                "{} pins `{} {}`, which is not a dotted registry version.",
+                LOCK, dep.name, version
+            )));
+        }
+        let dest = ctx.vendor().join(format!("{}-{}", dep.name, version));
+        let mut need = !dest.is_dir();
+        if !need {
+            if let Some(want) = &want_hash {
+                let actual = super::registry::pack_hash(&dest).map_err(CliError::Message)?;
+                if &actual != want {
+                    // A tampered or stale pack is removed; the fetch below
+                    // must reproduce the pinned content or fail.
+                    let _ = std::fs::remove_dir_all(&dest);
+                    need = true;
+                }
             }
+        }
+        if need && fetch_registry_pack(ctx, &dep.name, &version, want_hash.as_deref())?.is_none() {
+            return Err(CliError::Message(format!(
+                "dependency `{} {}` is recorded but not vendored, and no local registry has that pack.\n\
+                 Publish/fetch it with a registry (`lagom publish --registry <dir>` and LAGOM_REGISTRY), or vendor it at {VENDOR_DIR}/{}-{}.",
+                dep.name, version, dep.name, version
+            )));
         }
     }
     Ok(())
@@ -931,13 +1111,16 @@ fn refetch_at(
     manifest_source: &str,
     pin: Option<&str>,
 ) -> Result<(), CliError> {
-    let url = manifest_source.strip_prefix("git+").unwrap_or(manifest_source);
+    let url = manifest_source
+        .strip_prefix("git+")
+        .unwrap_or(manifest_source);
     clone_into(name, url, &dest)?;
     if let Some(want) = pin {
         let head = vendored_sha(&dest).unwrap_or_default();
         if head != want {
             let dest_str = dest.to_str().unwrap_or_default();
-            if let Err(e) = git_capture(&["-C", dest_str, "fetch", "--depth", "1", "origin", want]) {
+            if let Err(e) = git_capture(&["-C", dest_str, "fetch", "--depth", "1", "origin", want])
+            {
                 return Err(CliError::Message(format!(
                     "{} is pinned to {} in {LOCK}, but fetching that exact commit failed:\n{e}\n\nThe repository may have dropped it; re-pin with `lagom remove {name}` then `lagom add {name} {manifest_source}`.",
                     name,
@@ -945,7 +1128,9 @@ fn refetch_at(
                 )));
             }
             git_capture(&["-C", dest_str, "checkout", "--detach", want]).map_err(|e| {
-                CliError::Message(format!("could not check out the pinned commit of {name}: {e}"))
+                CliError::Message(format!(
+                    "could not check out the pinned commit of {name}: {e}"
+                ))
             })?;
             match vendored_sha(&dest) {
                 Ok(t) if t == want => {}
@@ -1004,8 +1189,15 @@ mod tests {
         let dir = tmpdir("roundtrip");
         let dep_dir = dir.join("helpers");
         std::fs::create_dir_all(&dep_dir).unwrap();
-        std::fs::write(dep_dir.join("util.lagom"), "function twice\n    takes number called n\n    gives back n times 2\n").unwrap();
-        let deps = vec![Dependency { name: "helpers".into(), source: "helpers".into() }];
+        std::fs::write(
+            dep_dir.join("util.lagom"),
+            "function twice\n    takes number called n\n    gives back n times 2\n",
+        )
+        .unwrap();
+        let deps = vec![Dependency {
+            name: "helpers".into(),
+            source: "helpers".into(),
+        }];
         write_lock_in(&dir, &deps).unwrap();
         let lock = std::fs::read_to_string(dir.join(LOCK)).unwrap();
         assert!(lock.contains("helpers = \"helpers\""), "{lock}");
@@ -1017,8 +1209,16 @@ mod tests {
         let dir = tmpdir("merge");
         let dep_dir = dir.join("helpers");
         std::fs::create_dir_all(&dep_dir).unwrap();
-        std::fs::write(dep_dir.join("util.lagom"), "function twice\n    takes number called n\n    gives back n times 2\n").unwrap();
-        std::fs::write(dir.join(MANIFEST), "[package]\nname = \"app\"\n\n[dependencies]\nhelpers = \"helpers\"\n").unwrap();
+        std::fs::write(
+            dep_dir.join("util.lagom"),
+            "function twice\n    takes number called n\n    gives back n times 2\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(MANIFEST),
+            "[package]\nname = \"app\"\n\n[dependencies]\nhelpers = \"helpers\"\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("main.lagom"), "say twice 21\n").unwrap();
         let (merged, files) = merged_sources(&context(&dir)).expect("merged");
         // Dependency first, then the project's own file.
@@ -1046,11 +1246,20 @@ mod tests {
         let sampled = dir.join("owner").join("repo");
         std::fs::create_dir_all(&sampled).unwrap();
         // A real local directory named `owner/repo` is a path dependency.
-        assert_eq!(github_shorthand(sampled.to_str().unwrap().split_once('/').unwrap().1), None);
+        assert_eq!(
+            github_shorthand(sampled.to_str().unwrap().split_once('/').unwrap().1),
+            None
+        );
         // A real local directory anywhere in the string stays a path check.
-        assert_eq!(github_shorthand(sampled.parent().unwrap().join("repo").to_str().unwrap()), None);
+        assert_eq!(
+            github_shorthand(sampled.parent().unwrap().join("repo").to_str().unwrap()),
+            None
+        );
         // A name-shaped string names the GitHub package.
-        assert_eq!(github_shorthand("cards/deck").as_deref(), Some("https://github.com/cards/deck"));
+        assert_eq!(
+            github_shorthand("cards/deck").as_deref(),
+            Some("https://github.com/cards/deck")
+        );
         assert_eq!(github_shorthand("0.1.0"), None);
         assert_eq!(github_shorthand("owner/a/b"), None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1068,14 +1277,21 @@ mod tests {
     fn lock_round_trips_and_tolerates_pins() {
         let dir = tmpdir("lockpins");
         let deps = vec![
-            Dependency { name: "cards".into(), source: "git+https://host/o/r@abc123def456".into() },
-            Dependency { name: "helpers".into(), source: "helpers".into() },
+            Dependency {
+                name: "cards".into(),
+                source: "git+https://host/o/r@abc123def456".into(),
+            },
+            Dependency {
+                name: "helpers".into(),
+                source: "helpers".into(),
+            },
         ];
         write_lock_in(&dir, &deps).unwrap();
         let lock = read_lock(&dir);
         assert_eq!(lock.len(), 2);
         assert!(
-            lock.iter().any(|d| d.name == "cards" && d.source.ends_with("@abc123def456")),
+            lock.iter()
+                .any(|d| d.name == "cards" && d.source.ends_with("@abc123def456")),
             "pin survives the lock round trip"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1089,7 +1305,11 @@ mod tests {
         let dir = tmpdir("gitmerge");
         let vendored = dir.join(VENDOR_DIR).join("cards");
         std::fs::create_dir_all(&vendored).unwrap();
-        std::fs::write(vendored.join("cards.lagom"), "function suit name\n    returns text\n    gives back \"hearts\"\n").unwrap();
+        std::fs::write(
+            vendored.join("cards.lagom"),
+            "function suit name\n    returns text\n    gives back \"hearts\"\n",
+        )
+        .unwrap();
         std::fs::write(
             dir.join(MANIFEST),
             "[package]\nname = \"app\"\n\n[dependencies]\ncards = \"git+https://host/o/r\"\n",
