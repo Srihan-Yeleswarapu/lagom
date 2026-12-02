@@ -235,6 +235,18 @@ fn comments_in_the_dependency_table_are_ignored() {
     assert_eq!(code, 0, "{out}");
     assert!(out.trim().ends_with("42"), "{out}");
 
+    // Rewriting the commented table must recognize it, not append a second
+    // `[dependencies]` header (which would be invalid TOML).
+    let (code, out) = run_in(&app, &["add", "lib", "../lib"]);
+    assert_eq!(code, 0, "{out}");
+    let manifest = fs::read_to_string(app.join("Lagom.toml")).unwrap();
+    assert_eq!(manifest.matches("[dependencies]").count(), 1, "{manifest}");
+    assert!(manifest.contains("[dependencies] # deps"), "{manifest}");
+
+    let (code, out) = run_in(&app, &["run"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.trim().ends_with("42"), "{out}");
+
     let _ = fs::remove_dir_all(&root);
 }
 

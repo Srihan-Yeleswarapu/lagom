@@ -938,7 +938,7 @@ fn write_dependencies(dir: &Path, deps: &[Dependency]) -> CliResult {
     let mut written = false;
     let mut in_deps = false;
     for line in text.lines() {
-        let trimmed = line.trim();
+        let trimmed = strip_comment(line);
         if trimmed == "[dependencies]" {
             in_deps = true;
             out.push(line.to_string());
