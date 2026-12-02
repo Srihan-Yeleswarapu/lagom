@@ -48,20 +48,16 @@ pub const LOCK: &str = "Lagom.lock";
 /// Machine-local vendored sources (git clones, registry packs).
 pub const VENDOR_DIR: &str = ".lagom";
 
-/// A dependency/package name is one path component: letters, digits, `_`
-/// and `-`, never a separator, a leading dot, or an empty string. Every
-/// vendor path is built from this name, so validation here is what keeps a
-/// hand-edited manifest from writing outside `.lagom/`.
+/// A dependency/package name is one identifier: ASCII letters, digits, `_`
+/// and `-`. Every vendor path and manifest key is built from this name, so
+/// the grammar is strict: a name can never be a traversal, a TOML operator,
+/// a comment marker, or something the reader would split differently.
 pub fn valid_package_name(name: &str) -> bool {
-    let trimmed = name.trim();
-    !trimmed.is_empty()
-        && trimmed == name
-        && name != "."
-        && name != ".."
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         && !name.starts_with('-')
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.chars().any(char::is_control)
 }
 
 /// A workspace member is a relative path inside the root: no absolute
@@ -72,6 +68,10 @@ fn valid_member_path(member: &str) -> bool {
     !member.is_empty()
         && !member.starts_with('/')
         && !member.starts_with('\\')
+        // Reject a Windows drive prefix even when this host is Unix.
+        && !(member.len() >= 2
+            && member.as_bytes()[0].is_ascii_alphabetic()
+            && member.as_bytes()[1] == b':')
         && member
             .split(['/', '\\'])
             .all(|part| !part.is_empty() && part != "." && part != "..")
@@ -241,43 +241,49 @@ fn lock_packages(ctx: &Context) -> Vec<PathBuf> {
     dirs
 }
 
+fn push_dependency(out: &mut Vec<Dependency>, dep: Dependency) -> Result<(), CliError> {
+    if !valid_package_name(&dep.name) {
+        return Err(CliError::Message(format!(
+            "`{}` is not a valid package name — use letters, digits, `_` or `-`.\n\
+             Fix the [dependencies] table in {MANIFEST}.",
+            dep.name
+        )));
+    }
+    match out.iter().position(|d| d.name == dep.name) {
+        Some(pos) if out[pos].source != dep.source => Err(CliError::Message(format!(
+            "two workspace packages declare `{}` with different sources:\n  {}\n  {}\n\
+             A shared lock pins one source per name; rename one dependency or make the sources identical.",
+            dep.name, out[pos].source, dep.source
+        ))),
+        Some(_) => Ok(()),
+        None => {
+            out.push(dep);
+            Ok(())
+        }
+    }
+}
+
 /// The union of the members' `[dependencies]` tables. The lock records one
 /// entry per name, so two members asking for the same name with different
 /// sources is an error: a shared pin cannot honestly describe both builds.
-/// `replace_in_current` skips this package's old row for a name `lagom add`
-/// is about to rewrite.
+/// `replace` is the prospective row `lagom add` is about to write; it
+/// replaces this package's old row and is checked against every other
+/// member before anything is written.
 fn collect_dependencies(
     ctx: &Context,
-    replace_in_current: Option<&str>,
+    replace: Option<&Dependency>,
 ) -> Result<Vec<Dependency>, CliError> {
     let mut out: Vec<Dependency> = Vec::new();
     for dir in lock_packages(ctx) {
         for dep in read_dependencies(&dir) {
-            // `lagom add` replaces its own package's declaration; preflight
-            // the rest of the workspace so a conflict is reported before a
-            // manifest changes.
-            if dir == ctx.package && replace_in_current == Some(dep.name.as_str()) {
+            if dir == ctx.package && replace.map(|new| new.name == dep.name).unwrap_or(false) {
                 continue;
             }
-            if !valid_package_name(&dep.name) {
-                return Err(CliError::Message(format!(
-                    "`{}` is not a valid package name — a dependency name is one path component (letters, digits, `_`, `-`), never a separator or a leading dot.\n\
-                     Fix the [dependencies] table in {MANIFEST}.",
-                    dep.name
-                )));
-            }
-            match out.iter().position(|d| d.name == dep.name) {
-                Some(pos) if out[pos].source != dep.source => {
-                    return Err(CliError::Message(format!(
-                        "two workspace packages declare `{}` with different sources:\n  {}\n  {}\n\
-                         A shared lock pins one source per name; rename one dependency or make the sources identical.",
-                        dep.name, out[pos].source, dep.source
-                    )));
-                }
-                Some(_) => {}
-                None => out.push(dep),
-            }
+            push_dependency(&mut out, dep)?;
         }
+    }
+    if let Some(new) = replace {
+        push_dependency(&mut out, new.clone())?;
     }
     Ok(out)
 }
@@ -414,6 +420,25 @@ pub fn looks_like_version(source: &str) -> bool {
             .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
 }
 
+/// The numeric components of a version for ordering/comparison. Advisory
+/// bounds and legacy index entries may carry a prerelease suffix; the core
+/// numbers are what a flat resolver can compare.
+pub(crate) fn version_triple(text: &str) -> Option<[u64; 3]> {
+    let core = text.split(['-', '+']).next()?.trim();
+    let mut out = [0u64; 3];
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        out[i] = part.parse().ok()?;
+    }
+    Some(out)
+}
+
 /// Run `git` and treat a nonzero exit as failure text; the caller owns the
 /// teaching message built on top.
 pub fn git_capture(args: &[&str]) -> Result<String, String> {
@@ -535,14 +560,29 @@ pub fn cmd_add(rest: &[String]) -> CliResult {
     };
     if !valid_package_name(&name) {
         return Err(CliError::Message(format!(
-            "`{name}` is not a valid package name — a dependency name is one path component, never a separator or a leading dot.\n\
-             Pick a name the vendor directory can hold: `lagom add <name> <path|version>`."
+            "`{name}` is not a valid package name — use letters, digits, `_` or `-`.\n\
+             Pick a name the vendor directory and manifest can hold: `lagom add <name> <path|version>`."
         )));
     }
-    // Refuse to record anything while members disagree about some other
-    // name: the shared lock can pin only one source. This package's old row
-    // for `name` is being replaced, so it does not count.
-    collect_dependencies(&ctx, Some(&name))?;
+    // What the manifest will record, before anything is written: git
+    // locations are stored with the explicit `git+` prefix, GitHub shorthand
+    // expands, and paths/versions are recorded as given. Preflight the
+    // prospective row against every other member so a conflict cannot leave
+    // a half-applied `lagom add` behind.
+    let manifest_source = if is_git_source(&requested) {
+        if requested.starts_with("git+") {
+            requested.clone()
+        } else {
+            format!("git+{requested}")
+        }
+    } else if Path::new(&requested).exists() {
+        requested.clone()
+    } else if let Some(url) = github_shorthand(&requested) {
+        format!("git+{url}")
+    } else {
+        requested.clone()
+    };
+    collect_dependencies(&ctx, Some(&dep(&name, &manifest_source)))?;
     upsert_manifest(&ctx.package)?;
 
     if is_git_source(&requested) {
@@ -1032,7 +1072,7 @@ pub fn ensure_vendored(ctx: &Context) -> Result<(), CliError> {
     for dep in &deps {
         if !valid_package_name(&dep.name) {
             return Err(CliError::Message(format!(
-                "`{}` is not a valid package name — a dependency name is one path component, never a separator or a leading dot.",
+                "`{}` is not a valid package name — use letters, digits, `_` or `-`.",
                 dep.name
             )));
         }

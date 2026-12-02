@@ -2,9 +2,9 @@
 // Source available under the Lagom License (LICENSE.md).
 
 //! Package identity and reproducibility harden the local registry: a name is
-//! one path component (never a traversal), a version is dotted numbers, the
-//! lock pins both the version and the pack's content address, and a workspace
-//! refuses two sources for one name.
+//! letters/digits/`_`/`-`, a version is dotted numbers, the lock pins both the
+//! version and the pack's content address, and a workspace refuses two
+//! sources for one name.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -80,6 +80,11 @@ fn dependency_names_cannot_escape_the_vendor_directory() {
     ));
     let _ = fs::remove_dir_all(&escaped);
     let app = project(&root);
+    // The old vulnerable join was `.lagom/../lagom_escaped`, i.e. this
+    // sentinel. It must survive: validation happens before any deletion.
+    let sentinel = app.join("lagom_escaped");
+    fs::create_dir_all(&sentinel).unwrap();
+    fs::write(sentinel.join("keep.txt"), "keep").unwrap();
     let mut manifest = fs::read_to_string(app.join("Lagom.toml")).unwrap();
     manifest.push_str("../lagom_escaped = \"git+file:///does/not/exist\"\n");
     fs::write(app.join("Lagom.toml"), manifest).unwrap();
@@ -87,6 +92,10 @@ fn dependency_names_cannot_escape_the_vendor_directory() {
     let (code, out) = run_in(&app, &["build"], None);
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("not a valid package name"), "{out}");
+    assert!(
+        sentinel.join("keep.txt").exists(),
+        "the traversal target must not be deleted: {out}"
+    );
     assert!(
         !escaped.exists(),
         "a dependency name must never create anything at {}",
@@ -97,6 +106,25 @@ fn dependency_names_cannot_escape_the_vendor_directory() {
     let (code, out) = run_in(&app, &["remove", "../lagom_escaped"], None);
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("not a valid package name"), "{out}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Names are identifiers, not TOML fragments: `=` or `#` must be refused
+/// before a manifest line is written or a lock key disappears.
+#[test]
+fn package_names_are_closed_over_identifiers() {
+    let root = base("names");
+    let app = project(&root);
+    let before = fs::read_to_string(app.join("Lagom.toml")).unwrap();
+    for name in ["a=b", "#x", "two words", "../up"] {
+        let (code, out) = run_in(&app, &["add", name, "0.1.0"], None);
+        assert_eq!(code, 1, "{name}: {out}");
+        assert!(out.contains("not a valid package name"), "{name}: {out}");
+    }
+    let after = fs::read_to_string(app.join("Lagom.toml")).unwrap();
+    assert_eq!(before, after, "a refused add must not touch the manifest");
+    assert!(!app.join("Lagom.lock").exists());
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -250,6 +278,36 @@ fn conflicting_workspace_sources_are_refused() {
     assert!(out.contains("different sources"), "{out}");
     let manifest = fs::read_to_string(app.join("Lagom.toml")).unwrap();
     assert!(!manifest.contains("core ="), "{manifest}");
+
+    // Replacing this member's own `helper` row is checked against `extra`
+    // before the manifest is rewritten; the failed add leaves it intact.
+    let three = root.join("three");
+    fs::create_dir_all(&three).unwrap();
+    fs::write(three.join("Lagom.toml"), "[package]\nname = \"helper\"\n").unwrap();
+    let before = fs::read_to_string(app.join("Lagom.toml")).unwrap();
+    let (code, out) = run_in(&app, &["add", "helper", "../three"], None);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("different sources"), "{out}");
+    let after = fs::read_to_string(app.join("Lagom.toml")).unwrap();
+    assert_eq!(before, after, "a refused add must not rewrite the manifest");
+    assert!(after.contains("helper = \"../one\""), "{after}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Audit recognizes every git transport the build recognizes, not only the
+/// explicit `git+` prefix.
+#[test]
+fn audit_flags_unpinned_raw_git_urls() {
+    let root = base("audit_git");
+    let app = project(&root);
+    let mut manifest = fs::read_to_string(app.join("Lagom.toml")).unwrap();
+    manifest.push_str("repo = \"https://example.com/x.git\"\n");
+    fs::write(app.join("Lagom.toml"), manifest).unwrap();
+
+    let (code, out) = run_in(&app, &["audit"], None);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("git dependency is not pinned"), "{out}");
 
     let _ = fs::remove_dir_all(&root);
 }

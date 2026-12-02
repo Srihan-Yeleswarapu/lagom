@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use super::args::{CliError, CliResult};
-use super::packages::{self, context, Context, MANIFEST};
+use super::packages::{self, context, version_triple, Context, MANIFEST};
 
 /// The registry a command should use, if one is configured: an explicit
 /// `--registry` path (publish), `LAGOM_REGISTRY`, or a user-level
@@ -149,22 +149,6 @@ fn read_index(root: &Path, name: &str) -> Result<Option<Value>, String> {
     Ok(Some(value))
 }
 
-fn version_triple(text: &str) -> Option<[u64; 3]> {
-    let core = text.split(['-', '+']).next()?.trim();
-    let mut out = [0u64; 3];
-    let parts: Vec<&str> = core.split('.').collect();
-    if parts.is_empty() || parts.len() > 3 {
-        return None;
-    }
-    for (i, part) in parts.iter().enumerate() {
-        if part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        out[i] = part.parse().ok()?;
-    }
-    Some(out)
-}
-
 /// The version recorded for `version`, when the index is present.
 fn indexed_hash(index: &Value, version: &str) -> Option<String> {
     index
@@ -227,7 +211,7 @@ pub fn cmd_publish(rest: &[String]) -> CliResult {
     })?;
     if !packages::valid_package_name(&name) {
         return Err(CliError::Message(format!(
-            "`{name}` is not a valid package name — a registry name is one path component, never a separator or a leading dot."
+            "`{name}` is not a valid package name — use letters, digits, `_` or `-`."
         )));
     }
     let version = packages::manifest_version(&ctx.package).ok_or_else(|| {
@@ -249,7 +233,8 @@ pub fn cmd_publish(rest: &[String]) -> CliResult {
         )
     })?;
 
-    let files = pack_hash_files(&ctx.package)?;
+    let files = pack_files(&ctx.package)
+        .map_err(|e| CliError::Message(format!("packaging {}: {e}", ctx.package.display())))?;
     let staging = registry.join("packs").join(format!(
         ".tmp-{}-{}",
         pack_name(&name, &version),
@@ -313,10 +298,6 @@ pub fn cmd_publish(rest: &[String]) -> CliResult {
     Ok(())
 }
 
-fn pack_hash_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, CliError> {
-    pack_files(dir).map_err(|e| CliError::Message(format!("packaging {}: {e}", dir.display())))
-}
-
 fn write_index(root: &Path, name: &str, index: &Value) -> CliResult {
     let path = index_path(root, name);
     if let Some(parent) = path.parent() {
@@ -354,7 +335,7 @@ pub fn fetch_pack(
 ) -> Result<Option<Fetched>, String> {
     if !packages::valid_package_name(name) || !packages::looks_like_version(version) {
         return Err(format!(
-            "`{name}` `{version}` is not a safe registry reference (name and dotted version only)"
+            "`{name}` `{version}` is not a safe registry reference (letters/digits/`_`/`-` name and dotted numeric version)"
         ));
     }
     let dest = ctx.vendor().join(pack_name(name, version));

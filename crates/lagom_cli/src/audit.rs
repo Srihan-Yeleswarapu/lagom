@@ -25,8 +25,9 @@ use serde_json::Value;
 
 use super::args::{CliError, CliResult};
 use super::packages::{
-    contains_unsafe, context, declares_unsafe, dependency_dir, read_dependencies, read_lock,
-    resolve_with_lock, valid_package_name, workspace_error, Dependency, LOCK, MANIFEST,
+    contains_unsafe, context, declares_unsafe, dependency_dir, is_git_source, read_dependencies,
+    read_lock, resolve_with_lock, valid_package_name, version_triple, workspace_error, Dependency,
+    LOCK, MANIFEST,
 };
 
 #[derive(Debug)]
@@ -54,22 +55,6 @@ fn package_version(dir: &Path) -> Option<String> {
         }
     }
     None
-}
-
-fn version_triple(text: &str) -> Option<[u64; 3]> {
-    let core = text.split(['-', '+']).next()?.trim();
-    let mut out = [0u64; 3];
-    let parts: Vec<&str> = core.split('.').collect();
-    if parts.is_empty() || parts.len() > 3 {
-        return None;
-    }
-    for (i, part) in parts.iter().enumerate() {
-        if part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        out[i] = part.parse().ok()?;
-    }
-    Some(out)
 }
 
 fn version_matches(affected: &str, version: Option<&str>) -> bool {
@@ -107,7 +92,7 @@ fn version_matches(affected: &str, version: Option<&str>) -> bool {
 }
 
 fn is_git(source: &str) -> bool {
-    source.starts_with("git+")
+    is_git_source(source)
 }
 
 fn pinned_commit(source: &str) -> Option<&str> {
@@ -171,9 +156,7 @@ fn collect_findings(
             findings.push(Finding {
                 package: dep.name.clone(),
                 version: None,
-                detail:
-                    "is not a valid package name (one path component, no separators or leading dot)"
-                        .to_string(),
+                detail: "is not a valid package name (letters, digits, `_`, `-` only)".to_string(),
             });
             continue;
         }
