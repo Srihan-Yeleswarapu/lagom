@@ -212,6 +212,78 @@ fn removing_from_one_member_keeps_another_members_pin() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// TOML comments are not part of a table header or a dependency value: they
+/// must neither hide the table nor become part of the source.
+#[test]
+fn comments_in_the_dependency_table_are_ignored() {
+    let root = base("comments");
+    let lib = write_member(&root, "lib");
+    fs::write(
+        lib.join("lib.lagom"),
+        "function twice\n    takes number called n\n    returns number\n    gives back n times 2\n",
+    )
+    .unwrap();
+    let app = write_member(&root, "app");
+    fs::write(
+        app.join("Lagom.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies] # deps\nlib = \"../lib\" # local\n",
+    )
+    .unwrap();
+    fs::write(app.join("main.lagom"), "say twice 21\n").unwrap();
+
+    let (code, out) = run_in(&app, &["run"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.trim().ends_with("42"), "{out}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Removing a shared git dependency from one member keeps the clone another
+/// member still needs; the last declaration removes it.
+#[test]
+fn removing_a_shared_git_dependency_keeps_the_clone() {
+    let root = base("sharedclone");
+    write_workspace(&root, &["app", "extra"]);
+    let app = write_member(&root, "app");
+    let extra = write_member(&root, "extra");
+    let source = "git+https://example.com/repo";
+    for dir in [&app, &extra] {
+        let mut manifest = fs::read_to_string(dir.join("Lagom.toml")).unwrap();
+        manifest.push_str(&format!("repo = \"{source}\"\n"));
+        fs::write(dir.join("Lagom.toml"), manifest).unwrap();
+        fs::write(dir.join("main.lagom"), "say 1\n").unwrap();
+    }
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    fs::write(
+        root.join("Lagom.lock"),
+        format!("repo = \"{source}@{sha}\"\n"),
+    )
+    .unwrap();
+    let clone = root.join(".lagom/repo");
+    fs::create_dir_all(&clone).unwrap();
+    fs::write(clone.join("keep.txt"), "keep").unwrap();
+
+    let (code, out) = run_in(&app, &["remove", "repo"]);
+    assert_eq!(code, 0, "{out}");
+    let lock = fs::read_to_string(root.join("Lagom.lock")).unwrap();
+    assert!(
+        lock.contains("repo ="),
+        "extra still needs the pin:\n{lock}"
+    );
+    assert!(
+        clone.join("keep.txt").exists(),
+        "the shared clone was removed"
+    );
+
+    let (code, out) = run_in(&extra, &["remove", "repo"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(!clone.exists(), "the last declaration frees the clone");
+    let lock = fs::read_to_string(root.join("Lagom.lock")).unwrap();
+    assert!(!lock.contains("repo ="), "{lock}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// Audit reads pins from the workspace lock, not from a member-local one.
 #[test]
 fn audit_reads_the_shared_lock() {

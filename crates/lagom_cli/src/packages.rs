@@ -164,7 +164,7 @@ pub fn workspace_members(root: &Path) -> Option<Vec<String>> {
     let mut members = Vec::new();
     for line in text.lines() {
         // A header may carry a trailing comment (`[workspace] # shared`).
-        let line = line.split('#').next().unwrap_or("").trim();
+        let line = strip_comment(line);
         if line.starts_with('[') {
             in_workspace = line == "[workspace]";
             saw_workspace |= in_workspace;
@@ -349,6 +349,71 @@ pub struct Dependency {
     pub source: String,
 }
 
+/// Strip a TOML line comment, ignoring `#` inside a quoted string. A path or
+/// source may contain `#`; only an unquoted one starts a comment.
+fn strip_comment(line: &str) -> &str {
+    let mut in_quote = false;
+    let mut escaped = false;
+    for (i, c) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if in_quote => escaped = true,
+            '"' => in_quote = !in_quote,
+            '#' if !in_quote => return line[..i].trim(),
+            _ => {}
+        }
+    }
+    line.trim()
+}
+
+/// Decode one minimal TOML string value: optional surrounding quotes and the
+/// escapes the writer emits (`\\`, `\"`, `\n`, `\r`, `\t`).
+fn unquote(value: &str) -> String {
+    let v = value.trim();
+    let v = v
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(v);
+    let mut out = String::new();
+    let mut chars = v.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Encode a value as a minimal TOML basic string; the writer and reader agree
+/// on exactly these escapes, so a path cannot inject a new manifest line.
+fn quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// The `[dependencies]` table of `Lagom.toml`, in file order.
 pub fn read_dependencies(dir: &Path) -> Vec<Dependency> {
     let Ok(text) = std::fs::read_to_string(dir.join(MANIFEST)) else {
@@ -357,7 +422,7 @@ pub fn read_dependencies(dir: &Path) -> Vec<Dependency> {
     let mut deps = Vec::new();
     let mut in_deps = false;
     for line in text.lines() {
-        let line = line.trim();
+        let line = strip_comment(line);
         if line == "[dependencies]" {
             in_deps = true;
             continue;
@@ -368,10 +433,9 @@ pub fn read_dependencies(dir: &Path) -> Vec<Dependency> {
         }
         if in_deps {
             if let Some((name, source)) = line.split_once('=') {
-                let source = source.trim().trim_matches('"').to_string();
                 deps.push(Dependency {
                     name: name.trim().to_string(),
-                    source,
+                    source: unquote(source),
                 });
             }
         }
@@ -729,7 +793,7 @@ fn manifest_field(dir: &Path, field: &str) -> Option<String> {
     let text = std::fs::read_to_string(dir.join(MANIFEST)).ok()?;
     let mut in_pkg = false;
     for line in text.lines() {
-        let line = line.trim();
+        let line = strip_comment(line);
         if line == "[package]" {
             in_pkg = true;
             continue;
@@ -741,9 +805,9 @@ fn manifest_field(dir: &Path, field: &str) -> Option<String> {
         if in_pkg {
             if let Some((key, value)) = line.split_once('=') {
                 if key.trim() == field {
-                    let value = value.trim().trim_matches('"').trim();
+                    let value = unquote(value);
                     if !value.is_empty() {
-                        return Some(value.to_string());
+                        return Some(value);
                     }
                 }
             }
@@ -835,9 +899,13 @@ pub fn cmd_remove(rest: &[String]) -> CliResult {
         Some(gone) => gone,
         None => return Err(CliError::Message(format!("`{name}` is not a dependency"))),
     };
+    // The clone is shared by the workspace: keep it while another member
+    // still declares the dependency (its pin survives too), so an offline
+    // build of that member does not lose its source.
+    let shared = another_package_declares(&ctx, name);
     write_dependencies(&ctx.package, &remaining)?;
     refresh_lock(&ctx, name, None)?;
-    if is_git_source(&removed.source) {
+    if is_git_source(&removed.source) && !shared {
         let _ = std::fs::remove_dir_all(ctx.vendor().join(name));
     }
     println!("removed {name} from {MANIFEST}");
@@ -856,7 +924,7 @@ fn upsert_manifest(dir: &Path) -> CliResult {
         .unwrap_or_else(|| "project".to_string());
     std::fs::write(
         &path,
-        format!("[package]\nname = \"{name}\"\n\n[dependencies]\n"),
+        format!("[package]\nname = {}\n\n[dependencies]\n", quote(&name)),
     )
     .map_err(|e| CliError::Message(format!("writing {MANIFEST}: {e}")))
 }
@@ -875,7 +943,7 @@ fn write_dependencies(dir: &Path, deps: &[Dependency]) -> CliResult {
             in_deps = true;
             out.push(line.to_string());
             for d in deps {
-                out.push(format!("{} = \"{}\"", d.name, d.source));
+                out.push(format!("{} = {}", d.name, quote(&d.source)));
             }
             written = true;
             continue;
@@ -931,7 +999,7 @@ pub fn declares_unsafe(dir: &Path) -> bool {
     };
     let mut in_package = false;
     for line in text.lines() {
-        let line = line.trim();
+        let line = strip_comment(line);
         if line.starts_with('[') {
             in_package = line == "[package]";
             continue;
@@ -953,13 +1021,13 @@ pub fn read_lock(dir: &Path) -> Vec<Dependency> {
     };
     text.lines()
         .filter_map(|line| {
-            let line = line.trim();
+            let line = strip_comment(line);
             let (name, source) = line.split_once('=')?;
             let name = name.trim();
-            if name.is_empty() || name.starts_with('#') {
+            if name.is_empty() {
                 return None;
             }
-            Some(dep(name, source.trim().trim_matches('"')))
+            Some(dep(name, &unquote(source)))
         })
         .collect()
 }
@@ -975,7 +1043,7 @@ pub fn write_lock_in(dir: &Path, deps: &[Dependency]) -> CliResult {
     let mut sorted: Vec<&Dependency> = deps.iter().collect();
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
     for d in sorted {
-        lines.push(format!("{} = \"{}\"", d.name, d.source));
+        lines.push(format!("{} = {}", d.name, quote(&d.source)));
     }
     std::fs::write(dir.join(LOCK), lines.join("\n") + "\n")
         .map_err(|e| CliError::Message(format!("writing {LOCK}: {e}")))
