@@ -7,33 +7,9 @@
 use std::path::{Path, PathBuf};
 
 use super::args::{
-    has_flag, read_source, read_stdin_lines, render_failure, report_outcome, source_path, CliError,
-    CliResult,
+    has_flag, read_stdin_lines, render_failure, report_outcome, source_path, CliError, CliResult,
 };
 use super::packages;
-
-/// The source a run/build compiles: a project with a `Lagom.toml` merges its
-/// dependency sources ahead of the entry file (the vendored merge, 20.2);
-/// a bare file compiles alone. Before merging, git and registry
-/// dependencies are brought on disk at their locked pins — a fresh
-/// checkout builds.
-fn project_source(path: &Path, explicit: bool) -> Result<String, CliError> {
-    let own = read_source(path)?;
-    // An explicit file argument compiles alone; the default `main.lagom` is
-    // the project entry and gets the merge.
-    if explicit || !Path::new(packages::MANIFEST).exists() {
-        return Ok(own);
-    }
-    packages::ensure_vendored(Path::new("."))?;
-    match packages::merged_sources(Path::new(".")) {
-        Some((merged, files)) if !files.is_empty() => {
-            // Replace the entry file's text with the merged whole (the entry
-            // is included last by the merge).
-            Ok(merged)
-        }
-        _ => Ok(own),
-    }
-}
 
 /// Whether the source argument was explicit (vs the `main.lagom` default).
 fn explicit_source(rest: &[String]) -> bool {
@@ -54,8 +30,17 @@ struct BuildRequest {
 
 impl BuildRequest {
     fn parse(rest: &[String]) -> Result<BuildRequest, CliError> {
+        let explicit = explicit_source(rest);
+        // A workspace root has no program of its own; name the members
+        // instead of failing later with a missing `main.lagom`.
+        if !explicit {
+            let ctx = packages::context(Path::new("."));
+            if ctx.is_virtual_workspace() {
+                return Err(packages::workspace_error(&ctx));
+            }
+        }
         let path = source_path(rest)?;
-        let src = project_source(&path, explicit_source(rest))?;
+        let src = packages::project_source(&path, explicit)?;
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())

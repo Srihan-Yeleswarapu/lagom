@@ -29,7 +29,7 @@
 
 - Is `text` ARC'd-immutable at every tier, or does the owning tier get a byte-buffer string type? (00 §31.7 — decide at M3–M4 with the ownership spec.)
 - Cycle-collector default trigger policy for long-running student programs (propose: allocation-pressure threshold + explicit call; decide at M2 with real usage data).
-- Weak references: student-visible ("a weak reference") or expert-only? (Propose: advanced layer, M3; decide when the ARC spec is written.)
+- ~~Weak references: student-visible ("a weak reference") or expert-only?~~ — **Resolved (2026-12, M3): not in v0.1.** The cycle collector already reclaims cycles, and the validated programs need no weak edge. `a weak reference to T` is a second ownership escape: it needs upgrade-at-use failure semantics, a null-after-collection rule, and its interaction with `shared`/owning regions spelled out before it can be safe. It is deferred to the ownership/ARC specification (M4+), and if it lands it is expert-only (`a weak reference to some class`), never a student-layer default.
 
 ## Cross-references
 

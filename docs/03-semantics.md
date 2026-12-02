@@ -24,7 +24,7 @@
 - Release-mode overflow: trap vs wrap — **recommendation locked (D-35: trap)**; the M1 numeric-suite benchmark decides whether the cost is acceptable or the recommendation is revisited with data (00 §31.8).
 - Are `and`/`or` results operands (Python-style) or strictly `boolean`? (Propose: strictly boolean — transfer to C-family `&&`/`||` short-circuit *behavior* is preserved, result type is cleaner; decide at M0.)
 - Exact fractional-text formatting for `decimal` in `say` (shortest-roundtrip vs fixed) — spec at M1.
-- Error-kind hierarchies for `can fail a file problem`-style declarations (v1 = exact type only) — design at M3 with doc 04 (R-20.2).
+- ~~Error-kind hierarchies for `can fail a file problem`-style declarations~~ — **Resolved (2026-12, M3):** v0.1 has no typed error payload. `can fail` is an untyped capability, the parser accepts no error type after the clause, `fail with` carries a value, and `attempt … as problem` binds it; there is no declared error type to vary, so exact matching is the whole rule. A hierarchy is only meaningful once failure payloads are typed, so named error kinds wait for the rich-error-type design (13.4). Decision D-42; shared with [doc 04](04-types.md#open-questions).
 
 ## Cross-references
 

@@ -192,7 +192,7 @@ The complete capability map with layer assignments. Every feature listed here ha
 | Property-based testing & fuzzing — tooling [§26](#26-tooling-strategy) | M3–M4 |
 | Cross-compilation — [§23.4](#234-targets-and-cross-compilation) | M3 |
 | Profiler & debugger — tooling [§26](#26-tooling-strategy) | M3–M4 |
-| Reflection (compile-time; runtime metadata opt-in) — [§16.4](#164-reflection--advanced) | M3 |
+| Reflection (compile-time; runtime metadata opt-in) — [§16.4](#164-reflection--advanced) | M4+ (type-level comptime tier) |
 
 ### 5.4 Expert — `expert`
 
@@ -1145,7 +1145,7 @@ start a task
 say receive from messages
 ```
 
-Typed channels (`a channel of text`), blocking and `can wait` variants, closing semantics, `repeat for each message in messages` integration (channels are iterable; explicit close — the loop does not close the channel, doc 06). **Send moves (R-8 of doc 11):** a send transfers ownership — the sender loses access, checker-enforced, and the receiver owns the value. This makes the race-freedom story structural rather than disciplinary: shared mutable state through a channel must be a `shareable` class with `shared`/`guard`ed fields (14.4), never an accident of aliasing. `shareable` classes may be sent as shared references — the Rust Send/Sync split, spelled in student words ("sending gives it away"). Channels + tasks = the Go/Clojure composition, chosen over actor systems as the *default* story because channels compose with structured tasks; actors remain a library pattern (an actor is a task owning state with a channel inbox — stdlib provides it at M3).
+Typed channels (`a channel of text`), blocking and `can wait` variants, closing semantics, `repeat for each message in messages` integration (channels are iterable; explicit close — the loop does not close the channel, doc 06). **Send moves (R-8 of doc 11):** a send transfers ownership — the sender loses access, checker-enforced, and the receiver owns the value. This makes the race-freedom story structural rather than disciplinary: shared mutable state through a channel must be a `shareable` class with `shared`/`guard`ed fields (14.4), never an accident of aliasing. `shareable` classes may be sent as shared references — the Rust Send/Sync split, spelled in student words ("sending gives it away"). Channels + tasks = the Go/Clojure composition, chosen over actor systems as the *default* story because channels compose with structured tasks; actors remain a library pattern (an actor is a task owning state with a typed channel inbox). v0.1 ships the pattern as a validated example (`validation/actors.lagom`), not a named stdlib module: there is nothing a module could add over the two primitives, and a separate actor vocabulary would be a second concurrency model to teach (doc 06's M3 actor-pattern record, D-45).
 
 **v0.1 resolutions (M2, documented per the underspecification rule):** the spec above fixes the *shape* (clause-free statements, region join, fail-fast supervision) but leaves four points open, resolved here before implementation:
 
@@ -1238,7 +1238,7 @@ Hygienic procedural macros (Rust-style) were the leading alternative and are **d
 
 ### 16.4 Reflection — `advanced`
 
-Compile-time reflection is free via comptime (iterate a type's fields at compile time — this powers serialization/ORM-style libraries without runtime metadata). **Runtime** reflection ships as opt-in metadata per type (`can be examined at runtime`) — never by default (binary size + the security surface, 28); JSON/serialization stdlib uses comptime by default and works without metadata.
+Compile-time reflection is free via comptime (iterate a type's fields at compile time — this powers serialization/ORM-style libraries without runtime metadata). **Staging correction (M3, D-43):** iterating a type's fields is type-level work, so it belongs to the type-level tier over the pre-monomorphization IR at M4+, not to value-level comptime over monomorphized MIR at M3 (D-33/R-19). Value-level comptime validates data and builds tables; it does not introspect types. **Runtime** reflection ships as opt-in metadata per type (`can be examined at runtime`) — never by default (binary size + the security surface, 28); JSON/serialization stdlib uses comptime by default and works without metadata.
 
 ### 16.5 Compiler plugins — `expert`/deferred
 
@@ -1286,7 +1286,7 @@ export function lagom add
     gives back a plus b
 ```
 
-This enables Lagom-built static/shared libraries callable from C, Python (ctypes), Swift, etc. This is also the embedding story (a Lagom runtime library with a C API, the Lua/SQLite model).
+This enables Lagom-built static/shared libraries callable from C, Python (ctypes), Swift, etc. This is also the embedding story (a Lagom runtime library with a C API, the Lua/SQLite model). **Milestone note (M3):** calling *out* to C ships at M3 (`from the C library`, `lagom bind`, the FFI wrapper pattern). `export` and the C-callable artifact need a library build/link mode that packages the runtime and stdlib as a callable library; that is the post-M3 half of this section, recorded honestly in doc 10 rather than claimed with the M3 FFI ship.
 
 ### 17.4 OS APIs — `advanced` → `expert`
 
@@ -1374,14 +1374,14 @@ GUI toolkits (package: a Lagom-native toolkit is an ecosystem flagship project),
 
 - **Manifest:** `Lagom.toml` — name, version, Lagom version requirement, dependencies, build settings, capability declarations (28).
 - **Lockfile:** `Lagom.lock` — exact resolved versions + hashes, committed for reproducible builds.
-- **Packages:** git repositories (any host) + a central index (`lagom.land`, an API over git refs — the Cargo/crates.io shape) at M3. Package = one versioned, semver-2.0-checked unit.
+- **Packages:** git repositories (any host) + a central index (`lagom.land`, an API over git refs — the Cargo/crates.io shape). The **local registry transport** ships at M3: `lagom publish` writes content-addressed packs and a JSON index, and `lagom add`/build verify the pack hash before using it (doc 09's M3 package-workflow record). The hosted index, authentication, 2FA, and signed publishes are operational work gated on governance. Package = one versioned, semver-2.0-checked unit.
 - **Versions:** strict semantic versioning enforced at publish; the resolver prefers compatible (caret) ranges; MSRV-style `requires lagom >= 0.4`.
 - **Build scripts:** `build.lagom` — a Lagom program run at compile time with restricted capabilities (FS access in package dir, no network — the same comptime interpreter, 16.2; no shell-script native layer, the D-18 logic again).
 - **Native dependencies:** declared (`link with …`, 17.2); `lagom build` shells to the platform C toolchain — vcpkg/pkg-config integration is package-level tooling, not core.
 
 ### 20.2 Commands
 
-`lagom new / add / remove / build / run / test / doc / publish / login`. Workspaces (multi-package repos) at M3. Offline mode: a global package cache (the Cargo model); `lagom build --offline` fails loudly rather than silently re-resolving.
+`lagom new / add / remove / build / run / test / doc / publish / login`. Workspaces (multi-package repos) ship at M3: a root `[workspace] members = [...]` owns one `Lagom.lock` and one `.lagom/`, while each member keeps its own manifest and resolves path dependencies from its own directory (doc 09's M3 package-workflow record). Offline mode: a global package cache (the Cargo model); `lagom build --offline` fails loudly rather than silently re-resolving.
 
 ### 20.3 Registry security — see 28.4
 
@@ -1825,6 +1825,10 @@ Every major decision: what was chosen, what was considered, why, and the accepte
 | D-38 | Shared-state locking | Lock scope = the whole method body on classes with `shared` fields; outside-method field access is a compile error | Lock per field access; explicit lock blocks as the intermediate default | Per-statement locks admit the lost-update race inside the model that promises none; the method is the unit of atomicity — Java's `synchronized`-method model (review R-9) | Coarser locks may serialize more than necessary (accepted; experts have atomics and explicit locks) |
 | D-39 | Text↔number | Student-layer API: `number from text` / `decimal from text` (`can fail`) and `text from number`; no `as`-conversion syntax | `as number` conversion syntax; silent coercion | The calculator/guessing-game M0 projects need it; failing parsing composes with the error model the student already knows; `as` stays reserved for the `attempt … as problem` binding (review R-10) | Input handling is explicit from day one (accepted — it previews the error model) |
 | D-41 | Native Wasm (wasip2) | The browser/edge surface is the interpreter shipped to wasm32 (the lagom_web crate; identical semantics by the shared front end); a wasm-emitting codegen backend (LIR → wasm, wasip2 capabilities) is an INVESTIGATE item at M5+, behind a benchmarked needs case | Porting the native backend to wasm32 (Cranelift has no wasm *output*); writing the wasm codegen now | One backend per story: the browser already executes the same front end, so behavior parity is differential-tested rather than re-implemented; a whole second backend's correctness burden buys no M2–M4 need (server-side wasip2 executables have no student-facing consumer yet) | Native-in-browser performance is the interpreter's (accepted; the native speed story targets real executables); revisit trigger: a concrete call for wasm *binaries* (worker/edge deploys) with a workload the interpreter cannot carry |
+| D-42 | Error kinds | v0.1 `can fail` is untyped: no error type after the clause, `fail with` carries a value, `attempt … as problem` binds it; exact matching is the whole rule | A declared error type with width subtyping; kind hierarchies now | The checker and both backends carry `can_fail: bool`; a hierarchy over untyped failures would invent a distinction the language does not have. Typed error payloads come first (13.4), then variance can be designed against real programs | Named error kinds wait beyond M3 (accepted; chains and `as problem` cover the validated programs) |
+| D-43 | Reflection staging | Compile-time reflection ships with type-level comptime at M4+; value-level comptime at M3 does not introspect types | Reflection at M3 over monomorphized MIR | Iterating a type's fields is type-level work: MIR is already monomorphized, so the type-parameter structure a reflective program needs is gone (the same reason as D-33/R-19) | Serialization/ORM-style libraries wait one milestone; tables and validation still run at M3 |
+| D-44 | M3 package staging | Workspaces and the local content-addressed registry transport ship at M3; the hosted index, auth, 2FA, signed publishes, and governance are operational and not claimed | Hosted registry now; git-only forever | The transport, shared lock, pack format, and verification are testable in-repo; a hosted service needs governance, credentials, and an operator before it can be honest to call it shipped (§31.9) | Publishing across teams is a directory/git repository for now (accepted; the protocol shape is the hosted one) |
+| D-45 | Actors | Actors are the documented library pattern (a task owning state with a typed inbox), validated by `validation/actors.lagom`; no named stdlib module in v0.1 | An `actor` class/keyword or stdlib module now | The two primitives (structured task + typed channel) already compose; a third vocabulary would be a second concurrency model to teach before any validated need | Library authors spell the pattern themselves (accepted; the example is the template) |
 
 ---
 

@@ -32,6 +32,7 @@ mod new;
 mod packages;
 mod play;
 mod profile;
+mod registry;
 mod run;
 mod template;
 mod test;
@@ -77,6 +78,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         "doc" => doc_cmd::cmd_doc(rest),
         "add" => packages::cmd_add(rest),
         "remove" => packages::cmd_remove(rest),
+        "publish" => registry::cmd_publish(rest),
         "profile" => profile::cmd_profile(rest),
         "bench" => bench::cmd_bench(rest),
         "fuzz" => fuzz::cmd_fuzz(rest),

@@ -31,6 +31,10 @@
 
 The interpreter and native runtime emit the same dev-only lifecycle events at the same points: spawn when a task is queued, start when the join reaches it, end after its body returns (carrying `failed`, even for `keep going`), and one join count after the region's queued bodies have run. The failure report and timeline render them from one shared `LomEvent`/`TraceStep` definition, so the backends cannot drift in wording or order. The ring stays bounded and reports drops; a task queued before an earlier failure can appear as a spawn with no start, which is the honest observation. Pinned by `crates/lagom_driver/tests/integration.rs::task_lom_events_match_across_backends` and the `lagom_mir` rendering test.
 
+## M3 actor-pattern record (2026-12)
+
+Actors are a **library pattern**, not a named stdlib module in v0.1. The language already ships the two primitives the pattern is made of — a task owns its state and a typed channel is its inbox — and the structured-task region gives the join and failure supervision. That is the D-24 composition, and it is deliberately not a second concurrency vocabulary: an `actor` class would add a new word for "a task with a channel" before any validated program needs it. A package can build the pattern without compiler support; [validation/actors.lagom](../validation/actors.lagom) is the working statement of it (two actors, one request/reply channel each, joined by the enclosing region), pinned by `crates/lagom_driver/tests/actor_pattern.rs` on both backends. This is a scope correction to 00 §14's "stdlib provides it at M3": the stdlib is a set of compiler-builtin modules, and the honest ship is the pattern plus its validated example, not a module that would only wrap two existing primitives.
+
 ## Cross-references
 
 - [05-memory](05-memory.md) (`sendable`/`shareable` ↔ ownership) · [07-stdlib](07-stdlib.md) (network/file async APIs) · [08-compiler](08-compiler.md) (state-machine lowering)

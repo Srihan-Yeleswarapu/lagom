@@ -25,8 +25,8 @@ use serde_json::Value;
 
 use super::args::{CliError, CliResult};
 use super::packages::{
-    contains_unsafe, declares_unsafe, dependency_dir, read_dependencies, read_lock, Dependency,
-    LOCK, MANIFEST,
+    contains_unsafe, context, declares_unsafe, dependency_dir, read_dependencies, read_lock,
+    Dependency, LOCK, MANIFEST,
 };
 
 #[derive(Debug)]
@@ -123,13 +123,13 @@ fn pinned_commit(source: &str) -> Option<&str> {
 /// The dependency's version for advisory matching: the manifest version for a
 /// registry dependency, the dependency manifest's `[package] version` for a
 /// path, and none for a git source (its resolved SHA is not a semver).
-fn dep_version(dir: &Path, dep: &Dependency) -> Option<String> {
+fn dep_version(package: &Path, dep: &Dependency) -> Option<String> {
     if is_git(&dep.source) {
         return None;
     }
     let path = PathBuf::from(&dep.source);
     if path.is_dir() {
-        return package_version(&dir.join(path));
+        return package_version(&package.join(path));
     }
     if version_triple(&dep.source).is_some() {
         return Some(dep.source.clone());
@@ -156,18 +156,21 @@ fn read_feed(path: &Path) -> Result<Vec<Value>, CliError> {
 }
 
 fn collect_findings(
-    dir: &Path,
+    package: &Path,
+    root: &Path,
     deps: &[Dependency],
     feed: Option<&[Value]>,
 ) -> Vec<Finding> {
-    let lock = read_lock(dir);
+    // The lock and the vendors are shared by the workspace root; the
+    // dependencies and their path sources belong to the package.
+    let lock = read_lock(root);
     let mut findings = Vec::new();
     for dep in deps {
-        let version = dep_version(dir, dep);
+        let version = dep_version(package, dep);
         // 28.3: a dependency that uses `unsafe` must say so in its manifest.
         // Resolve the same way the build does: git clones, path deps in
         // place, and registry packs under `.lagom/<name>-<version>/`.
-        if let Some(package_dir) = dependency_dir(dir, dep) {
+        if let Some(package_dir) = dependency_dir(package, root, dep) {
             if contains_unsafe(&package_dir) && !declares_unsafe(&package_dir) {
                 findings.push(Finding {
                     package: dep.name.clone(),
@@ -264,7 +267,8 @@ pub fn cmd_audit(rest: &[String]) -> CliResult {
         i += 1;
     }
 
-    let dir = Path::new(".");
+    let ctx = context(Path::new("."));
+    let dir = &ctx.package;
     if !dir.join(MANIFEST).exists() {
         return Err(CliError::Message(format!(
             "no {MANIFEST} here — run `lagom audit` from a project directory (create one with `lagom new`)."
@@ -293,7 +297,7 @@ pub fn cmd_audit(rest: &[String]) -> CliResult {
         }
     );
 
-    let findings = collect_findings(dir, &deps, feed.as_deref());
+    let findings = collect_findings(dir, &ctx.root, &deps, feed.as_deref());
     for f in &findings {
         match &f.version {
             Some(v) => println!("  {} {v} — {}", f.package, f.detail),

@@ -39,6 +39,7 @@ commands:
   doc [file] [--check]      render ## doc comments to markdown (verify examples)
   add <package>             record a dependency (path, git+<url>, owner/repo, or version)
   remove <package>          drop a dependency
+  publish [--registry DIR]  publish this package to a local registry (content-addressed)
   profile [file]            run with the teaching profiler (call counts)
   bench [file]              repeat a program and report its timing distribution
   fuzz [file]               fuzz stdin inputs and report a failing case
