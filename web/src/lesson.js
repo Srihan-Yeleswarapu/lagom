@@ -1,6 +1,9 @@
 // The lesson page. The lesson id comes from the URL (/lesson/<id>), and its JSON
 // file is fetched as static content. Blocks in the lesson body:
 //   { type: "p", text }                             a paragraph
+//   { type: "list", items }                         a bullet list
+//   { type: "note", text }                          a highlighted aside
+//   { type: "code", title?, language?, code }       a read-only sample, with Copy
 //   { type: "example", title, code, inputMode?, expected }
 //                                                   a playground plus expected output
 //   { type: "exercise", id, title?, prompt, starter, runMode?, inputMode?, checks }
@@ -93,8 +96,44 @@ function render(course, lesson, { prev, next }) {
     );
   }
 
+  // A read-only sample. Its language names a terminal, a plain text file, or
+  // default Lagom source. Nothing here is compiled: the sample may show a C
+  // header, a tool command, or a program the browser cannot link.
+  function renderCode(block) {
+    const language = block.language ?? "lagom";
+    const label = block.title ?? (language === "sh" ? "Terminal" : language === "text" ? "Text" : "Lagom");
+    const copy = h("button", { type: "button", className: "snippet-copy" }, "Copy");
+    copy.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(block.code);
+        copy.textContent = "Copied";
+      } catch {
+        copy.textContent = "Select and copy";
+      }
+      setTimeout(() => {
+        copy.textContent = "Copy";
+      }, 1600);
+    });
+    return h(
+      "figure",
+      { className: "snippet" },
+      h("figcaption", { className: "snippet-head" }, h("span", { className: "snippet-title" }, label), copy),
+      h("pre", { className: "snippet-code" }, block.code),
+    );
+  }
+
   function renderBlock(block, index) {
     if (block.type === "p") return h("p", {}, block.text);
+    if (block.type === "list") return h("ul", { className: "lesson-list" }, block.items.map((item) => h("li", {}, item)));
+    if (block.type === "note") {
+      return h(
+        "aside",
+        { className: "callout" },
+        h("strong", { className: "callout-label" }, "Note"),
+        h("p", {}, block.text),
+      );
+    }
+    if (block.type === "code") return renderCode(block);
     if (block.type === "example") return renderExample(block, index);
     if (block.type === "exercise") {
       return createExercise(block, { runner, engine, progress, onAttempt, onChange: refreshStatus }).element;

@@ -1,0 +1,58 @@
+{
+  "id": "interop.libraries",
+  "title": "Call a C library",
+  "objective": "Declare the C functions you need, name their real C symbols, and call them through an unsafe region.",
+  "minutes": 8,
+  "body": [
+    {
+      "type": "p",
+      "text": "Lagom can call functions that live in a C library. The declaration starts with from the C library and the library's name, then lists each function you want to use. This is the M3 feature that lets a Lagom program reach the libraries an operating system already has."
+    },
+    {
+      "type": "code",
+      "title": "Declaring two SQLite functions",
+      "language": "lagom",
+      "code": "from the C library \"libsqlite3\"\n    function sqlite version\n        is called \"sqlite3_libversion_number\"\n        returns a C number\n\n    function sqlite complete\n        is called \"sqlite3_complete\"\n        takes a C string called statement\n        returns a C number\n"
+    },
+    {
+      "type": "p",
+      "text": "A declaration is not a call. It tells the compiler which library to link and which C symbol stands behind a readable name. is called is the bridge: your program says sqlite version, and the linker finds sqlite3_libversion_number."
+    },
+    {
+      "type": "list",
+      "items": [
+        "C number is a C integer scalar.",
+        "C decimal is a C floating-point scalar.",
+        "C string is NUL-terminated text owned by C, so it is not the same value as Lagom's text."
+      ]
+    },
+    {
+      "type": "p",
+      "text": "Every call into C sits inside unsafe because, with a reason. The compiler cannot check what the C function does with memory, so the program names the risk instead of hiding it."
+    },
+    {
+      "type": "code",
+      "title": "A guarded call",
+      "language": "lagom",
+      "code": "unsafe because asking SQLite whether a statement is complete\n    say sqlite complete \"select 1;\"\n    say sqlite complete \"select 1\"\n"
+    },
+    {
+      "type": "p",
+      "text": "Writing the declarations by hand is fine for one or two functions. For a whole header, ask the compiler to do it."
+    },
+    {
+      "type": "code",
+      "title": "Generate declarations from a C header",
+      "language": "sh",
+      "code": "lagom bind sqlite3.h > sqlite3.lagom\n"
+    },
+    {
+      "type": "p",
+      "text": "lagom bind reads a C header and writes the matching Lagom declarations; it needs clang installed. Treat the output as a starting point: give the functions names that read well, then review the result before committing it."
+    },
+    {
+      "type": "note",
+      "text": "This is a terminal feature. The browser playground runs the interpreter without a C linker, so a program that calls C belongs in lagom run or lagom build on your computer. The interpreter has its own bridge for lagom run --trace."
+    }
+  ]
+}

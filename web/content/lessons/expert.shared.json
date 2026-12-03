@@ -1,0 +1,44 @@
+{
+  "id": "expert.shared",
+  "title": "Share a value safely between tasks",
+  "objective": "Mark a class field shared, guard it with a lock, and change it only through the class's own methods.",
+  "minutes": 8,
+  "body": [
+    {
+      "type": "p",
+      "text": "A task runs beside the work that started it. Ordinary values are not safe to touch from two places at once, so Lagom asks you to mark the state that is meant to be shared. The marking puts the guard in the compiler's hands instead of asking every programmer to remember a lock."
+    },
+    {
+      "type": "code",
+      "title": "A tally with a shared count",
+      "language": "lagom",
+      "code": "class tally\n    has shared count of type number guarded by a lock\n    can add one\n        returns a number\n        increase count of myself by 1\n        gives back count of myself\n    can total\n        returns a number\n        gives back count of myself\n"
+    },
+    {
+      "type": "p",
+      "text": "has shared count of type number guarded by a lock says three things: the field is shareable, it holds a number, and a lock protects it. A shared field is reachable only from its own class's methods. There is no path to count from outside the class, so there is no way to read or change it without the guard."
+    },
+    {
+      "type": "p",
+      "text": "The method is the unit of atomicity. Entering can add one holds the guard for the whole body, and leaves it only when the method returns. Two tasks cannot interleave halfway through that method. Use set, increase or decrease inside the method, exactly as you would with any other changing field."
+    },
+    {
+      "type": "code",
+      "title": "Many tasks, one tally",
+      "language": "lagom",
+      "code": "make t equal to a new tally with count 0\nrepeat 25 times\n    start a task\n        add one of t\nwait for all tasks\nsay total of t\n"
+    },
+    {
+      "type": "p",
+      "text": "This program prints 25. Each started task adds one through the same guarded method, and wait for all tasks makes the final read happen after every task has finished."
+    },
+    {
+      "type": "p",
+      "text": "Channels and shared fields solve different problems. A channel moves a value from one task to another, so the value has one owner at a time. A shared field keeps one value that several tasks may update. Choose the smaller answer: if a value only travels, use a channel; if several tasks must see the same running total, mark it shared."
+    },
+    {
+      "type": "note",
+      "text": "This is the same shape as the concurrent web server that passes the M3 validation gate: one task per connection, and every completed exchange counted through a shared field's own method."
+    }
+  ]
+}

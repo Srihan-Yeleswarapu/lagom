@@ -1,0 +1,60 @@
+{
+  "id": "tools.property",
+  "title": "Test properties and fuzz inputs",
+  "objective": "State a rule that must hold for every input, let lagom test sample it, and use lagom fuzz to search a program's input for a crash or a hang.",
+  "minutes": 9,
+  "body": [
+    {
+      "type": "p",
+      "text": "A normal test fixes one example. A property states something that must hold for every input, and try many random samples the inputs for you. If the rule is wrong, the test reports the exact values that broke it, so you can debug a counterexample instead of a vague failure."
+    },
+    {
+      "type": "code",
+      "title": "A property of addition",
+      "language": "lagom",
+      "code": "test \"addition is commutative\"\n    try many random n from 1 to 100, m from 1 to 100\n        check that n plus m is equal to m plus n\n"
+    },
+    {
+      "type": "p",
+      "text": "Each trial picks a value for every sampled name, then runs the indented checks. try many random uses the default number of trials; try 50 random asks for fifty. Zero trials is refused, because a run that proves nothing is not a test."
+    },
+    {
+      "type": "code",
+      "title": "Running the tests",
+      "language": "sh",
+      "code": "lagom test properties.lagom\n"
+    },
+    {
+      "type": "code",
+      "title": "A passing run",
+      "language": "text",
+      "code": "PASS  addition is commutative\n1 passed, 0 failed\n"
+    },
+    {
+      "type": "p",
+      "text": "When a property fails, the report names the sampled values: counterexample: n = 7. That is the smallest useful bug report — an input you can paste into a normal example and step through."
+    },
+    {
+      "type": "p",
+      "text": "Properties live under a test block. A property anywhere else is refused with E0414, because the sampler is test-only: the released program never carries it."
+    },
+    {
+      "type": "p",
+      "text": "lagom fuzz works on the other side of the program. Instead of sampling values inside a test, it generates standard input and feeds each case to a compiled program. It reports the first case that fails or hangs, with the input and a replay command that carries the same seed and limits."
+    },
+    {
+      "type": "code",
+      "title": "Fuzzing a program that asks questions",
+      "language": "sh",
+      "code": "lagom fuzz guessing-game.lagom --runs 200\n"
+    },
+    {
+      "type": "p",
+      "text": "Each case runs in its own process with a timeout, so a hang is observed and killed instead of blocking the fuzzer. A compile error is rejected before any case runs."
+    },
+    {
+      "type": "note",
+      "text": "A fuzzer finds inputs that break a program; it does not prove the program correct. A property test is the same trade: many samples raise confidence, and the counterexample is the useful part."
+    }
+  ]
+}

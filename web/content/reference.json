@@ -1,0 +1,184 @@
+{
+  "title": "Lagom reference",
+  "lead": "Every reserved word, type and command in one place. The course teaches the ideas in order; this page is for looking something up once you know roughly what it is called.",
+  "sections": [
+    {
+      "id": "statements",
+      "title": "Declarations and statements",
+      "intro": "The words that declare things and control the order a program runs in.",
+      "rows": [
+        ["make", "Bind a name to a value that cannot change."],
+        ["make changing", "Bind a name to a value that can change later."],
+        ["equal to", "Give a name its first value: make age equal to 15."],
+        ["of type", "Say the type of a binding or parameter: make score equal to 0 of type number."],
+        ["set … to", "Replace the value of a changing binding."],
+        ["increase … by", "Add to a changing number."],
+        ["decrease … by", "Subtract from a changing number."],
+        ["if", "Run the indented block when a condition holds."],
+        ["otherwise if", "Test another condition when the one above did not hold."],
+        ["otherwise", "Run when none of the conditions above held."],
+        ["repeat … times", "Run a block a fixed number of times."],
+        ["repeat while", "Run a block again and again while a condition stays true."],
+        ["repeat for each … in", "Visit every item of a list, map, text or iterable object."],
+        ["stop", "Leave the loop now."],
+        ["next", "Skip to the next turn of the loop."],
+        ["function", "Begin a named function."],
+        ["takes … called", "Name a parameter and its type: takes number called n."],
+        ["returns", "State the type a function gives back."],
+        ["gives back", "Return a value from a function."],
+        ["use", "Bring a module's functions into the program."],
+        ["structure / has", "Declare a value type with named fields."],
+        ["class / can", "Declare a class, and the methods it can do."],
+        ["construction", "Declare a named constructor for a class."],
+        ["a new … with", "Make an object: a new player with name \"Ada\" and score 0."],
+        ["myself", "The object whose method is running."],
+        ["extends", "Inherit from one parent class."],
+        ["interface / does", "Declare a contract that a class can promise to satisfy."],
+        ["test", "Begin a test block that lagom test runs."],
+        ["check that", "Assert that a comparison is true."]
+      ]
+    },
+    {
+      "id": "functions",
+      "title": "Functions and failures",
+      "intro": "Lagom treats a failure as a value, not an exception. These are the words that pass one along.",
+      "rows": [
+        ["can fail", "Mark a function whose work may fail."],
+        ["fail with", "Stop the function with a failure value."],
+        ["attempt", "Run work that can fail and handle the failure beside it."],
+        ["if it fails", "The branch attempt takes when the work failed."],
+        ["then", "Introduces a branch's body: if it fails then, otherwise then."],
+        ["as problem", "Give the failure a name: attempt … as problem."],
+        ["and pass the problem on", "Re-raise the failure instead of handling it."],
+        ["using", "Pass a function to map, keep or combine; it is the current item inside the short form."],
+        ["where", "Keep only the items that pass a test: keep scores where it is at least 80."],
+        ["taking … giving back", "Write an inline function: take a score and give back its double."]
+      ]
+    },
+    {
+      "id": "expressions",
+      "title": "Expressions",
+      "intro": "Comparisons and arithmetic read left to right, like a sentence. Parentheses make the grouping explicit.",
+      "rows": [
+        ["is", "Compare two values: if age is greater than 13."],
+        ["is equal to / is not equal to", "Exact comparison, for numbers and text."],
+        ["is greater than / is less than", "Order comparison for numbers."],
+        ["is at least / is at most", "Order comparison that includes the value itself."],
+        ["and / or / not", "Combine conditions."],
+        ["+ - * /", "The four school-math symbols."],
+        ["plus / minus / times / divided by", "The same arithmetic, spelled as words."],
+        ["divided evenly by", "Whole-number division: 5 divided evenly by 2 is 2."],
+        ["remainder of / modulo", "What is left after whole-number division."],
+        ["( )", "Group an expression when the natural order is not what you want."]
+      ]
+    },
+    {
+      "id": "values",
+      "title": "Values and collections",
+      "intro": "The literals every program starts from, and the small vocabulary for reading collections.",
+      "rows": [
+        ["true / false", "The two boolean values."],
+        ["nothing", "The absence of a value."],
+        ["a list of", "A list literal: a list of 1, 2, 3."],
+        ["at", "Read one item: things at 0, or rooms at \"entrance\"."],
+        ["first of / size of", "The first item of a list, and how many items it has."],
+        ["a map from … to", "A map literal: a map from \"bo\" to 30."],
+        ["a pair of … and", "Two values kept together."],
+        ["a channel of", "A typed pipe that carries values between tasks."],
+        ["is nothing / is something", "Test whether an option has a value."],
+        ["map / keep / combine", "Change every item, filter items, or fold them into one value."],
+        ["number from / decimal from / text from", "Convert between text and numbers, or format a value as text."]
+      ]
+    },
+    {
+      "id": "types",
+      "title": "Types",
+      "intro": "Types are written as short phrases, and a new name for a type is transparent.",
+      "rows": [
+        ["number", "A whole number."],
+        ["decimal", "A number with a fractional part."],
+        ["text", "A sequence of characters."],
+        ["boolean", "true or false."],
+        ["random", "A source of random numbers."],
+        ["a list of T", "A list whose items all have type T."],
+        ["a map from K to V", "A map from keys of type K to values of type V."],
+        ["a pair of A and B", "A value holding one A and one B."],
+        ["a T or nothing", "An option: either a T, or nothing."],
+        ["a type called … is a …", "A transparent alias: a type called score is a number."],
+        ["a new C with …", "Make an object of class C, giving its fields."]
+      ]
+    },
+    {
+      "id": "tasks-network",
+      "title": "Tasks, channels and network",
+      "intro": "Lagom's concurrency is structured: tasks are started, waited for, and talked to through channels.",
+      "rows": [
+        ["start a task", "Begin a task that runs beside the current work."],
+        ["keep going", "Continue the current work without waiting for a started task."],
+        ["wait for all tasks", "Wait until every started task has finished."],
+        ["send … to", "Put a value into a channel."],
+        ["receive from", "Take the next value out of a channel."],
+        ["open listener at", "Listen for connections on a port."],
+        ["open connection at … to", "Connect to a host and port."],
+        ["expect connection from", "Accept the next connection on a listener."],
+        ["put … at", "Send text over a connection."],
+        ["take … from", "Read text from a connection."],
+        ["close", "Close a connection or listener."],
+        ["port of", "The port a listener is using."]
+      ]
+    },
+    {
+      "id": "expert",
+      "title": "Expert control",
+      "intro": "The expert tier changes annotations and runtime cost, never what a program means. A beginner never needs these words.",
+      "rows": [
+        ["unsafe because", "A region whose risk is named and reviewed. A bare unsafe is refused."],
+        ["shared … guarded by a lock", "A class field that tasks may share. Its methods hold the guard for their whole body."],
+        ["within owning", "A region with one owner per value, explicit moves and checked borrows."],
+        ["an owned", "A parameter the caller gives away: takes an owned text called s."],
+        ["a borrowed", "A parameter the caller keeps; the loan ends with the call."],
+        ["before last reference disappears", "Run cleanup when the last reference to a value goes away."],
+        ["at compile time", "Compute functions and values while the program is being built."]
+      ]
+    },
+    {
+      "id": "c-boundary",
+      "title": "The C boundary",
+      "intro": "Lagom can call a C library. Every call crosses into code the compiler cannot check, so it sits inside unsafe because.",
+      "rows": [
+        ["from the C library", "Declare the C library a program links against."],
+        ["is called", "Give the real C symbol behind a readable function name."],
+        ["C number", "A C integer scalar."],
+        ["C decimal", "A C floating-point scalar."],
+        ["C string", "NUL-terminated text owned by C."]
+      ]
+    }
+  ],
+  "commands": [
+    ["lagom new <name>", "Create a starter project with a main.lagom."],
+    ["lagom run [file]", "Compile and run main.lagom, or the file you name."],
+    ["lagom run --release", "Run an optimized build."],
+    ["lagom run --trace", "Run on the teaching interpreter with live probes, a failure report and a step/value timeline."],
+    ["lagom build [file] [-o out]", "Compile to a native executable. --target links for another platform; --emit-object writes the object alone."],
+    ["lagom test [file]", "Run the file's test blocks, including try many random properties."],
+    ["lagom check [file]", "Parse and check the program, and show the teaching diagnostics."],
+    ["lagom fmt [file] [--write]", "Print the canonical formatting, or rewrite the file with --write."],
+    ["lagom explain <code>", "Read the teaching page for an error code."],
+    ["lagom license", "Print the license terms."],
+    ["lagom words [--types]", "List the reserved words, or the type surface."],
+    ["lagom play", "Open the REPL and evaluate a program line by line."],
+    ["lagom doc [file]", "Render ## doc comments to markdown; --check verifies >>> examples."],
+    ["lagom add <name> <path|version>", "Vendor a package from a path, a git source or a registry version."],
+    ["lagom remove <name>", "Remove a vendored package and its manifest entry."],
+    ["lagom publish [--registry DIR]", "Write a content-addressed pack and index entry for this package."],
+    ["lagom audit [--advisories FILE]", "Check advisories, unpinned git dependencies and undeclared unsafe dependencies."],
+    ["lagom profile [file]", "Report call counts, inclusive time, per-task time and the compile-time breakdown."],
+    ["lagom bench [file]", "Repeat a program with warmup and samples: median, min, max, mean and sample deviation."],
+    ["lagom fuzz [file]", "Generate stdin cases and report the first one that fails or hangs, with a replay command."],
+    ["lagom debug [file]", "Run with line breakpoints, instruction stepping, frame locals and print."],
+    ["lagom debug --dap", "Serve the Debug Adapter Protocol over stdio, for the VS Code debugger."],
+    ["lagom bind <header.h>", "Generate from the C library declarations from a C header (needs clang)."],
+    ["lagom lsp", "Serve the language server over stdio for editor diagnostics, hover and go-to-definition."],
+    ["lagom uninstall [--rc] [--yes]", "Remove an installed compiler; --rc also cleans the PATH line from shell files."]
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "id": "expert.owning",
+  "title": "Own values with owning regions",
+  "objective": "Use within owning and the owned/borrowed parameter modes to make ownership explicit in a hot region.",
+  "minutes": 8,
+  "body": [
+    {
+      "type": "p",
+      "text": "Most Lagom values are managed for you: values copy, classes count references, and a cycle collector cleans up what is unreachable. That is the student tier, and it is the right default. A within owning region switches to the expert tier's discipline: one owner per value, explicit moves, and borrows that the checker tracks."
+    },
+    {
+      "type": "code",
+      "title": "An owning function and its region",
+      "language": "lagom",
+      "code": "function measure\n    takes an owned text called s\n    returns a number\n    within owning\n        gives back size of s\n\nwithin owning\n    make greeting equal to \"hello\"\n    say measure greeting\n"
+    },
+    {
+      "type": "p",
+      "text": "The function body is a region. takes an owned text means the caller gives the value away: after the call, the caller may not use greeting again. A takes a borrowed text parameter is a loan instead. The caller keeps the value, and the loan ends when the call does."
+    },
+    {
+      "type": "list",
+      "items": [
+        "owned transfers the value. The caller loses it, so a later use is a compile error.",
+        "borrowed lends the value for the call. The callee may read it, but cannot store it beyond the call.",
+        "within owning is the region where those modes apply. Calling an owning function outside one is refused, because the checker has no region to check it in."
+      ]
+    },
+    {
+      "type": "p",
+      "text": "A borrow cannot escape. A function cannot give back a borrowed parameter, because the value still belongs to the caller. The honest workarounds are to return an owned copy, return a class reference, or take a continuation."
+    },
+    {
+      "type": "p",
+      "text": "The tier changes annotations and runtime cost, never what a program means. The same program run inside or outside an owning region produces the same values; the difference is how much reference-count traffic the compiler can erase."
+    },
+    {
+      "type": "code",
+      "title": "A borrowed parameter on a class",
+      "language": "lagom",
+      "code": "class player\n    has name of type text\n\nfunction welcome guest\n    takes a borrowed player called guest\n    returns text\n    within owning\n        gives back \"Hello, \" plus name of guest\n"
+    },
+    {
+      "type": "note",
+      "text": "Arenas — within arena — are a later layer. This build understands within owning and refuses the arena form with a clear message rather than pretending the allocations inside go to one place."
+    }
+  ]
+}

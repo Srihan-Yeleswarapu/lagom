@@ -1,0 +1,48 @@
+{
+  "id": "tools.profile",
+  "title": "Profile and benchmark",
+  "objective": "Find where a program spends its time with lagom profile, then measure a change repeatably with lagom bench.",
+  "minutes": 7,
+  "body": [
+    {
+      "type": "p",
+      "text": "Guessing about performance is unreliable. lagom profile runs the program and reports where the time went, so the first change you make is aimed at the part that actually costs something."
+    },
+    {
+      "type": "code",
+      "title": "Profiling a run",
+      "language": "sh",
+      "code": "lagom profile main.lagom\n"
+    },
+    {
+      "type": "p",
+      "text": "The report has two views. Calls are ranked by frequency, with the number of times each function ran. Time is ranked by inclusive wall-clock duration, slowest first. A third view gives the wall-clock duration of each task the interpreter drained, and the compile-time breakdown sits beside the run itself."
+    },
+    {
+      "type": "list",
+      "items": [
+        "Call counts are exact for the profiled run; they do not depend on the bounded observation ring.",
+        "Inclusive time includes the work a function caused, so rows are not additive across recursion.",
+        "Both top views say how many rows they omitted, so a short table is never mistaken for the whole picture."
+      ]
+    },
+    {
+      "type": "p",
+      "text": "Once a change looks promising, measure it with lagom bench. It runs warmup passes, discards them, then reports median, minimum, maximum, mean and sample standard deviation over the measured runs."
+    },
+    {
+      "type": "code",
+      "title": "Three ways to measure",
+      "language": "sh",
+      "code": "lagom bench sort.lagom\nlagom bench sort.lagom --interpreter\nlagom bench sort.lagom --compile\n"
+    },
+    {
+      "type": "p",
+      "text": "The default times whole native release process runs, startup included. --interpreter times the evaluator in-process, and --compile times repeated source-through-codegen compiles. A program that asks for input is refused in the run modes, because a benchmark cannot wait for a person. --seed pins random so two runs see the same work."
+    },
+    {
+      "type": "note",
+      "text": "These are local measurements, not cross-language performance claims. A benchmark answers whether this change helped on this machine. Comparing languages needs the same program, the same input and an honest methodology."
+    }
+  ]
+}

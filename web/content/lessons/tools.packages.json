@@ -1,0 +1,64 @@
+{
+  "id": "tools.packages",
+  "title": "Publish and reuse packages",
+  "objective": "Add a dependency, pin its exact content, publish a package to a local registry, and keep a multi-package project honest with a workspace and an audit.",
+  "minutes": 9,
+  "body": [
+    {
+      "type": "p",
+      "text": "A package is a folder with a Lagom.toml manifest and top-level .lagom files. lagom add vendors one into your project, and run, build and test compile it along with your own source. The result is still a single binary, and the build works offline."
+    },
+    {
+      "type": "code",
+      "title": "Adding from git",
+      "language": "sh",
+      "code": "lagom add cards owner/repo\n"
+    },
+    {
+      "type": "p",
+      "text": "A git add clones the repository, records the dependency in Lagom.toml, and pins the resolved commit in Lagom.lock. A fresh checkout fetches that exact commit, even if the branch has moved on, so the build reproduces byte-for-byte. Re-adding is how you upgrade."
+    },
+    {
+      "type": "p",
+      "text": "Phase M3 adds the registry transport. lagom publish writes a content-addressed pack and an index entry; the address is a SHA-256 over the pack's manifest and sources. lagom add verifies that hash before it records the dependency, and the lock pins both the version and the content address."
+    },
+    {
+      "type": "code",
+      "title": "Publishing and adding a version",
+      "language": "sh",
+      "code": "lagom publish --registry ~/.lagom/registry\nlagom add mathutils 0.1.0\n"
+    },
+    {
+      "type": "p",
+      "text": "A version is immutable. Publishing the same version with different content is refused; publishing identical content again is idempotent. A missing pack is refetched at the locked bytes, and a registry that republished a version is refused when its hash no longer matches the lock."
+    },
+    {
+      "type": "p",
+      "text": "When several packages belong together, a workspace gives them one lock and one .lagom folder while each member keeps its own manifest and sources. A path dependency is resolved from the member's own directory."
+    },
+    {
+      "type": "code",
+      "title": "A workspace manifest",
+      "language": "text",
+      "code": "[workspace]\nmembers = [\"core\", \"app\"]\n"
+    },
+    {
+    "type": "p",
+      "text": "lagom add and remove keep the shared lock as the union of every member's declarations, so removing a dependency from one member keeps the pin while another member still needs it."
+    },
+    {
+      "type": "p",
+      "text": "lagom audit closes the loop. It checks the recorded dependencies against a local advisory feed, reports git dependencies that have no lock pin, and flags dependencies that contain undeclared unsafe code."
+    },
+    {
+      "type": "code",
+      "title": "Auditing a project",
+      "language": "sh",
+      "code": "lagom audit --advisories advisories.json\n"
+    },
+    {
+      "type": "note",
+      "text": "The registry is a local transport today: a directory of packs and an index. The hosted index, accounts, signed publishes and governance are operational work that comes with a public launch, not something this command quietly assumes."
+    }
+  ]
+}
