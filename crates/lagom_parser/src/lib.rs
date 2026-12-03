@@ -192,6 +192,12 @@ impl<'src> Parser<'src> {
                     Ok(f) => items.push(AstItem::Function(f)),
                     Err(()) => self.skip_decl(),
                 },
+                // 17.3: `export function …` — the C-ABI entry point.
+                Item::Kw(Kw::Export) => {
+                    if let Some(item) = self.export_decl() {
+                        items.push(item);
+                    }
+                }
                 Item::Kw(Kw::Structure) => match self.structure_decl() {
                     Ok(s) => items.push(AstItem::Structure(s)),
                     Err(()) => self.skip_decl(),
@@ -556,7 +562,62 @@ impl<'src> Parser<'src> {
         }
         let body = self.block_after_open(block_open.unwrap())?;
         let span = start.to(body.span);
-        Ok(FunctionDecl { name, params, returns, can_fail, body, span })
+        Ok(FunctionDecl { name, params, returns, can_fail, exported: false, body, span })
+    }
+
+    /// 17.3: `export function <name> …` — a function emitted with C ABI and a
+    /// public C symbol (its words joined by underscores). Structures are not
+    /// exported yet: their C layout needs the M4 alignment/packing rules
+    /// (18.3), and emitting a guessed layout would be worse than refusing.
+    fn export_decl(&mut self) -> Option<AstItem> {
+        let start = self.expect_kw(Kw::Export, "the word `export`").ok()?;
+        match self.peek_kw() {
+            Some(Kw::Function) => match self.function_decl() {
+                Ok(mut f) => {
+                    f.exported = true;
+                    f.span = start.to(f.span);
+                    Some(AstItem::Function(f))
+                }
+                Err(()) => {
+                    self.skip_decl();
+                    None
+                }
+            },
+            Some(Kw::Structure) => {
+                // Leave the structure for the normal item parser; one clear
+                // diagnostic is better than cascading errors.
+                let (_, span) = self.peek();
+                self.errors.push(
+                    Diagnostic::error(
+                        "E0201",
+                        "`export` marks a function in this build; exporting a structure needs the layout rules that arrive at M4.",
+                        span,
+                    )
+                    .with_explanation(
+                        "A C caller must agree with the structure's exact field offsets and alignment. Lagom's `is packed to`/`is aligned to` layout controls are M4 (18.3), so the compiler will not guess a C layout before then.",
+                    )
+                    .with_fix("export functions that take C number, C decimal, or C string values"),
+                );
+                None
+            }
+            _ => {
+                let (item, span) = self.peek();
+                self.errors.push(
+                    Diagnostic::error(
+                        "E0201",
+                        "`export` must be followed by `function`.",
+                        span,
+                    )
+                    .with_explanation(
+                        "An exported declaration answers C callers: `export function lagom add` gives C a function symbol named `lagom_add`.",
+                    )
+                    .with_note(format!("found: {}", item_text(item)))
+                    .with_fix("export function <name>"),
+                );
+                self.skip_to_line_end();
+                None
+            }
+        }
     }
 
     /// The statements of an already-opened block (function bodies: clauses have
@@ -1002,6 +1063,7 @@ impl<'src> Parser<'src> {
                         params,
                         returns,
                         can_fail,
+                        exported: false,
                         body,
                         span: mstart.to(self.peek().1),
                     };
@@ -1214,6 +1276,7 @@ impl<'src> Parser<'src> {
                         params,
                         returns: Some(TypeExpr::User(name.clone())),
                         can_fail: false,
+                        exported: false,
                         body: Block {
                             stmts: {
                                 let mut s = body_stmts;
@@ -1267,6 +1330,7 @@ impl<'src> Parser<'src> {
                         }],
                         returns: None,
                         can_fail: false,
+                        exported: false,
                         body,
                         span: dstart.to(self.peek().1),
                     };
@@ -1369,6 +1433,7 @@ impl<'src> Parser<'src> {
                         params,
                         returns,
                         can_fail,
+                        exported: false,
                         body,
                         span: mstart.to(self.peek().1),
                     };
@@ -3607,6 +3672,7 @@ fn kw_text(kw: Kw) -> &'static str {
         Stop => "stop",
         Next => "next",
         Function => "function",
+        Export => "export",
         Takes => "takes",
         Called => "called",
         Returns => "returns",

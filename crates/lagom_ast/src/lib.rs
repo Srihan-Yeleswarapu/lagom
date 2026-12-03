@@ -123,6 +123,27 @@ pub struct VariantDecl {
 // Declarations
 // ---------------------------------------------------------------------------
 
+/// 17.3: the C symbol an exported Lagom name denotes - its words joined by
+/// underscores (`lagom add` becomes `lagom_add`). Every non-identifier
+/// character becomes `_`; Lagom names are lowercase words, so distinct names
+/// stay distinct.
+pub fn c_symbol(name: &str) -> String {
+    name.split_whitespace()
+        .map(|w| {
+            w.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
 /// `function calculate average … takes … returns … block` (7.8).
 #[derive(Debug, Clone)]
 pub struct FunctionDecl {
@@ -130,6 +151,10 @@ pub struct FunctionDecl {
     pub params: Vec<Param>,
     pub returns: Option<TypeExpr>,
     pub can_fail: bool,
+    /// 17.3: `export function …` — the function is emitted with a C ABI and
+    /// its name becomes a public C symbol. Exported functions are ordinary
+    /// Lagom functions too; `lagom build --library` packages them.
+    pub exported: bool,
     pub body: Block,
     pub span: Span,
 }

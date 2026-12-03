@@ -369,6 +369,7 @@ dependencies = [
 name = "lagom_lir"
 version = "0.2.0"
 dependencies = [
+ "lagom_ast",
  "lagom_diagnostics",
  "lagom_hir",
  "lagom_mir",

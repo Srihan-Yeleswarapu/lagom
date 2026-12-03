@@ -75,6 +75,42 @@ pub fn lookup(code: &str) -> Option<String> {
             "returns a number",
             "Compile-time evaluation (16.2)",
         ),
+        "E0415" => (
+            "An exported function cannot fail.",
+            "A C caller sees one return value and no Lagom failure channel, so the exported boundary cannot promise `can fail`. Handle the failure inside the function and return a status or sentinel the C caller can inspect; keep the readable `can fail` API as an ordinary Lagom wrapper around it.",
+            "export function lagom open\n    takes a C string called path\n    returns a C number",
+            "Being called from C (17.3)",
+        ),
+        "E0416" => (
+            "This type cannot cross the C boundary.",
+            "An exported signature carries C's scalar and string types: `C number` (int64_t), `C decimal` (double), and `C string` (const char *). Lists, maps, options, structures, and classes have no agreed C layout, and ownership modes describe an internal transfer C cannot join.",
+            "takes a C number called n",
+            "Being called from C (17.3)",
+        ),
+        "E0417" => (
+            "An exported function must say `returns`.",
+            "The generated C header needs the function's exact C return type. There is no `void` spelling in this build, so name the value the function hands back (for example `returns a C number`).",
+            "returns a C number",
+            "Being called from C (17.3)",
+        ),
+        "E0420" => (
+            "This exported name is not usable as a C function name.",
+            "The generated header must parse as C and C++. A C/C++ keyword cannot name a function, and a leading underscore is reserved to the C implementation. Rename the exported function; a `lagom_` prefix keeps it out of the way.",
+            "export function lagom total",
+            "Being called from C (17.3)",
+        ),
+        "E0419" => (
+            "Two exported functions would become one C symbol.",
+            "An exported name's words join with underscores, so `a b` and `a_b` both become `a_b`. A C symbol identifies exactly one function; rename one of them.",
+            "export function lagom add",
+            "Being called from C (17.3)",
+        ),
+        "E0418" => (
+            "This name is reserved for the generated library surface.",
+            "The compiler emits `lagom_main`, `lagom_library_init`, `lagom_free_string`, the `lagom_c_export_*` wrappers, and the runtime's `rt_*` functions into every library build. An export with one of those symbols would collide with (or override) generated code instead of naming a new C entry point.",
+            "export function lagom greet",
+            "Being called from C (17.3)",
+        ),
         "E0414" => (
             "A property belongs in a test.",
             "`try many random` samples inputs and asserts with `check that`, and `lagom test` is what runs it and reports the counterexample. A test is not part of the released program, so the sampled inputs never ship.",

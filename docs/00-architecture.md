@@ -552,7 +552,7 @@ use drawing for circle
 say circle at 3 and 4
 ```
 
-- One file = one module; directory = package (20). `use` is the only import form (no re-export gymnastics at first; `export` clause planned M3 if ecosystem demands it — tracked in unresolved questions). **There is no dot operator** (R-2 of doc 11): imported names are used plainly after `use … for …` (`use drawing for circle`, then `circle at 3 and 4`), and methods are ordinary calls with the receiver as first argument (10.2). The grammar has no `.` production.
+- One file = one module; directory = package (20). `use` is the only import form: module re-export stays unshipped (the `export` keyword now names C-ABI entry points, 17.3), and a package's public surface is what its users can `use`. **There is no dot operator** (R-2 of doc 11): imported names are used plainly after `use … for …` (`use drawing for circle`, then `circle at 3 and 4`), and methods are ordinary calls with the receiver as first argument (10.2). The grammar has no `.` production.
 - Cycles are compile errors with the cycle printed. Names are file-relative at student level and package-relative in packages.
 - Equivalents: Python `from math import sqrt`; Rust `use math::{sqrt, floor};`; Go `import "math"`.
 
@@ -1286,7 +1286,9 @@ export function lagom add
     gives back a plus b
 ```
 
-This enables Lagom-built static/shared libraries callable from C, Python (ctypes), Swift, etc. This is also the embedding story (a Lagom runtime library with a C API, the Lua/SQLite model). **Milestone note (M3):** calling *out* to C ships at M3 (`from the C library`, `lagom bind`, the FFI wrapper pattern). `export` and the C-callable artifact need a library build/link mode that packages the runtime and stdlib as a callable library; that is the post-M3 half of this section, recorded honestly in doc 10 rather than claimed with the M3 FFI ship.
+This enables Lagom-built static/shared libraries callable from C, Python (ctypes), Swift, etc. This is also the embedding story (a Lagom runtime library with a C API, the Lua/SQLite model).
+
+**Shipped (M3, 2026-12):** `export function …` declarations emit a C-ABI wrapper, and `lagom build --library` packages the program object, runtime, and a generated header into a shared library (`.so`/`.dylib`/`.dll`). The bridge carries `C number` (`int64_t`), `C decimal` (`double`), and `C string` (`const char *` in, owned `char *` out released with `lagom_free_string`). Exported functions are ordinary Lagom functions too: they cannot fail, carry no ownership modes, and remain callable from Lagom code. One one-time registration body (structures, closures, finalizers, interface tables, dev source) is shared by `lagom_main` and every export through `rt_init_once`, so a C host that never calls `lagom_main` still gets field access and dispatch; and declared C libraries reach the shared library's link line, so an exported function can call out to C. C boundary values normalize to their safe value for arithmetic, comparison, ordering, `size of`, and builtins. Honest boundaries: `export structure` is refused until the M4 layout controls (18.3) can promise exact C offsets (exported functions may use structures internally); explicit calling-convention clauses (18.4) are not parsed, so the platform C convention is the only one; there are no C callbacks; there is no panic barrier, so a runtime failure in an exported call terminates the C process; C strings must be valid UTF-8; and exported calls are not thread-safe because runtime values use non-atomic reference counts, so a C host must serialize them. The artifact is pinned by `crates/lagom_cli/tests/c_library.rs` (5/5), which links and runs a real `cc` harness against [validation/c_library.lagom](../validation/c_library.lagom), parses the header as C++, and proves export-to-C call-out with libsqlite3 where available.
 
 ### 17.4 OS APIs — `advanced` → `expert`
 
@@ -1326,7 +1328,7 @@ Fixed-size integer types (`unsigned 8 bit number` … `signed 64 bit number`) an
 
 ### 18.4 ABI and calling conventions — `expert`
 
-`export`/`from the C library` blocks accept explicit calling convention (`with C calling convention`, `with system calling convention`), and expert declarations may pin struct return strategies. RISC-V/x86-64/ARM64 differences are the compiler's job; the user-level surface is two words. Bare function pointers with convention annotations close the C-callback loop (17.3).
+The M3 `export` surface emits the platform C convention; explicit `with C calling convention` / `with system calling convention` clauses are future grammar, not parsed today (documented in 17.3). `from the C library` declarations likewise call through the platform convention. RISC-V/x86-64/ARM64 differences are the compiler's job; expert declarations' struct-return strategies and bare function pointers with convention annotations remain future surface and close the C-callback loop (17.3) when they land.
 
 ### 18.5 SIMD and intrinsics — `expert` → `elite`
 
@@ -1728,7 +1730,7 @@ Tracked in doc 10-roadmap.md with decision dates; summarized here:
 2. **Flow-call fallback:** if the M0 corpus shows ambiguity trouble, does `bigger of a, b` become required for multi-arg flowing calls? (M0 review)
 3. **Type inference depth:** local-only (M0) vs HM-style (M2)? Ship whichever the corpus proves sufficient; HM is the fallback, not the default bet. (D-11)
 4. **Tail-call contract:** best-effort TCO (M0) vs `recursive` keyword guarantee? (M2)
-5. **`export` module re-export semantics** for packages (M3, ecosystem-driven).
+5. ~~`export` module re-export semantics for packages (M3, ecosystem-driven)~~ — **Resolved (2026-12, M3): the `export` keyword is the C-ABI declaration (17.3), not a module re-export form.** Packages expose their `use` surface; a dedicated re-export clause has no validated ecosystem case and would need a different keyword. It stays unshipped rather than implied by the C-ABI keyword.
 6. **Trademark/legal screening** for the name Lagom before 1.0 (M4).
 7. **String type at the expert layer:** is `text` an ARC'd immutable, or does the owning tier get a byte-buffer string? (M3–M4, memory-model spec doc 05)
 8. **Integer overflow in release:** trap, wrap, or UB-with-poison? Debug is checked either way; release default is the question. **Recommendation (D-35):** trap in release too, with explicit wrapping ops at the expert layer — decide with the M1 benchmark datum (doc 03-semantics).
@@ -1829,6 +1831,7 @@ Every major decision: what was chosen, what was considered, why, and the accepte
 | D-43 | Reflection staging | Compile-time reflection ships with type-level comptime at M4+; value-level comptime at M3 does not introspect types | Reflection at M3 over monomorphized MIR | Iterating a type's fields is type-level work: MIR is already monomorphized, so the type-parameter structure a reflective program needs is gone (the same reason as D-33/R-19) | Serialization/ORM-style libraries wait one milestone; tables and validation still run at M3 |
 | D-44 | M3 package staging | Workspaces and the local content-addressed registry transport ship at M3; the hosted index, auth, 2FA, signed publishes, and governance are operational and not claimed | Hosted registry now; git-only forever | The transport, shared lock, pack format, and verification are testable in-repo; a hosted service needs governance, credentials, and an operator before it can be honest to call it shipped (§31.9) | Publishing across teams is a directory/git repository for now (accepted; the protocol shape is the hosted one) |
 | D-45 | Actors | Actors are the documented library pattern (a task owning state with a typed inbox), validated by `validation/actors.lagom`; no named stdlib module in v0.1 | An `actor` class/keyword or stdlib module now | The two primitives (structured task + typed channel) already compose; a third vocabulary would be a second concurrency model to teach before any validated need | Library authors spell the pattern themselves (accepted; the example is the template) |
+| D-46 | C-callable exports | `export function` emits a C-ABI wrapper and `lagom build --library` packages the object, runtime, and generated header as a shared library; the bridge is `C number`/`C decimal`/`C string`, exports cannot fail or use ownership modes, and structures are refused | Struct export with a guessed layout; explicit calling-convention clauses now; callbacks | The function bridge covers the embedding story (the Lua/SQLite shape) and is testable with a real C harness; structure layout needs 18.3's alignment/packing rules, and convention/callback surface without a consumer would be unverified | Structures and explicit conventions wait; exported calls are not thread-safe because runtime values use non-atomic counts (documented in 17.3) |
 
 ---
 

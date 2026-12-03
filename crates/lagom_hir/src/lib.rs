@@ -108,6 +108,9 @@ pub struct HirFunction {
     pub params: Vec<(String, Type, Span)>,
     pub ret: Type,
     pub can_fail: bool,
+    /// 17.3: `export function` — the C-ABI entry point flag carried to the
+    /// native backend (the interpreter runs it like any other function).
+    pub exported: bool,
     /// False = inferred from the body's `gives back` (7.8's optional `returns`).
     pub ret_declared: bool,
     pub body: Vec<HirStmt>,
@@ -610,6 +613,7 @@ impl<'t> Lowerer<'t> {
             params: f.params.into_iter().map(|p| (p.name, p.ty, p.span)).collect(),
             ret: f.returns.unwrap_or(Type::Number),
             can_fail: f.can_fail,
+            exported: f.exported,
             ret_declared,
             body,
             span: f.span,

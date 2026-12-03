@@ -26,7 +26,7 @@ declarations & statements
   if  otherwise if  otherwise  repeat  times  using  while  for each  in
   stop  next  function  takes  called  returns  gives back  fail with
   can fail  attempt  and pass the problem on  if it fails  then  as
-  test  check that  use  for  structure  has
+  test  check that  use  for  structure  has  export
   class  can  construction  a new  myself
   unsafe  because  shared  guarded  within  owning  owned  borrowed
   extends  interface  does

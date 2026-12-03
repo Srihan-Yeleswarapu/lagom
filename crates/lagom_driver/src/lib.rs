@@ -29,7 +29,8 @@ pub use interp::{
     run_tests_interpreted, run_traced, run_traced_fe,
 };
 pub use native::{
-    build_native, build_native_target, compile_object, compile_object_target, link, link_target,
-    CompiledObject, NativeBuild,
+    build_library, build_library_target, build_native, build_native_target, c_header,
+    compile_object, compile_object_target, library_extension, link, link_target, CompiledObject,
+    LibraryArtifact, NativeBuild,
 };
 pub use repl::{Session, StepOutcome};

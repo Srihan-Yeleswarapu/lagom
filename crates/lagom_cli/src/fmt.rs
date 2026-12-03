@@ -232,6 +232,10 @@ fn format_body_without_receiver(out: &mut String, m: &FunctionDecl) {
 }
 
 fn format_function(out: &mut String, f: &FunctionDecl) {
+    // 17.3: `export` is part of the declaration, not a build flag.
+    if f.exported {
+        out.push_str("export ");
+    }
     out.push_str(&format!("function {}\n", f.name.display()));
     for p in &f.params {
         if matches!(p.ty, TypeExpr::Inferred) {

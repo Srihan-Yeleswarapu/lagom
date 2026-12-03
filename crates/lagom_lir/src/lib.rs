@@ -46,6 +46,45 @@ pub struct LirProgram {
     pub iface_dispatch: Vec<(String, Vec<(String, String)>)>,
     /// The function name invoked by the entry shim's `lagom_main`.
     pub entry: String,
+    /// 17.3: the C-ABI exports, in declaration order. Codegen emits one
+    /// wrapper each; `lagom build --library` writes the matching header.
+    pub exports: Vec<LirExport>,
+}
+
+/// 17.3: the C type an exported signature position carries. The bridge is
+/// deliberately small: C's integer, its double, and a NUL-terminated string.
+pub use lagom_ast::c_symbol;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportAbi {
+    /// `C number` - `int64_t` by value.
+    Number,
+    /// `C decimal` - `double` by value.
+    Decimal,
+    /// `C string` - `const char *` in, owned `char *` out.
+    Text,
+}
+
+impl ExportAbi {
+    /// The C spelling used in the generated header.
+    pub fn c_type(self, param: bool) -> &'static str {
+        match self {
+            ExportAbi::Number => "int64_t",
+            ExportAbi::Decimal => "double",
+            ExportAbi::Text if param => "const char *",
+            ExportAbi::Text => "char *",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LirExport {
+    /// The internal Lagom function the wrapper calls.
+    pub function: String,
+    /// The public C symbol (`lagom add` -> `lagom_add`).
+    pub symbol: String,
+    pub params: Vec<ExportAbi>,
+    pub ret: ExportAbi,
 }
 
 impl LirProgram {
@@ -337,6 +376,36 @@ pub fn lower(prog: &MirProgram, dev: bool) -> LirProgram {
     // statements (a library of functions, or tests only) has no script to
     // run — the native binary initializes the runtime and exits 0 (tests
     // stay on the interpreter per S-12).
+    // 17.3: exported functions become C wrappers. Sema has already refused
+    // anything outside the bridge types, so a missing ABI mapping here is a
+    // compiler bug. Fail loudly instead of silently emitting a header and a
+    // library that omit a symbol the program declared.
+    let exports: Vec<LirExport> = prog
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            lagom_mir::MirItem::Function(f) if f.exported => Some(LirExport {
+                function: f.name.clone(),
+                symbol: c_symbol(&f.name),
+                params: f
+                    .params
+                    .iter()
+                    .map(|id| {
+                        export_abi(&f.local(*id).ty)
+                            .expect("sema validates exported parameter types")
+                    })
+                    .collect(),
+                ret: export_abi(
+                    f.ret
+                        .as_ref()
+                        .expect("sema requires an exported function to declare returns"),
+                )
+                .expect("sema validates an exported return type"),
+            }),
+            _ => None,
+        })
+        .collect();
+
     let entry = prog
         .items
         .iter()
@@ -356,6 +425,17 @@ pub fn lower(prog: &MirProgram, dev: bool) -> LirProgram {
         deinits: prog.deinits.clone(),
         iface_dispatch: prog.iface_dispatch.clone(),
         entry,
+        exports,
+    }
+}
+
+/// 17.3: the C bridge's type mapping, shared by the wrapper and the header.
+fn export_abi(ty: &lagom_mir::Type) -> Option<ExportAbi> {
+    match ty {
+        lagom_mir::Type::CNumber => Some(ExportAbi::Number),
+        lagom_mir::Type::CDecimal => Some(ExportAbi::Decimal),
+        lagom_mir::Type::CString => Some(ExportAbi::Text),
+        _ => None,
     }
 }
 

@@ -69,6 +69,12 @@ pub fn cmd_run(rest: &[String]) -> CliResult {
                 .to_string(),
         ));
     }
+    if has_flag(rest, "--library") {
+        return Err(CliError::Message(
+            "`lagom run` runs a program; `--library` builds a C-callable shared library.\n\nUse `lagom build <file> --library [-o libname.<ext>]`."
+                .to_string(),
+        ));
+    }
     if has_flag(rest, "--trace") {
         return cmd_run_trace(rest);
     }
@@ -145,9 +151,16 @@ pub fn cmd_build(rest: &[String]) -> CliResult {
         })
         .transpose()?;
     let emit_object = has_flag(rest, "--emit-object");
+    let library = has_flag(rest, "--library");
+    if emit_object && library {
+        return Err(CliError::Message(
+            "`--emit-object` and `--library` are different outputs; choose one.\n\n`--emit-object` writes one unlinked object; `--library` packages the program, runtime, and header as a shared library."
+                .to_string(),
+        ));
+    }
 
-    // `-o out` wins; otherwise the binary (or object) lands next to the
-    // invocation dir.
+    // `-o out` wins; otherwise the binary, object, or library lands next to
+    // the invocation dir.
     let out: PathBuf = match rest.iter().position(|a| a == "-o") {
         Some(i) => rest
             .get(i + 1)
@@ -155,12 +168,34 @@ pub fn cmd_build(rest: &[String]) -> CliResult {
             .ok_or_else(|| CliError::Message("`-o` needs a path".to_string()))?,
         None => PathBuf::from(if emit_object {
             format!("{}.o", req.stem)
+        } else if library {
+            let ext = lagom_driver::library_extension(target.as_deref());
+            // Windows ships a bare `<name>.dll`; ELF/Mach-O use `lib<name>`.
+            let prefix = if ext == "dll" { "" } else { "lib" };
+            format!("{prefix}{}.{ext}", req.stem)
         } else if cfg!(windows) {
             format!("{}.exe", req.stem)
         } else {
             req.stem
         }),
     };
+
+    if library {
+        let artifact = lagom_driver::build_library_target(
+            &req.src,
+            &out,
+            req.dev,
+            !req.want_pdb,
+            target.as_deref(),
+        )
+        .map_err(|e| render_failure(&req.path, &req.src, &e))?;
+        match &target {
+            Some(triple) => println!("built {} ({triple} C library)", artifact.library.display()),
+            None => println!("built {} (C library)", artifact.library.display()),
+        }
+        println!("wrote {}", artifact.header.display());
+        return Ok(());
+    }
 
     if emit_object {
         let compiled = lagom_driver::compile_object_target(

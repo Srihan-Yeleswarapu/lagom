@@ -25,7 +25,7 @@
 //! invariant, enforced and tested here).
 
 use lagom_diagnostics::Span;
-use lagom_sema::Type;
+pub use lagom_sema::Type;
 
 // ---------------------------------------------------------------------------
 // Program structure
@@ -193,6 +193,9 @@ pub struct MirFunction {
     /// `None` = the function returns no value (script/test bodies).
     pub ret: Option<Type>,
     pub can_fail: bool,
+    /// 17.3: a C-ABI export; LIR turns these into wrappers with the C
+    /// signature and `lagom build --library` emits the header and artifact.
+    pub exported: bool,
     pub capabilities: Vec<Capability>,
     pub locals: Vec<Local>,
     pub blocks: Vec<Block>,
@@ -757,6 +760,7 @@ fn lower_function(
     fn_names: &std::collections::HashSet<String>,
 ) -> (MirFunction, Vec<(lagom_hir::HirExprKind, Vec<(String, Type)>)>) {
     let mut lx = FunctionLowerer::new_named(f.name.clone(), Some(f.ret.clone()), f.can_fail, is_entry, f.span, fn_names.clone());
+    lx.exported = f.exported;
     for (name, ty, span) in &f.params {
         let id = lx.new_local(name, ty.clone(), false, *span);
         lx.declare(name, id);
@@ -840,6 +844,8 @@ struct FunctionLowerer {
     name: String,
     ret: Option<Type>,
     can_fail: bool,
+    /// 17.3: whether this is an `export function` (see `MirFunction`).
+    exported: bool,
     is_entry: bool,
     span: Span,
     params: Vec<LocalId>,
@@ -911,6 +917,7 @@ impl FunctionLowerer {
             name,
             ret,
             can_fail,
+            exported: false,
             is_entry,
             span,
             params: Vec::new(),
@@ -1073,6 +1080,7 @@ impl FunctionLowerer {
             params: self.params,
             ret: self.ret,
             can_fail: self.can_fail,
+            exported: self.exported,
             capabilities,
             locals: self.locals,
             blocks: self.blocks,

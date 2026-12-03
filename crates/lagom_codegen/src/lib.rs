@@ -59,7 +59,8 @@ use cranelift_object::ObjectBuilder;
 use cranelift_object::ObjectModule;
 
 use lagom_lir::{
-    BlockId, FormatPart, LirFunction, LirInstr, LirOperand, LirProgram, LirTerm, SlotId, StrId,
+    BlockId, ExportAbi, FormatPart, LirExport, LirFunction, LirInstr, LirOperand, LirProgram,
+    LirTerm, SlotId, StrId,
 };
 
 // ---------------------------------------------------------------------------
@@ -157,6 +158,7 @@ pub fn compile(
         dev,
         source_len: source.len(),
         fn_ids: HashMap::new(),
+        export_ids: Vec::new(),
         rt,
         strings_blob: None,
         source_blob: None,
@@ -197,10 +199,30 @@ pub fn compile(
         bx.fn_ids.insert(f.name.clone(), id);
     }
 
+    // 17.3: one C-ABI wrapper per export. The wrapper's public name is
+    // supplied later by the library shim (`export_name`), which forwards to
+    // this symbol; keeping the wrapper's own name internal avoids colliding
+    // with the Rust shim's definition.
+    for (i, ex) in lir.exports.iter().enumerate() {
+        let sig = export_signature(call_conv, ex);
+        let symbol = format!("lagom_c_export_{i}");
+        let id = bx
+            .module
+            .declare_function(&symbol, Linkage::Export, &sig)
+            .map_err(|e| e.to_string())?;
+        bx.export_ids.push(id);
+    }
+
     for f in &lir.functions {
         bx.define_function(f)?;
     }
-    bx.define_lagom_main()?;
+    // The one-time registration body must exist before the wrappers: each
+    // export runs it through `rt_init_once` before touching the function.
+    let init_id = bx.define_library_init()?;
+    for (i, ex) in lir.exports.iter().enumerate() {
+        bx.define_export(i, ex, init_id)?;
+    }
+    bx.define_lagom_main(init_id)?;
 
     let product = bx.module.finish();
 
@@ -220,6 +242,24 @@ fn mangle_symbol(name: &str) -> String {
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
         .collect();
     format!("lagom_fn_{safe}")
+}
+
+/// 17.3: the C signature of an exported wrapper. The machine types are C's
+/// own: `int64_t`/`char *` are i64, `double` is f64.
+fn export_machine_type(abi: ExportAbi) -> cranelift::codegen::ir::Type {
+    match abi {
+        ExportAbi::Decimal => F64,
+        ExportAbi::Number | ExportAbi::Text => I64,
+    }
+}
+
+fn export_signature(call_conv: CallConv, ex: &LirExport) -> Signature {
+    let mut sig = Signature::new(call_conv);
+    for p in &ex.params {
+        sig.params.push(AbiParam::new(export_machine_type(*p)));
+    }
+    sig.returns.push(AbiParam::new(export_machine_type(ex.ret)));
+    sig
 }
 
 fn user_signature(call_conv: CallConv, params: usize) -> Signature {
@@ -246,6 +286,8 @@ struct RtFns {
     const_text: FuncId,
     cstring_from_text: FuncId,
     cstring_free: FuncId,
+    /// 17.3: consume a text result and hand C an owned NUL-terminated copy.
+    export_cstring: FuncId,
     text_from_cstring: FuncId,
     binop: FuncId,
     unop: FuncId,
@@ -279,6 +321,7 @@ struct RtFns {
     take_fail: FuncId,
     panic_from_fail: FuncId,
     set_dev: FuncId,
+    init_once: FuncId,
     register_struct: FuncId,
     register_lambda: FuncId,
     register_deinit: FuncId,
@@ -334,6 +377,7 @@ impl RtFns {
             // 17.2: native C-string marshalling (text is a boxed Rc<String>).
             cstring_from_text: imp(module, "rt_cstring_from_text", 1, 1),
             cstring_free: imp(module, "rt_cstring_free", 1, 0),
+            export_cstring: imp(module, "rt_export_cstring", 1, 1),
             text_from_cstring: imp(module, "rt_text_from_cstring", 2, 1),
             binop: imp(module, "rt_binop", 7, 1),
             unop: imp(module, "rt_unop", 5, 1),
@@ -367,6 +411,7 @@ impl RtFns {
             take_fail: imp(module, "rt_take_fail", 1, 1),
             panic_from_fail: imp(module, "rt_panic_from_fail", 1, 0),
             set_dev: imp(module, "rt_set_dev", 1, 0),
+            init_once: imp(module, "rt_init_once", 1, 0),
             register_struct: imp(module, "rt_register_struct", 4, 0),
             register_lambda: imp(module, "rt_register_lambda", 3, 0),
             // 10.4: the class→finalizer hook (function address + class name).
@@ -417,6 +462,8 @@ struct Backend<'a> {
     dev: bool,
     source_len: usize,
     fn_ids: HashMap<String, FuncId>,
+    /// One wrapper FuncId per `lir.exports` entry, in declaration order.
+    export_ids: Vec<FuncId>,
     rt: RtFns,
     strings_blob: Option<DataId>,
     source_blob: Option<DataId>,
@@ -591,22 +638,141 @@ impl<'a> Backend<'a> {
             })
     }
 
-    /// The program entry the runtime shim calls: init, then the user script.
-    /// A library (no script body) still initializes the runtime and exits 0.
-    fn define_lagom_main(&mut self) -> Result<(), String> {
-        let entry = self.lir.entry.clone();
-        let entry_fn = self.fn_ids.get(&entry).copied();
-        let source_len = self.source_len;
+    /// 17.3: emit the C-ABI wrapper for one `export function`. It runs the
+    /// one-time registration body (a C host never calls `lagom_main`),
+    /// converts C scalars into the internal `(tag, payload)` ABI, calls the
+    /// ordinary Lagom function, and converts the result back. The wrapper is
+    /// the only place the two ABIs meet, so an exported call cannot change
+    /// the semantics of the function's Lagom callers.
+    fn define_export(
+        &mut self,
+        index: usize,
+        ex: &LirExport,
+        init: FuncId,
+    ) -> Result<(), String> {
+        let id = self.export_ids[index];
+        let sig = export_signature(self.call_conv, ex);
+        let symbol = format!("lagom_c_export_{index}");
+        let mut func = Function::with_name_signature(
+            UserFuncName::testcase(Box::leak(symbol.into_boxed_str())),
+            sig,
+        );
+        let mut fbx = FunctionBuilderContext::new();
+        let mut fb = FunctionBuilder::new(&mut func, &mut fbx);
 
-        let mut sig = Signature::new(self.call_conv);
-        sig.returns = vec![AbiParam::new(I64)];
-        let main_id = self
+        let block = fb.create_block();
+        let mut params = Vec::with_capacity(ex.params.len());
+        for abi in &ex.params {
+            params.push(fb.append_block_param(block, export_machine_type(*abi)));
+        }
+        fb.switch_to_block(block);
+
+        // The C host may call any export first, so this is the initialization
+        // point: `rt_init_once` makes the registration body idempotent and
+        // thread-safe across the first calls.
+        let init_ref = self.module.declare_func_in_func(init, fb.func);
+        let init_addr = fb.ins().func_addr(I64, init_ref);
+        self.rt_call(&mut fb, self.rt.init_once, &[init_addr]);
+
+        // Scratch for the internal call's (tag, payload, failed) triple and
+        // for the C-string-to-text conversion, which writes through the same
+        // 16-byte prefix.
+        let out_slot = fb.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            24,
+            3,
+        ));
+        let out = fb.ins().stack_addr(I64, out_slot, 0);
+        let mut args = Vec::with_capacity(1 + ex.params.len() * 2);
+        args.push(out);
+        for (abi, value) in ex.params.iter().zip(params) {
+            match abi {
+                ExportAbi::Number => {
+                    args.push(fb.ins().iconst(I64, 0)); // TAG_NUMBER
+                    args.push(value);
+                }
+                ExportAbi::Decimal => {
+                    args.push(fb.ins().iconst(I64, 1)); // TAG_DECIMAL
+                    args.push(fb.ins().bitcast(I64, MemFlags::new(), value));
+                }
+                ExportAbi::Text => {
+                    let fref = self
+                        .module
+                        .declare_func_in_func(self.rt.text_from_cstring, fb.func);
+                    fb.ins().call(fref, &[out, value]);
+                    args.push(fb.ins().stack_load(I64, out_slot, 0));
+                    args.push(fb.ins().stack_load(I64, out_slot, 8));
+                }
+            }
+        }
+
+        let callee = self
+            .fn_ids
+            .get(&ex.function)
+            .copied()
+            .ok_or_else(|| format!("export `{}` has no compiled function", ex.function))?;
+        let fref = self.module.declare_func_in_func(callee, fb.func);
+        fb.ins().call(fref, &args);
+
+        // Sema refuses `can fail` on exports, so a failed flag here is a
+        // compiler bug; trap rather than return a value that never existed.
+        let failed = fb.ins().stack_load(I64, out_slot, 16);
+        fb.ins().trapnz(failed, TrapCode::unwrap_user(3));
+
+        match ex.ret {
+            ExportAbi::Number => {
+                let value = fb.ins().stack_load(I64, out_slot, 8);
+                fb.ins().return_(&[value]);
+            }
+            ExportAbi::Decimal => {
+                let bits = fb.ins().stack_load(I64, out_slot, 8);
+                let value = fb.ins().bitcast(F64, MemFlags::new(), bits);
+                fb.ins().return_(&[value]);
+            }
+            ExportAbi::Text => {
+                let payload = fb.ins().stack_load(I64, out_slot, 8);
+                let fref = self
+                    .module
+                    .declare_func_in_func(self.rt.export_cstring, fb.func);
+                let call = fb.ins().call(fref, &[payload]);
+                let ptr = fb.inst_results(call)[0];
+                fb.ins().return_(&[ptr]);
+            }
+        }
+
+        fb.seal_all_blocks();
+        fb.finalize();
+        let foi: cranelift::codegen::settings::FlagsOrIsa = verify_flags().into();
+        if let Err(errors) = cranelift::codegen::verify_function(&mut func, foi) {
+            return Err(format!(
+                "Cranelift verifier rejected the export wrapper for `{}`: {}",
+                ex.function,
+                errors.0.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; ")
+            ));
+        }
+        let mut ctx = Context::new();
+        ctx.func = func;
+        self.module
+            .define_function(id, &mut ctx)
+            .map_err(|e| e.to_string())
+    }
+
+    /// 17.3: the one-time registration body shared by `lagom_main` and every
+    /// exported wrapper. It hands the build mode and source to the runtime,
+    /// registers structures, closures, finalizers, and interface tables, and
+    /// is run exactly once per process through `rt_init_once`. Keeping it
+    /// here (rather than inline in `lagom_main`) is what makes a C host that
+    /// never calls `lagom_main` see the same runtime as a Lagom executable.
+    fn define_library_init(&mut self) -> Result<FuncId, String> {
+        let source_len = self.source_len;
+        let sig = Signature::new(self.call_conv);
+        let init_id = self
             .module
-            .declare_function("lagom_main", Linkage::Export, &sig)
+            .declare_function("lagom_library_init", Linkage::Local, &sig)
             .map_err(|e| e.to_string())?;
 
         let mut func =
-            Function::with_name_signature(UserFuncName::testcase("lagom_main"), sig);
+            Function::with_name_signature(UserFuncName::testcase("lagom_library_init"), sig);
         let mut fbx = FunctionBuilderContext::new();
         let mut fb = FunctionBuilder::new(&mut func, &mut fbx);
 
@@ -732,6 +898,44 @@ impl<'a> Backend<'a> {
             let len = fb.ins().iconst(I64, source_len as i64);
             self.rt_call(&mut fb, self.rt.lom_set_source, &[ptr, len]);
         }
+
+        fb.ins().return_(&[]);
+
+        fb.seal_all_blocks();
+        fb.finalize();
+        let mut ctx = Context::new();
+        ctx.func = func;
+        self.module
+            .define_function(init_id, &mut ctx)
+            .map_err(|e| format!("emitting `lagom_library_init`: {e}"))?;
+        Ok(init_id)
+    }
+
+    /// The program entry the runtime shim calls: one-time init, then the user
+    /// script. A library (no script body) still initializes and exits 0.
+    fn define_lagom_main(&mut self, init: FuncId) -> Result<(), String> {
+        let entry = self.lir.entry.clone();
+        let entry_fn = self.fn_ids.get(&entry).copied();
+
+        let mut sig = Signature::new(self.call_conv);
+        sig.returns = vec![AbiParam::new(I64)];
+        let main_id = self
+            .module
+            .declare_function("lagom_main", Linkage::Export, &sig)
+            .map_err(|e| e.to_string())?;
+
+        let mut func =
+            Function::with_name_signature(UserFuncName::testcase("lagom_main"), sig);
+        let mut fbx = FunctionBuilderContext::new();
+        let mut fb = FunctionBuilder::new(&mut func, &mut fbx);
+        let block = fb.create_block();
+        fb.switch_to_block(block);
+
+        // Same owner as the export wrappers; a program with a script and an
+        // export initializes once, whichever entry point runs first.
+        let init_ref = self.module.declare_func_in_func(init, fb.func);
+        let init_addr = fb.ins().func_addr(I64, init_ref);
+        self.rt_call(&mut fb, self.rt.init_once, &[init_addr]);
 
         // Call the entry with no arguments (absent in a library); the return
         // is the failed flag read from the out area (16 bytes in: the

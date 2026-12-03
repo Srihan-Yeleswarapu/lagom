@@ -136,6 +136,9 @@ pub struct CheckedFunction {
     pub params: Vec<CheckedParam>,
     pub returns: Option<Type>,
     pub can_fail: bool,
+    /// 17.3: an `export function` — emitted with a C ABI and a public C
+    /// symbol. Its signature is restricted to the C bridge's types.
+    pub exported: bool,
     pub body: Vec<CheckedStmt>,
     pub span: Span,
 }
@@ -448,7 +451,12 @@ impl Type {
     }
 
     fn is_numeric(&self) -> bool {
-        matches!(self, Type::Number | Type::Decimal | Type::NumericLit)
+        // 17.2: a C scalar is the number/decimal it carries, so it orders and
+        // compares like one; `unify_numeric` maps it to the safe type.
+        matches!(
+            self,
+            Type::Number | Type::Decimal | Type::NumericLit | Type::CNumber | Type::CDecimal
+        )
     }
 }
 
@@ -643,6 +651,10 @@ pub struct Checker<'a> {
     /// a *function value* use to its declaration through this, so
     /// `make f equal to area` jumps to `area` and rename finds its uses.
     function_spans: HashMap<String, Span>,
+    /// 17.3: exported C symbol -> the declaration that claimed it. Two
+    /// distinct Lagom names can mangle alike (`a b` and `a_b`), and a C
+    /// symbol must name exactly one function.
+    exported_symbols: HashMap<String, Span>,
     /// Checked block-lambda bodies (11.1), keyed by the lambda's span — the
     /// side table HIR reads to lower the block form into its synthetic
     /// function (§11.1: Lagom's lambda is a full function).
@@ -704,6 +716,7 @@ pub fn check(program: &Program, src: &str) -> CheckedProgram {
         lambda_bodies: HashMap::new(),
         resolved_uses: HashMap::new(),
         function_spans: HashMap::new(),
+        exported_symbols: HashMap::new(),
         diags: Diagnostics::new(),
     };
     cx.install_builtins();
@@ -1534,6 +1547,9 @@ impl<'a> Checker<'a> {
             ));
             return;
         }
+        if f.exported {
+            self.validate_export_signature(f, &params);
+        }
         self.functions.insert(
             name.clone(),
             Callable {
@@ -2334,8 +2350,129 @@ impl<'a> Checker<'a> {
             params,
             returns: ret,
             can_fail: f.can_fail,
+            exported: f.exported,
             body,
             span: f.span,
+        }
+    }
+
+    /// 17.3: an exported function's signature must be expressible in the C
+    /// bridge this build ships. The rules are checked once, at declaration
+    /// time, so a C caller never sees a symbol the compiler guessed at.
+    fn validate_export_signature(&mut self, f: &ast::FunctionDecl, params: &[Type]) {
+        let name = f.name.display();
+        if f.can_fail {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0415",
+                    "An exported function cannot fail.",
+                    f.span,
+                )
+                .with_explanation(
+                    "A C caller has no way to receive a Lagom failure value: C sees one return value and no error channel. Handle the failure inside the exported function (return a sentinel or a status number) and let an ordinary Lagom wrapper declare `can fail`.",
+                )
+                .with_fix("remove `can fail` and return a status the C caller can inspect"),
+            );
+        }
+        if f.returns.is_none() {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0417",
+                    "An exported function must say `returns`.",
+                    f.span,
+                )
+                .with_explanation(
+                    "The generated C header needs the exact C return type. There is no `void` spelling in this build, so name the value the function hands back.",
+                )
+                .with_fix("returns a C number"),
+            );
+        }
+        for (p, ty) in f.params.iter().zip(params) {
+            if p.mode != ast::ParamMode::None {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0416",
+                        "An exported parameter cannot be owned or borrowed.",
+                        p.span,
+                    )
+                    .with_explanation(
+                        "Ownership modes are Lagom's internal transfer discipline (9.6); a C caller passes plain values and cannot participate in it.",
+                    )
+                    .with_fix("pass the value by copying (remove the mode word)"),
+                );
+            }
+            if !matches!(ty, Type::CNumber | Type::CDecimal | Type::CString) {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0416",
+                        format!(
+                            "`{}` cannot cross the C boundary as a parameter.",
+                            ty.display()
+                        ),
+                        p.span,
+                    )
+                    .with_explanation(
+                        "The exported interface carries C's scalar and string types: `C number` (int64_t), `C decimal` (double), and `C string` (const char *). Lists, maps, options, structures, and classes have no agreed C layout.",
+                    )
+                    .with_fix("takes a C number called n"),
+                );
+            }
+        }
+        if let Some(ret) = &f.returns {
+            let ty: Type = ret.into();
+            let ty = self.user_type(ty);
+            if !matches!(ty, Type::CNumber | Type::CDecimal | Type::CString) {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0416",
+                        format!("`{}` cannot cross the C boundary as a return value.", ty.display()),
+                        f.span,
+                    )
+                    .with_explanation(
+                        "The exported interface carries C's scalar and string types: `C number` (int64_t), `C decimal` (double), and `C string` (char * owned by the caller). Lists, maps, options, structures, and classes have no agreed C layout.",
+                    )
+                    .with_fix("returns a C string"),
+                );
+            }
+        }
+        let symbol = lagom_ast::c_symbol(&name);
+        if let Some(reason) = reserved_c_symbol(&symbol) {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0418",
+                    format!("`{symbol}` is reserved for the generated library surface."),
+                    f.name.span,
+                )
+                .with_explanation(format!(
+                    "{reason}. The compiler emits it into every library build, so an export with that symbol would collide with (or override) generated code instead of naming a new C entry point."
+                ))
+                .with_fix("choose another exported name"),
+            );
+        } else if symbol.starts_with('_') || c_keyword(&symbol) {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0420",
+                    format!("`{symbol}` is not usable as a C function name."),
+                    f.name.span,
+                )
+                .with_explanation(
+                    "The generated header must parse as C and C++. A name beginning with an underscore is reserved to the C implementation, and a language keyword cannot name a function.",
+                )
+                .with_fix("rename the exported function (a `lagom_` prefix works)"),
+            );
+        } else if let Some(previous) = self.exported_symbols.insert(symbol.clone(), f.name.span) {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0419",
+                    format!("Two exported functions would both become the C symbol `{symbol}`."),
+                    f.name.span,
+                )
+                .with_explanation(
+                    "An exported name is its words joined by underscores, so `a b` and `a_b` name the same C function. A C symbol must identify exactly one function.",
+                )
+                .with_note(format!("the other declaration is at byte {}", previous.start))
+                .with_fix("rename one of the exported functions"),
+            );
         }
     }
 
@@ -2358,6 +2495,7 @@ impl<'a> Checker<'a> {
             params: Vec::new(),
             returns: None,
             can_fail: false,
+            exported: false,
             body,
             span: t.span,
         }
@@ -6182,7 +6320,11 @@ impl<'a> Checker<'a> {
                                 .push(self.bad_arity(&callee, 1, n, call.callee.span));
                         } else {
                             match &checked[0].ty {
-                                Type::List(_) | Type::Map(_, _) | Type::Text | Type::Error => {}
+                                Type::List(_)
+                                | Type::Map(_, _)
+                                | Type::Text
+                                | Type::CString
+                                | Type::Error => {}
                                 other => {
                                     self.diags.push(
                                         Diagnostic::error(
@@ -7469,13 +7611,20 @@ impl<'a> Checker<'a> {
         // teaching form for that (7.7).
         let lt = self.check_expr(left, None);
         let rt = self.check_expr(right, expected);
-        if op == BinOp::Add && matches!(lt.ty, Type::Text) && matches!(rt.ty, Type::Text) {
+        // 17.2/17.3: a C boundary type is the value it describes inside
+        // Lagom code. Arithmetic on `C number`/`C decimal` therefore computes
+        // the ordinary safe type, so an exported function can add its
+        // parameters (17.3's own example) and pass results to helpers that
+        // take `number`/`decimal`.
+        let lty = c_underlying(&lt.ty);
+        let rty = c_underlying(&rt.ty);
+        if op == BinOp::Add && matches!(lty, Type::Text) && matches!(rty, Type::Text) {
             return TypedExpr {
                 expr: e_binary(op, &lt.expr, &rt.expr, span),
                 ty: Type::Text,
             };
         }
-        if !lt.ty.is_numeric() && !matches!(lt.ty, Type::Error) {
+        if !lty.is_numeric() && !matches!(lt.ty, Type::Error) {
             self.diags.push(
                 Diagnostic::error(
                     "E0357",
@@ -7488,7 +7637,7 @@ impl<'a> Checker<'a> {
                 .with_explanation(format!("`{}` works on numbers and decimals.", op_word(op))),
             );
         }
-        if !rt.ty.is_numeric() && !matches!(rt.ty, Type::Error) {
+        if !rty.is_numeric() && !matches!(rt.ty, Type::Error) {
             self.diags.push(
                 Diagnostic::error(
                     "E0357",
@@ -7507,12 +7656,12 @@ impl<'a> Checker<'a> {
                 let l = if matches!(lt.ty, Type::Error) {
                     Type::Number
                 } else {
-                    lt.ty.clone()
+                    lty
                 };
                 let r = if matches!(rt.ty, Type::Error) {
                     Type::Number
                 } else {
-                    rt.ty.clone()
+                    rty
                 };
                 unify_numeric(&l, &r).unwrap_or(Type::Error)
             }
@@ -7554,7 +7703,12 @@ impl<'a> Checker<'a> {
         if matches!(t.ty, Type::Error) || matches!(want, Type::Error) {
             return;
         }
-        let ok = numeric_or_same(want, &t.ty);
+        // 17.2: a C boundary value satisfies a builtin expecting the value
+        // it describes (`uppercase` takes a `C string` as text, `size of` a
+        // `C number` as a number). The underlying kind is what the builtin
+        // actually operates on.
+        let ok = numeric_or_same(want, &t.ty)
+            || (is_c_boundary(&t.ty) && numeric_or_same(want, &c_underlying(&t.ty)));
         if !ok {
             self.diags.push(Diagnostic::error(
                 "E0359",
@@ -7597,6 +7751,12 @@ impl<'a> Checker<'a> {
             // literals and the corresponding safe value (the declaration
             // says C's type; the call passes the value it describes).
             (Type::CNumber, Type::Number) | (Type::CNumber, Type::NumericLit) => true,
+            // 17.2: the bridge cuts both ways - a C-typed value is its
+            // underlying value inside Lagom code, so a `C number` argument
+            // can feed a `number` parameter (17.3's exported helper call).
+            (Type::Number, Type::CNumber) => true,
+            (Type::Decimal, Type::CDecimal) => true,
+            (Type::Text, Type::CString) => true,
             (Type::CDecimal, Type::Decimal)
             | (Type::CDecimal, Type::Number)
             | (Type::CDecimal, Type::NumericLit) => true,
@@ -7869,8 +8029,12 @@ fn body_gives_back(block: &ast::Block) -> bool {
 fn stmt_gives_back(s: &ast::Stmt) -> bool {
     match s {
         ast::Stmt::GiveBack { .. } | ast::Stmt::FailWith { .. } => true,
-        // A region is a lexical wrapper: it returns when its body does.
-        ast::Stmt::Within { body, .. } => body_gives_back(body),
+        // Lexical wrappers: a region or an `unsafe` block returns when its
+        // body does. `unsafe because …` is how an exported function wraps a
+        // call out to C (17.2/17.3), so the wrapper's `gives back` must count.
+        ast::Stmt::Within { body, .. } | ast::Stmt::Unsafe { body, .. } => {
+            body_gives_back(body)
+        }
         // `attempt … if it fails then <block> otherwise <block>` (and the
         // `as name` tail) covers every path when both sides do: the failure
         // path and the success path are exhaustive by construction (13.1),
@@ -7931,9 +8095,74 @@ fn op_word(op: BinOp) -> &'static str {
     }
 }
 
+/// 17.2: the safe type underlying a C boundary type. C's integer is a
+/// number, its double a decimal, and its string a text; operations produce
+/// the ordinary type, while declarations may keep the C spelling.
+fn c_underlying(t: &Type) -> Type {
+    match t {
+        Type::CNumber => Type::Number,
+        Type::CDecimal => Type::Decimal,
+        Type::CString => Type::Text,
+        other => other.clone(),
+    }
+}
+
+fn is_c_boundary(t: &Type) -> bool {
+    matches!(t, Type::CNumber | Type::CDecimal | Type::CString)
+}
+
+/// C symbols the compiler and runtime already own in every library build.
+/// A source-level export may not claim one: a prefix match can silently
+/// override generated code (an export named `rt init once` replaced the
+/// runtime's own init and crashed the host), and the exact names collide with
+/// the entry, init, shim, and string-release symbols.
+fn reserved_c_symbol(symbol: &str) -> Option<&'static str> {
+    match symbol {
+        "lagom_free_string" => {
+            Some("It is the string-release function every generated header declares")
+        }
+        "lagom_main" => Some("It is the generated program entry"),
+        "lagom_library_init" => Some("It is the generated one-time registration body"),
+        _ if symbol.starts_with("lagom_c_export_") => {
+            Some("It is the generated C wrapper name for an export")
+        }
+        _ if symbol.starts_with("rt_") => Some("It is the Lagom runtime's C-function prefix"),
+        _ => None,
+    }
+}
+
+/// C and C++ keywords (the generated header must parse as both). Names
+/// beginning with `_` are reserved to the C implementation, so exported
+/// symbols may not start with one either.
+fn c_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "alignas" | "alignof" | "asm" | "auto" | "bool" | "break" | "case" | "catch"
+            | "char" | "char8_t" | "char16_t" | "char32_t" | "class" | "co_await"
+            | "co_return" | "co_yield" | "concept" | "const" | "constexpr" | "consteval"
+            | "constinit" | "const_cast" | "continue" | "decltype" | "default" | "delete"
+            | "do" | "double" | "dynamic_cast" | "else" | "enum" | "explicit" | "export"
+            | "extern" | "false" | "final" | "float" | "for" | "friend" | "goto" | "if"
+            | "import" | "inline" | "int" | "long" | "module" | "mutable" | "namespace"
+            | "new" | "noexcept" | "nullptr" | "operator" | "override" | "private"
+            | "protected" | "public" | "register" | "reinterpret_cast" | "requires"
+            | "restrict" | "return" | "short" | "signed" | "sizeof" | "static"
+            | "static_assert" | "static_cast" | "struct" | "switch" | "template" | "this"
+            | "thread_local" | "throw" | "true" | "try" | "typedef" | "typeid" | "typename"
+            | "union" | "unsigned" | "using" | "virtual" | "void" | "volatile"
+            | "wchar_t" | "while"
+    )
+}
+
 /// Numeric unification (S-3): number+decimal → decimal; equal types stay;
 /// NumericLit bends either way (R-15).
 fn unify_numeric(a: &Type, b: &Type) -> Option<Type> {
+    // 17.2/17.3: the bridge type is the value it describes inside Lagom, so
+    // `C number` unifies with `number`, `C decimal` with `decimal`, and
+    // `C string` with `text`. Declarations keep the C spelling; operations
+    // and comparisons answer the ordinary type.
+    let (a, b) = (c_underlying(a), c_underlying(b));
+    let (a, b) = (&a, &b);
     match (a, b) {
         (Type::Error, _) | (_, Type::Error) => Some(Type::Error),
         (Type::Number, Type::Number) => Some(Type::Number),

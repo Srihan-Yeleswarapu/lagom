@@ -278,6 +278,24 @@ pub extern "C" fn rt_set_dev(flag: i64) {
     DEV.with(|d| *d.borrow_mut() = flag != 0);
 }
 
+/// 17.3: run a generated library-initialization body exactly once, whichever
+/// entry point reaches it first (`lagom_main` or an exported C wrapper) and
+/// from whichever thread. Without this, a C host that never calls
+/// `lagom_main` would have no structure, closure, finalizer, or interface
+/// tables registered.
+///
+/// # Safety
+/// `init` must be the address of a no-argument function that remains valid
+/// for the life of the process — generated code's `lagom_library_init`.
+#[no_mangle]
+pub unsafe extern "C" fn rt_init_once(init: i64) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let f: extern "C" fn() = std::mem::transmute(init);
+        f();
+    });
+}
+
 fn dev() -> bool {
     DEV.with(|d| *d.borrow())
 }
@@ -521,20 +539,42 @@ pub unsafe extern "C" fn rt_cstring_free(ptr: i64) {
 }
 
 /// 17.2: a C string result as Lagom text (copied; the C library keeps its
-/// storage). A null result is a runtime failure — there is no text to make.
+/// storage). A null result is a runtime failure — there is no text to make —
+/// and so is a byte sequence that is not UTF-8: text is UTF-8 by definition,
+/// so silently replacing bytes would hand Lagom a different string than C
+/// returned.
 /// # Safety
-/// `out` must point at 16 writable bytes; `ptr` must be null or NUL-terminated.
+/// `out` must point at 16 writable bytes; `ptr` must be null or NUL-terminated
+/// and valid UTF-8.
 #[no_mangle]
 pub unsafe extern "C" fn rt_text_from_cstring(out: *mut i64, ptr: i64) -> i64 {
     if ptr == 0 {
         rt_panic("a C function returned a null string.");
     }
-    let s = CStr::from_ptr(ptr as *const c_char)
-        .to_string_lossy()
-        .into_owned();
+    let s = match CStr::from_ptr(ptr as *const c_char).to_str() {
+        Ok(s) => s.to_owned(),
+        Err(_) => rt_panic("a C function returned a string that is not valid UTF-8."),
+    };
     *out = Value::TAG_TEXT;
     *out.add(1) = box_value(Value::Text(Rc::new(s)));
     0
+}
+
+/// 17.3: an exported function's text result, handed to C as an owned
+/// NUL-terminated copy. The runtime consumes the returned value box (C now
+/// owns a copy); `lagom_free_string` on the caller's side releases it.
+/// # Safety
+/// `pay` must be a live value-box pointer returned by an exported function.
+#[no_mangle]
+pub unsafe extern "C" fn rt_export_cstring(pay: i64) -> i64 {
+    let value = Box::from_raw(pay as *mut Value);
+    let Value::Text(s) = *value else {
+        rt_panic("internal: an exported text result was not text.")
+    };
+    match CString::new(s.as_bytes()) {
+        Ok(c) => c.into_raw() as i64,
+        Err(_) => rt_panic("an exported text result contains a NUL byte."),
+    }
 }
 
 /// `op` is the `MirBinOp` discriminant; `line` feeds the trap messages.
