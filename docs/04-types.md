@@ -26,7 +26,7 @@
 ## Open questions
 
 - Variance defaults for `a map from K to V` in student code — propose: invariant, with diagnostics that explain why in student words; decide at M2.
-- Do interfaces support associated types (`does container of some type`)? Propose: defer to M3; the generics doc owns the design; links to trait-object soundness rules.
+- ~~Do interfaces support associated types (`does container of some type`)?~~ — **Resolved (2026-12, M3): not in v0.1.** An interface is a named set of method requirements with optional default bodies; neither an interface type-parameter list nor an implementer-supplied associated type is parsed. Parameterization comes from constrained generics at the use site, which the validated programs already need, so associated types wait for the richer-generics design instead of being implied by it.
 - Numeric conversion ladder — **resolved:** implicit `number→decimal` only; parsing is `can fail` API (`number from text`, D-39); no `as`-conversion syntax (doc 02/03 own the tables).
 - ~~Error-kind hierarchies for `can fail a file problem`-style declarations~~ — **Resolved (2026-12, M3):** no hierarchy in v0.1. `can fail` is untyped (the parser accepts no trailing error type), `fail with` carries a value, and `attempt … as problem` binds it; typed error kinds arrive with the rich-error-type design, not before. The decision is shared with [doc 03](03-semantics.md#open-questions) and recorded as D-42.
 

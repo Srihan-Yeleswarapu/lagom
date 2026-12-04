@@ -41,7 +41,7 @@ Rationale for the last-statement rule: the teaching docs' natural example is `ma
 
 - Default verbosity mode for *existing* projects as users mature — auto-escalation heuristic or explicit setting? (Propose: explicit; decide at M1 with user data.)
 - ~~Does the debugger's teaching pane ship at M2 (with basic DAP) or M3? (Propose: M3; decide at M2 planning.)~~ **Decided (2026-10, M2 planning): M3.** The M2 gate did not name the debugger — its three criteria (HTTP project, differential testing, packaged library) are met without it — and the honest cost is large: the teaching pane needs the per-step change summaries, breakpoint/stepping semantics over tasks and channels ([doc 06](06-concurrency.md)), and a DAP server whose stepping can be differential-tested exactly like the backends. Landing a half-paned basic DAP inside M2 would be an editor artifact nobody validated with students (D-28's rule). M3's tooling scope owns the full design.
-- Playground hosting governance (cost, privacy for student code) — decide before public playground launch (M3–M4).
+- Playground hosting governance (cost, privacy for student code) — decide before public playground launch (M4; the hosted playground is an M4 ship).
 
 ## M3 debugger implementation record (2026-11)
 

@@ -1387,7 +1387,7 @@ GUI toolkits (package: a Lagom-native toolkit is an ecosystem flagship project),
 
 ### 20.3 Registry security — see 28.4
 
-Signed publishes, content-addressed tarballs, audit `lagom audit` against advisory feeds, mandatory 2FA at M3, organizational private registries (token-authenticated, same protocol).
+Signed publishes, content-addressed tarballs, audit `lagom audit` against advisory feeds, mandatory 2FA before any hosted registry launch, organizational private registries (token-authenticated, same protocol).
 
 ---
 
@@ -1472,7 +1472,8 @@ GCC's runtime, plugin-ABI instability, and C++ codebase make it the wrong substr
 | 1 | x86-64 Linux | M0 |
 | 1 | x86-64 macOS (aarch64 too) | M0–M1 |
 | 1 | x86-64 + ARM64 Windows | M1–M2 |
-| 2 | WebAssembly (via Cranelift) | M2–M3 |
+| 2 | WebAssembly in the browser (interpreter) | M2 |
+| 2 | WebAssembly backend (Cranelift) | M5+ (investigate) |
 | 2 | ARM64 Linux | M2 |
 | 3 | RISC-V 64 | M4+ |
 | 3 | 32-bit ARM / embedded | M5+ |
@@ -1732,9 +1733,9 @@ Tracked in doc 10-roadmap.md with decision dates; summarized here:
 4. **Tail-call contract:** best-effort TCO (M0) vs `recursive` keyword guarantee? (M2)
 5. ~~`export` module re-export semantics for packages (M3, ecosystem-driven)~~ — **Resolved (2026-12, M3): the `export` keyword is the C-ABI declaration (17.3), not a module re-export form.** Packages expose their `use` surface; a dedicated re-export clause has no validated ecosystem case and would need a different keyword. It stays unshipped rather than implied by the C-ABI keyword.
 6. **Trademark/legal screening** for the name Lagom before 1.0 (M4).
-7. **String type at the expert layer:** is `text` an ARC'd immutable, or does the owning tier get a byte-buffer string? (M3–M4, memory-model spec doc 05)
+7. ~~**String type at the expert layer:** is `text` an ARC'd immutable, or does the owning tier get a byte-buffer string?~~ — **Resolved (2026-12, M3): one ARC'd immutable `text` at every tier in v0.1.** The owning tier changes transfer annotations and refcount traffic, not the string representation (§8.1); a byte-buffer/arena string is deferred to the M4 allocator/arena work (doc 05).
 8. **Integer overflow in release:** trap, wrap, or UB-with-poison? Debug is checked either way; release default is the question. **Recommendation (D-35):** trap in release too, with explicit wrapping ops at the expert layer — decide with the M1 benchmark datum (doc 03-semantics).
-9. **Package registry governance** (foundation vs single steward) before public launch (M3).
+9. **Package registry governance** (foundation vs single steward) before any hosted registry launch — not an M3 ship; M3 shipped the local transport only (doc 10).
 10. **Windows ARM64 stdlib scope** at M2 (syscall layer breadth).
 11. **Derived capabilities menu** (`can be compared automatically` etc.): exact set at M2 (16.3).
 12. **Whether `match` on `decimal` equality is allowed** (floating-point equality teaching hazard) — currently rejected; revisit if numerics users object. (M2)
