@@ -15,7 +15,7 @@
 8. **Exhaustiveness and patterns** — the pattern grammar and type-checking rules; exhaustiveness algorithm; unreachable-case diagnostics.
 9. **Type aliases and equality** — structural vs nominal identity per kind of type; alias transparency; the equality operator's two behaviors (D-30: structural for values, identity for classes).
 10. **The expert integer lattice** — the full fixed-size integer type set, conversion rules, and the checker's enforcement of "expert-only types stay in expert regions" ([§0 of 00](00-architecture.md#0-how-to-read-this-document-layers)).
-11. **Error-kind variance (R-20.2)** — v1 rule: the caller's declared error type must *be* the callee's (no hierarchy); chains carry causes; kind-hierarchies for errors are an M3 question (doc 03 open question).
+11. **Error-kind variance (R-20.2)** — v0.1 has no typed error payload: `can fail` is an untyped capability, `fail with` carries a value, and `attempt … as problem` binds it. There is no declared error type to vary, so exact matching is the whole rule; chains carry causes. Named error kinds and any hierarchy wait for the rich-error-type design (13.4), because a hierarchy over untyped failures would invent a type distinction the language does not have. The M3 decision and its staging rationale are in doc 03 and D-42.
 12. **Conversion ladder (R-10/D-39)** — implicit: `number→decimal` only (mixed arithmetic promotes); explicit APIs: `number from text` / `decimal from text` (`can fail`), `text from number`; **no `as`-conversion syntax** (`as` is reserved for `attempt … as problem`).
 
 ## Decisions inherited from 00 (binding here)
@@ -26,9 +26,9 @@
 ## Open questions
 
 - Variance defaults for `a map from K to V` in student code — propose: invariant, with diagnostics that explain why in student words; decide at M2.
-- Do interfaces support associated types (`does container of some type`)? Propose: defer to M3; the generics doc owns the design; links to trait-object soundness rules.
+- ~~Do interfaces support associated types (`does container of some type`)?~~ — **Resolved (2026-12, M3): not in v0.1.** An interface is a named set of method requirements with optional default bodies; neither an interface type-parameter list nor an implementer-supplied associated type is parsed. Parameterization comes from constrained generics at the use site, which the validated programs already need, so associated types wait for the richer-generics design instead of being implied by it.
 - Numeric conversion ladder — **resolved:** implicit `number→decimal` only; parsing is `can fail` API (`number from text`, D-39); no `as`-conversion syntax (doc 02/03 own the tables).
-- Error-kind hierarchies for `can fail a file problem`-style declarations — v1 = exact-type matching; design at M3 (owned jointly with doc 03; R-20.2).
+- ~~Error-kind hierarchies for `can fail a file problem`-style declarations~~ — **Resolved (2026-12, M3):** no hierarchy in v0.1. `can fail` is untyped (the parser accepts no trailing error type), `fail with` carries a value, and `attempt … as problem` binds it; typed error kinds arrive with the rich-error-type design, not before. The decision is shared with [doc 03](03-semantics.md#open-questions) and recorded as D-42.
 
 ## Cross-references
 

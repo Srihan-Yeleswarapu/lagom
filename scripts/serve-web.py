@@ -30,6 +30,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         clean = urllib.parse.urlsplit(path).path.rstrip("/") or "/"
         if clean == "/practice":
             path = "/practice.html"
+        elif clean == "/reference":
+            path = "/reference.html"
         elif clean.startswith("/lesson/"):
             path = "/lesson.html"
         return super().translate_path(path)

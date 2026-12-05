@@ -85,11 +85,21 @@ fn format_item(out: &mut String, item: &Item) {
             }
             out.push('\n');
             for field in &c.fields {
-                out.push_str(&format!(
-                    "{INDENT}has {} of type {}\n",
-                    field.name.display(),
-                    field.ty.display()
-                ));
+                if field.shared {
+                    // 14.4: the guard clause is mandatory on a shared field,
+                    // so the formatter always restores both halves.
+                    out.push_str(&format!(
+                        "{INDENT}has shared {} of type {} guarded by a lock\n",
+                        field.name.display(),
+                        field.ty.display()
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "{INDENT}has {} of type {}\n",
+                        field.name.display(),
+                        field.ty.display()
+                    ));
+                }
             }
             for (mname, m) in &c.methods {
                 out.push_str(&format!("{INDENT}can {}\n", mname.display()));
@@ -129,6 +139,48 @@ fn format_item(out: &mut String, item: &Item) {
             out.push_str(&format!("test \"{}\"\n", t.name));
             format_block(out, &t.body, 1);
         }
+        Item::CLibrary(c) => {
+            // 17.2: the fixed header, then each function's signature clauses.
+            out.push_str(&format!("from the C library \"{}\"\n", c.library));
+            for f in &c.functions {
+                out.push_str(&format!("{INDENT}function {}\n", f.name.display()));
+                if let Some(symbol) = &f.symbol {
+                    out.push_str(&format!(
+                        "{INDENT}{INDENT}is called \"{symbol}\"\n"
+                    ));
+                }
+                for p in &f.params {
+                    out.push_str(&format!(
+                        "{INDENT}{INDENT}takes {}{} called {}\n",
+                        param_mode_prefix(p.mode),
+                        p.ty.display(),
+                        p.name.display()
+                    ));
+                }
+                out.push_str(&format!(
+                    "{INDENT}{INDENT}returns {}\n",
+                    f.returns.display()
+                ));
+            }
+        }
+        Item::Comptime(c) => {
+            // 16.2: header, then the region's functions and statements one
+            // indent deeper. Rendering to a buffer keeps their own nested
+            // indentation relative.
+            out.push_str("at compile time\n");
+            let mut inner = String::new();
+            for f in &c.functions {
+                format_function(&mut inner, f);
+            }
+            for s in &c.body {
+                format_stmt_indented(&mut inner, s, 0);
+            }
+            for line in inner.lines() {
+                out.push_str(INDENT);
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
         Item::Use(u) => match &u.imports {
             Some(names) => {
                 let list = names
@@ -144,6 +196,17 @@ fn format_item(out: &mut String, item: &Item) {
     }
 }
 
+/// 9.6's transfer-mode prefix. The article agrees with the mode word
+/// (`an owned …`, `a borrowed …`), not with the type, which is why it is
+/// part of the mode rather than left to the type printer.
+fn param_mode_prefix(mode: lagom_ast::ParamMode) -> &'static str {
+    match mode {
+        lagom_ast::ParamMode::Owned => "an owned ",
+        lagom_ast::ParamMode::Borrowed => "a borrowed ",
+        lagom_ast::ParamMode::None => "",
+    }
+}
+
 fn format_body_without_receiver(out: &mut String, m: &FunctionDecl) {
     // Method bodies re-render from the receiver-first lowering (R-2): skip
     // the leading receiver param (`myself`), print any further clauses.
@@ -152,7 +215,8 @@ fn format_body_without_receiver(out: &mut String, m: &FunctionDecl) {
             out.push_str(&format!("{INDENT}{INDENT}takes {}\n", p.name.display()));
         } else {
             out.push_str(&format!(
-                "{INDENT}{INDENT}takes {} called {}\n",
+                "{INDENT}{INDENT}takes {}{} called {}\n",
+                param_mode_prefix(p.mode),
                 p.ty.display(),
                 p.name.display()
             ));
@@ -168,13 +232,18 @@ fn format_body_without_receiver(out: &mut String, m: &FunctionDecl) {
 }
 
 fn format_function(out: &mut String, f: &FunctionDecl) {
+    // 17.3: `export` is part of the declaration, not a build flag.
+    if f.exported {
+        out.push_str("export ");
+    }
     out.push_str(&format!("function {}\n", f.name.display()));
     for p in &f.params {
         if matches!(p.ty, TypeExpr::Inferred) {
             out.push_str(&format!("{INDENT}takes {}\n", p.name.display()));
         } else {
             out.push_str(&format!(
-                "{INDENT}takes {} called {}\n",
+                "{INDENT}takes {}{} called {}\n",
+                param_mode_prefix(p.mode),
                 p.ty.display(),
                 p.name.display()
             ));
@@ -317,6 +386,21 @@ fn format_stmt_indented(out: &mut String, s: &Stmt, depth: usize) {
             format_expr(out, expr, 0, depth);
             out.push('\n');
         }
+        Stmt::TryMany { times, bindings, body, .. } => {
+            out.push_str(&format!("try {times} random "));
+            for (i, b) in bindings.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&b.name.display());
+                out.push_str(" from ");
+                format_expr(out, &b.from, 0, depth);
+                out.push_str(" to ");
+                format_expr(out, &b.to, 0, depth);
+            }
+            out.push('\n');
+            format_block(out, body, depth + 1);
+        }
         Stmt::Match { scrutinee, arms, otherwise, .. } => {
             out.push_str("match ");
             format_expr(out, scrutinee, 0, depth);
@@ -331,6 +415,28 @@ fn format_stmt_indented(out: &mut String, s: &Stmt, depth: usize) {
                 out.push_str(&format!("{}otherwise\n", INDENT.repeat(depth + 1)));
                 format_block(out, block, depth + 2);
             }
+        }
+        // 18.1: the justification is part of the region's contract, so the
+        // formatter re-emits it in its quoted form (the `because` line is
+        // what the checker reads, and a lossy formatter would eat it).
+        Stmt::Unsafe { because, body, .. } => {
+            match because {
+                Some(reason) => {
+                    // The documented style is words, not a quoted literal
+                    // (18.1's example and every demo section): the reason is
+                    // a one-line justification, re-emitted verbatim.
+                    out.push_str("unsafe because ");
+                    out.push_str(reason);
+                    out.push('\n');
+                }
+                None => out.push_str("unsafe\n"),
+            }
+            format_block(out, body, depth + 1);
+        }
+        // 9.6: the region head and its nested block.
+        Stmt::Within { body, .. } => {
+            out.push_str("within owning\n");
+            format_block(out, body, depth + 1);
         }
         Stmt::ExprStmt { expr, .. } => {
             format_expr(out, expr, 0, depth);

@@ -7,13 +7,14 @@ One binary plus a bundled runtime. **No Rust toolchain, no source checkout** —
 | `lagom-Windows.zip` | Windows 10/11 (x64) |
 | `lagom-Linux.tar.gz` | Linux (x64) |
 | `lagom-macOS.tar.gz` | macOS (Apple Silicon) |
+| `lagom-macOS-x64.tar.gz` | macOS (Intel) |
 | `install.sh` | macOS & Linux — the one-file installer ("The easy way" below) |
 
 `sha256sums.txt` lets you verify what you downloaded (see below).
 
 **The one rule:** keep `lagom` (or `lagom.exe`) and its `lib` folder together, wherever you unpack — the binary finds its bundled runtime next to itself.
 
-**Requirements:** none to run `check`, `fmt`, `play`, `test`, and `run --trace` (the interpreter needs no toolchain). The first native `lagom run` / `lagom build` rebuilds the bundled runtime once, which needs any Rust toolchain; after that one-time rebuild, no toolchain is needed. macOS packages are Apple Silicon; on an Intel Mac, [build from source](https://github.com/Srihan-Yeleswarapu/lagom#from-source-any-os).
+**Requirements:** none to run `check`, `fmt`, `play`, `test`, and `run --trace` (the interpreter needs no toolchain). The first native `lagom run` / `lagom build` rebuilds the bundled runtime once, which needs any Rust toolchain; after that one-time rebuild, no toolchain is needed. macOS packages are built natively for both Apple Silicon and Intel; Rosetta is not required.
 
 **New in __VERSION__ (M2 — intelligence and tooling):** diagnostics that explain *why* a fix works, tasks and channels, generic types, a REPL, doc comments that turn into checked examples, packages, and a profiler. Details at the bottom.
 
@@ -55,7 +56,7 @@ It picks the right package for your Mac's chip, verifies the checksum, installs 
 
 Manual steps, if you prefer:
 
-1. Unpack anywhere, e.g. `~/lagom` (the binary is built for Apple Silicon; on an Intel Mac, build from source with `cargo install --path crates/lagom_cli`).
+1. Unpack anywhere, e.g. `~/lagom` — use `lagom-macOS.tar.gz` on Apple Silicon or `lagom-macOS-x64.tar.gz` on Intel (`install.sh` picks the right one automatically).
 2. If macOS refuses to open it ("cannot verify the developer" / "damaged"), run once:
    ```
    xattr -cr ~/lagom

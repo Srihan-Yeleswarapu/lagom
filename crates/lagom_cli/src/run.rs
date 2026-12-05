@@ -7,33 +7,9 @@
 use std::path::{Path, PathBuf};
 
 use super::args::{
-    has_flag, read_source, read_stdin_lines, render_failure, report_outcome, source_path, CliError,
-    CliResult,
+    has_flag, read_stdin_lines, render_failure, report_outcome, source_path, CliError, CliResult,
 };
 use super::packages;
-
-/// The source a run/build compiles: a project with a `Lagom.toml` merges its
-/// dependency sources ahead of the entry file (the vendored merge, 20.2);
-/// a bare file compiles alone. Before merging, git and registry
-/// dependencies are brought on disk at their locked pins — a fresh
-/// checkout builds.
-fn project_source(path: &Path, explicit: bool) -> Result<String, CliError> {
-    let own = read_source(path)?;
-    // An explicit file argument compiles alone; the default `main.lagom` is
-    // the project entry and gets the merge.
-    if explicit || !Path::new(packages::MANIFEST).exists() {
-        return Ok(own);
-    }
-    packages::ensure_vendored(Path::new("."))?;
-    match packages::merged_sources(Path::new(".")) {
-        Some((merged, files)) if !files.is_empty() => {
-            // Replace the entry file's text with the merged whole (the entry
-            // is included last by the merge).
-            Ok(merged)
-        }
-        _ => Ok(own),
-    }
-}
 
 /// Whether the source argument was explicit (vs the `main.lagom` default).
 fn explicit_source(rest: &[String]) -> bool {
@@ -54,8 +30,17 @@ struct BuildRequest {
 
 impl BuildRequest {
     fn parse(rest: &[String]) -> Result<BuildRequest, CliError> {
+        let explicit = explicit_source(rest);
+        // A workspace root has no program of its own; name the members
+        // instead of failing later with a missing `main.lagom`.
+        if !explicit {
+            let ctx = packages::context(Path::new("."));
+            if ctx.is_virtual_workspace() {
+                return Err(packages::workspace_error(&ctx));
+            }
+        }
         let path = source_path(rest)?;
-        let src = project_source(&path, explicit_source(rest))?;
+        let src = packages::project_source(&path, explicit)?;
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -78,6 +63,18 @@ pub fn cmd_run(rest: &[String]) -> CliResult {
     // `--trace` runs on the interpreter backend (26.5.3, the teaching mode):
     // LOM probes are live and an unhandled failure prints the failure report.
     // Compile errors still render as student diagnostics, never a panic.
+    if has_flag(rest, "--target") {
+        return Err(CliError::Message(
+            "`lagom run` cannot execute a cross-target binary.\n\nCheck the program with `lagom check`, or build it with `lagom build <file> --target <triple> -o <file>` (add `--emit-object` for the object only)."
+                .to_string(),
+        ));
+    }
+    if has_flag(rest, "--library") {
+        return Err(CliError::Message(
+            "`lagom run` runs a program; `--library` builds a C-callable shared library.\n\nUse `lagom build <file> --library [-o libname.<ext>]`."
+                .to_string(),
+        ));
+    }
     if has_flag(rest, "--trace") {
         return cmd_run_trace(rest);
     }
@@ -95,7 +92,7 @@ pub fn cmd_run(rest: &[String]) -> CliResult {
     let object = compiled.object;
     let exe_name = if cfg!(windows) { format!("{}.exe", req.stem) } else { req.stem };
     let exe = build.dir.join(exe_name);
-    lagom_driver::link(&build.dir, &object, &exe, !req.want_pdb)
+    lagom_driver::link(&build.dir, &object, &exe, !req.want_pdb, &compiled.link_libraries)
         .map_err(|e| CliError::Message(format!("linking failed: {e}")))?;
 
     let status = std::process::Command::new(&exe)
@@ -144,24 +141,100 @@ fn cmd_run_trace(rest: &[String]) -> CliResult {
 /// `lagom build [file] [-o out] [--release]` — compile to an executable.
 pub fn cmd_build(rest: &[String]) -> CliResult {
     let req = BuildRequest::parse(rest)?;
+    let target = rest
+        .iter()
+        .position(|a| a == "--target")
+        .map(|i| {
+            rest.get(i + 1).cloned().ok_or_else(|| {
+                CliError::Message("`--target` needs a target triple, e.g. x86_64-unknown-linux-gnu.".to_string())
+            })
+        })
+        .transpose()?;
+    let emit_object = has_flag(rest, "--emit-object");
+    let library = has_flag(rest, "--library");
+    if emit_object && library {
+        return Err(CliError::Message(
+            "`--emit-object` and `--library` are different outputs; choose one.\n\n`--emit-object` writes one unlinked object; `--library` packages the program, runtime, and header as a shared library."
+                .to_string(),
+        ));
+    }
 
-    // `-o out` wins; otherwise the binary lands next to the invocation dir.
+    // `-o out` wins; otherwise the binary, object, or library lands next to
+    // the invocation dir.
     let out: PathBuf = match rest.iter().position(|a| a == "-o") {
         Some(i) => rest
             .get(i + 1)
             .map(PathBuf::from)
             .ok_or_else(|| CliError::Message("`-o` needs a path".to_string()))?,
-        None => PathBuf::from(if cfg!(windows) {
+        None => PathBuf::from(if emit_object {
+            format!("{}.o", req.stem)
+        } else if library {
+            let ext = lagom_driver::library_extension(target.as_deref());
+            // Windows ships a bare `<name>.dll`; ELF/Mach-O use `lib<name>`.
+            let prefix = if ext == "dll" { "" } else { "lib" };
+            format!("{prefix}{}.{ext}", req.stem)
+        } else if cfg!(windows) {
             format!("{}.exe", req.stem)
         } else {
             req.stem
         }),
     };
 
-    let exe =
-        lagom_driver::build_native(&req.src, &out, req.dev, !req.want_pdb)
-            .map_err(|e| render_failure(&req.path, &req.src, &e))?;
-    println!("built {}", exe.display());
+    if library {
+        let artifact = lagom_driver::build_library_target(
+            &req.src,
+            &out,
+            req.dev,
+            !req.want_pdb,
+            target.as_deref(),
+        )
+        .map_err(|e| render_failure(&req.path, &req.src, &e))?;
+        match &target {
+            Some(triple) => println!("built {} ({triple} C library)", artifact.library.display()),
+            None => println!("built {} (C library)", artifact.library.display()),
+        }
+        println!("wrote {}", artifact.header.display());
+        return Ok(());
+    }
+
+    if emit_object {
+        let compiled = lagom_driver::compile_object_target(
+            &req.src,
+            req.dev,
+            !req.want_pdb,
+            target.as_deref(),
+        )
+        .map_err(|e| render_failure(&req.path, &req.src, &e))?;
+        if let Some(parent) = out.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| CliError::Message(format!("{}: {e}", parent.display())))?;
+            }
+        }
+        std::fs::write(&out, &compiled.object)
+            .map_err(|e| CliError::Message(format!("writing {}: {e}", out.display())))?;
+        println!(
+            "wrote {} ({})",
+            out.display(),
+            target
+                .map(|t| format!("{t} object"))
+                .unwrap_or_else(|| "host object".to_string())
+        );
+        return Ok(());
+    }
+
+    let exe = lagom_driver::build_native_target(
+        &req.src,
+        &out,
+        req.dev,
+        !req.want_pdb,
+        target.as_deref(),
+    )
+    .map_err(|e| render_failure(&req.path, &req.src, &e))?;
+    match &target {
+        Some(triple) => println!("built {} ({triple})", exe.display()),
+        None => println!("built {}", exe.display()),
+    }
     Ok(())
 }
 

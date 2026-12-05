@@ -14,9 +14,10 @@
 
 use lagom_ast as ast;
 use lagom_ast::{
-    Arg, AttemptTail, BinOp, Block, CallExpr, ClassDecl, Expr, FieldDecl, FunctionDecl, InterfaceDecl,
-    InterpPart, KindDecl, LambdaBody, Name, Param, Pattern, PatternLiteral, Prep, Program, Repeat,
-    Stmt, StructureDecl, Target, TestDecl, TypeExpr, UseDecl, VariantDecl,
+    Arg, AttemptTail, BinOp, Block, CLibraryDecl, CallExpr, ClassDecl, ComptimeDecl, Expr, FieldDecl,
+    ForeignFunction, FunctionDecl, InterfaceDecl, InterpPart, KindDecl, LambdaBody, Name, Param,
+    ParamMode, Pattern, PatternLiteral, Prep, Program, Repeat, Stmt, StructureDecl, Target, TestDecl,
+    TryBinding, TypeExpr, UseDecl, VariantDecl,
 };
 use lagom_diagnostics::{Diagnostic, Span};
 use lagom_lexer::{lex, Item, Kw, Tok};
@@ -191,6 +192,12 @@ impl<'src> Parser<'src> {
                     Ok(f) => items.push(AstItem::Function(f)),
                     Err(()) => self.skip_decl(),
                 },
+                // 17.3: `export function …` — the C-ABI entry point.
+                Item::Kw(Kw::Export) => {
+                    if let Some(item) = self.export_decl() {
+                        items.push(item);
+                    }
+                }
                 Item::Kw(Kw::Structure) => match self.structure_decl() {
                     Ok(s) => items.push(AstItem::Structure(s)),
                     Err(()) => self.skip_decl(),
@@ -223,6 +230,16 @@ impl<'src> Parser<'src> {
                 Item::Kw(Kw::Use) => match self.use_decl() {
                     Ok(u) => items.push(AstItem::Use(u)),
                     Err(()) => self.skip_to_line_end(),
+                },
+                // 17.2: `from the C library "name"` — the FFI block.
+                Item::Kw(Kw::From) => match self.c_library_decl() {
+                    Ok(c) => items.push(AstItem::CLibrary(c)),
+                    Err(()) => self.skip_decl(),
+                },
+                // 16.2: `at compile time` — a value-level comptime region.
+                Item::Kw(Kw::AtCompileTime) => match self.comptime_decl() {
+                    Ok(c) => items.push(AstItem::Comptime(c)),
+                    Err(()) => self.skip_decl(),
                 },
                 _ => match self.statement() {
                     Ok(Some(stmt)) => items.push(AstItem::Stmt(stmt)),
@@ -286,6 +303,18 @@ impl<'src> Parser<'src> {
             Some(Kw::Boolean) => {
                 self.bump();
                 self.parse_option_suffix(TypeExpr::Boolean)
+            }
+            Some(Kw::CNumber) => {
+                self.bump();
+                self.parse_option_suffix(TypeExpr::CNumber)
+            }
+            Some(Kw::CDecimal) => {
+                self.bump();
+                self.parse_option_suffix(TypeExpr::CDecimal)
+            }
+            Some(Kw::CString) => {
+                self.bump();
+                self.parse_option_suffix(TypeExpr::CString)
             }
             Some(Kw::AListOf) => {
                 self.bump();
@@ -533,7 +562,62 @@ impl<'src> Parser<'src> {
         }
         let body = self.block_after_open(block_open.unwrap())?;
         let span = start.to(body.span);
-        Ok(FunctionDecl { name, params, returns, can_fail, body, span })
+        Ok(FunctionDecl { name, params, returns, can_fail, exported: false, body, span })
+    }
+
+    /// 17.3: `export function <name> …` — a function emitted with C ABI and a
+    /// public C symbol (its words joined by underscores). Structures are not
+    /// exported yet: their C layout needs the M4 alignment/packing rules
+    /// (18.3), and emitting a guessed layout would be worse than refusing.
+    fn export_decl(&mut self) -> Option<AstItem> {
+        let start = self.expect_kw(Kw::Export, "the word `export`").ok()?;
+        match self.peek_kw() {
+            Some(Kw::Function) => match self.function_decl() {
+                Ok(mut f) => {
+                    f.exported = true;
+                    f.span = start.to(f.span);
+                    Some(AstItem::Function(f))
+                }
+                Err(()) => {
+                    self.skip_decl();
+                    None
+                }
+            },
+            Some(Kw::Structure) => {
+                // Leave the structure for the normal item parser; one clear
+                // diagnostic is better than cascading errors.
+                let (_, span) = self.peek();
+                self.errors.push(
+                    Diagnostic::error(
+                        "E0201",
+                        "`export` marks a function in this build; exporting a structure needs the layout rules that arrive at M4.",
+                        span,
+                    )
+                    .with_explanation(
+                        "A C caller must agree with the structure's exact field offsets and alignment. Lagom's `is packed to`/`is aligned to` layout controls are M4 (18.3), so the compiler will not guess a C layout before then.",
+                    )
+                    .with_fix("export functions that take C number, C decimal, or C string values"),
+                );
+                None
+            }
+            _ => {
+                let (item, span) = self.peek();
+                self.errors.push(
+                    Diagnostic::error(
+                        "E0201",
+                        "`export` must be followed by `function`.",
+                        span,
+                    )
+                    .with_explanation(
+                        "An exported declaration answers C callers: `export function lagom add` gives C a function symbol named `lagom_add`.",
+                    )
+                    .with_note(format!("found: {}", item_text(item)))
+                    .with_fix("export function <name>"),
+                );
+                self.skip_to_line_end();
+                None
+            }
+        }
     }
 
     /// The statements of an already-opened block (function bodies: clauses have
@@ -564,6 +648,23 @@ impl<'src> Parser<'src> {
     /// name `correct answers`).
     fn takes_clause(&mut self) -> PResult<Param> {
         let start = self.peek().1;
+        // 9.6: the mode word sits between the article and the type —
+        // `takes an owned buffer called input`, `takes a borrowed text …`.
+        // The article is lookahead only; a plain `takes a number` still
+        // hands its article to the type parser.
+        let mode = match (self.peek_kw(), self.peek_at(1).0) {
+            (Some(Kw::A) | Some(Kw::An), Item::Kw(Kw::Owned)) => {
+                self.bump();
+                self.bump();
+                ParamMode::Owned
+            }
+            (Some(Kw::A) | Some(Kw::An), Item::Kw(Kw::Borrowed)) => {
+                self.bump();
+                self.bump();
+                ParamMode::Borrowed
+            }
+            _ => ParamMode::None,
+        };
         let ty = self.parse_type("After `takes`, write a type (like `a number`).")?;
         // filler `of` (7.8): only after a *complete atomic* type — exactly the
         // bounded backtrack point of R-14, and at M0 it needs no backtrack:
@@ -573,7 +674,287 @@ impl<'src> Parser<'src> {
         let name = self.parse_name("`takes` needs a name for this parameter")?;
         self.end_of_line("the `takes` clause")?;
         let span = start.to(name.span);
-        Ok(Param { name, ty, span })
+        Ok(Param { name, ty, mode, span })
+    }
+
+    /// `at compile time` (16.2): an indented block of statements and function
+    /// declarations the compiler evaluates before the program exists.
+    fn comptime_decl(&mut self) -> PResult<ComptimeDecl> {
+        let start = self.expect_kw(Kw::AtCompileTime, "`at compile time`")?;
+        self.end_of_line("the `at compile time` header")?;
+        self.eat_newline_before_indent();
+        let Some(_) = self.eat_tok(&Tok::Indent) else {
+            let (_, span) = self.peek();
+            self.errors.push(
+                Diagnostic::error(
+                    "E0202",
+                    "`at compile time` needs its work indented under the header.",
+                    span,
+                )
+                .with_fix("at compile time\n    make table equal to build the table"),
+            );
+            return Err(());
+        };
+        let mut functions = Vec::new();
+        let mut body = Vec::new();
+        loop {
+            if self.at_eof() {
+                break;
+            }
+            if self.at_dedent() {
+                self.bump();
+                break;
+            }
+            if self.at_newline() {
+                self.bump();
+                continue;
+            }
+            if self.peek_kw() == Some(Kw::Function) {
+                match self.function_decl() {
+                    Ok(f) => functions.push(f),
+                    Err(()) => self.skip_to_line_end(),
+                }
+            } else {
+                match self.statement() {
+                    Ok(Some(s)) => body.push(s),
+                    Ok(None) => {}
+                    Err(()) => self.skip_to_line_end(),
+                }
+            }
+        }
+        let end = functions.last().map(|f| f.name.span).unwrap_or(start);
+        Ok(ComptimeDecl {
+            functions,
+            body,
+            span: start.to(end),
+        })
+    }
+
+    /// `from the C library "name"` (17.2): an indented block of foreign
+    /// function declarations. The header is fixed English; only the library
+    /// name is a value.
+    fn c_library_decl(&mut self) -> PResult<CLibraryDecl> {
+        let start = self.expect_kw(Kw::From, "the word `from`")?;
+        let the = self.parse_name("`from` must be followed by `the C library`")?;
+        if the.display() != "the" {
+            self.errors.push(
+                Diagnostic::error(
+                    "E0201",
+                    "After `from`, write `the C library`.",
+                    the.span,
+                )
+                .with_explanation(
+                    "A C declaration reads `from the C library \"name\"`, then an indented block of `function` declarations (17.2).",
+                )
+                .with_fix("from the C library \"libsqlite3\""),
+            );
+            return Err(());
+        }
+        self.expect_kw(Kw::CLibrary, "the words `C library`")?;
+        let library = match self.peek().0 {
+            Item::Tok(Tok::Text(name)) => {
+                let name = name.clone();
+                self.bump();
+                name
+            }
+            _ => {
+                let (_, span) = self.peek();
+                self.errors.push(
+                    Diagnostic::error(
+                        "E0201",
+                        "After `C library`, write the library's name in quotes.",
+                        span,
+                    )
+                    .with_explanation(
+                        "The quoted name is the linker's library name — `\"libsqlite3\"` for SQLite (17.2).",
+                    )
+                    .with_fix("from the C library \"libsqlite3\""),
+                );
+                return Err(());
+            }
+        };
+        self.end_of_line("the `from the C library` header")?;
+        self.eat_newline_before_indent();
+        let Some(_) = self.eat_tok(&Tok::Indent) else {
+            let (_, span) = self.peek();
+            self.errors.push(Diagnostic::error(
+                "E0202",
+                "This C library needs its functions indented under the header.",
+                span,
+            ));
+            return Err(());
+        };
+        let mut functions = Vec::new();
+        loop {
+            if self.at_eof() {
+                break;
+            }
+            if self.at_dedent() {
+                self.bump();
+                break;
+            }
+            if self.at_newline() {
+                self.bump();
+                continue;
+            }
+            if self.peek_kw() == Some(Kw::Function) {
+                match self.foreign_function() {
+                    Ok(f) => functions.push(f),
+                    Err(()) => self.skip_to_line_end(),
+                }
+            } else {
+                let (_, span) = self.peek();
+                self.errors.push(Diagnostic::error(
+                    "E0201",
+                    "A C library block holds `function` declarations.",
+                    span,
+                ));
+                self.skip_to_line_end();
+            }
+        }
+        let end = functions.last().map(|f| f.span).unwrap_or(start);
+        Ok(CLibraryDecl {
+            library,
+            functions,
+            span: start.to(end),
+        })
+    }
+
+    /// One foreign function: `function sqlite3 libversion` + indented
+    /// `takes`/`returns` clauses. No body: the symbol is C's (17.2).
+    fn foreign_function(&mut self) -> PResult<ForeignFunction> {
+        let start = self.expect_kw(Kw::Function, "the word `function`")?;
+        // The C symbol is written as words and joined with underscores; C
+        // names may contain words that are Lagom keywords (`sqlite3
+        // libversion number`), so read the rest of the line as words rather
+        // than through the ordinary name production.
+        let name_span = self.peek().1;
+        let mut words: Vec<String> = Vec::new();
+        while !self.at_newline() && !self.at_eof() {
+            match self.peek().0 {
+                Item::Tok(Tok::WordRun(ws)) => {
+                    words.extend(ws.iter().cloned());
+                    self.bump();
+                }
+                Item::Kw(k) => {
+                    words.push(kw_text(*k).to_string());
+                    self.bump();
+                }
+                _ => break,
+            }
+        }
+        if words.is_empty() {
+            self.errors.push(Diagnostic::error(
+                "E0201",
+                "`function` must be followed by its C name.",
+                name_span,
+            ));
+            return Err(());
+        }
+        let name = Name {
+            words,
+            span: name_span,
+        };
+        self.end_of_line("the foreign function header")?;
+        self.eat_newline_before_indent();
+        let Some(_) = self.eat_tok(&Tok::Indent) else {
+            let (_, span) = self.peek();
+            self.errors.push(
+                Diagnostic::error(
+                    "E0202",
+                    "This C function needs its `takes`/`returns` clauses indented under the header.",
+                    span,
+                )
+                .with_note("a C function is a signature, not a body"),
+            );
+            return Err(());
+        };
+        let mut params = Vec::new();
+        let mut returns = None;
+        let mut symbol = None;
+        loop {
+            if self.at_eof() {
+                break;
+            }
+            if self.at_dedent() {
+                self.bump();
+                break;
+            }
+            if self.at_newline() {
+                self.bump();
+                continue;
+            }
+            match self.peek_kw() {
+                Some(Kw::Takes) => {
+                    self.bump();
+                    params.push(self.takes_clause()?);
+                }
+                // `is called "sqlite3_libversion_number"` — the C symbol when
+                // the Lagom name differs from the C name.
+                Some(Kw::Is) => {
+                    self.bump();
+                    self.expect_kw(Kw::Called, "the word `called`")?;
+                    match self.peek().0 {
+                        Item::Tok(Tok::Text(s)) => {
+                            symbol = Some(s.clone());
+                            self.bump();
+                        }
+                        _ => {
+                            let (_, span) = self.peek();
+                            self.errors.push(
+                                Diagnostic::error(
+                                    "E0201",
+                                    "After `is called`, write the C symbol in quotes.",
+                                    span,
+                                )
+                                .with_fix("is called \"sqlite3_libversion_number\""),
+                            );
+                        }
+                    }
+                    self.end_of_line("the `is called` clause")?;
+                }
+                Some(Kw::Returns) => {
+                    self.bump();
+                    let ty = self.parse_type("After `returns`, write a C type.")?;
+                    self.end_of_line("the `returns` clause")?;
+                    returns = Some(ty);
+                }
+                _ => {
+                    let (_, span) = self.peek();
+                    self.errors.push(
+                        Diagnostic::error(
+                            "E0201",
+                            "A C function has only `takes` and `returns` clauses.",
+                            span,
+                        )
+                        .with_note("the body lives in C, not in the declaration"),
+                    );
+                    self.skip_to_line_end();
+                }
+            }
+        }
+        let Some(returns) = returns else {
+            self.errors.push(
+                Diagnostic::error(
+                    "E0201",
+                    "A C function must say `returns`.",
+                    name.span,
+                )
+                .with_explanation(
+                    "C calls return values, never implicit failures (R-20.4); the declaration must name the returned C type.",
+                )
+                .with_fix("returns a C number"),
+            );
+            return Err(());
+        };
+        let end = params.last().map(|p| p.span).unwrap_or(name.span);
+        Ok(ForeignFunction {
+            name,
+            symbol,
+            params,
+            returns,
+            span: start.to(end),
+        })
     }
 
     /// `structure name ⏎ INDENT { has <name> of type <type> ⏎ } DEDENT` (7.11).
@@ -649,6 +1030,7 @@ impl<'src> Parser<'src> {
                     let mut params = vec![Param {
                         name: Name { words: vec!["myself".to_string()], span: mname.span },
                         ty: TypeExpr::User(name.clone()),
+                        mode: ParamMode::None,
                         span: mname.span,
                     }];
                     let mut returns = None;
@@ -681,6 +1063,7 @@ impl<'src> Parser<'src> {
                         params,
                         returns,
                         can_fail,
+                        exported: false,
                         body,
                         span: mstart.to(self.peek().1),
                     };
@@ -766,12 +1149,76 @@ impl<'src> Parser<'src> {
                 Some(Kw::Has) => {
                     let fstart = self.peek().1;
                     self.bump();
+                    // 14.4: `has [shared] <name> of type <T> [guarded by a lock]`.
+                    // The two halves are a pair: a shared field without its
+                    // guard has no protection to promise, and a guard with no
+                    // shared field protects nothing. Both are refused here,
+                    // where the reader can point at the field line.
+                    let shared = self.eat_kw(Kw::Shared).is_some();
                     let fname = self.parse_name("`has` must be followed by the field's name")?;
                     self.expect_kw(Kw::OfType, "the words `of type`")?;
                     let ty = self.parse_type("After `of type`, write the field's type.")?;
                     let tspan = ty_span(&ty);
+                    let mut guarded = false;
+                    if self.eat_kw(Kw::Guarded).is_some() {
+                        self.expect_kw(Kw::By, "the word `by`")?;
+                        self.expect_kw(Kw::A, "the word `a`")?;
+                        let lock = self.parse_name("the word `lock`")?;
+                        if lock.display() != "lock" {
+                            self.errors.push(
+                                Diagnostic::error(
+                                    "E0403",
+                                    "The guard's subject is the built-in `lock`.",
+                                    lock.span,
+                                )
+                                .with_explanation(
+                                    "A `shared` field is protected by the built-in per-object lock: `guarded by a lock`. Lagom does not let a field name its own mutex type — one guard per shared object keeps the held-for-the-whole-body rule simple to state.",
+                                )
+                                .with_fix(format!("guarded by a lock")),
+                            );
+                        }
+                        guarded = true;
+                    }
                     self.end_of_line("the field line")?;
-                    fields.push(FieldDecl { name: fname, ty, span: fstart.to(tspan) });
+                    if shared && !guarded {
+                        self.errors.push(
+                            Diagnostic::error(
+                                "E0403",
+                                format!("`{}` is `shared` but does not say its guard.", fname.display()),
+                                fstart.to(tspan),
+                            )
+                            .with_explanation(
+                                "A `shared` field is touched by more than one task, so its class must say what protects it. The guard is what makes the sharing safe: entering a method acquires it, and it is held for the whole method body.",
+                            )
+                            .with_fix(format!(
+                                "has shared {} of type {} guarded by a lock",
+                                fname.display(),
+                                ty.display()
+                            ))
+                            .with_fix_why(
+                                "the guard clause names the lock that serializes every touch of the shared field",
+                            ),
+                        );
+                    }
+                    if guarded && !shared {
+                        self.errors.push(
+                            Diagnostic::error(
+                                "E0403",
+                                "`guarded by a lock` only belongs on a `shared` field.",
+                                fstart.to(tspan),
+                            )
+                            .with_explanation(
+                                "An ordinary field is owned by one object and never crosses a task boundary, so it has nothing to guard. Only a `shared` field is reached by several tasks at once.",
+                            )
+                            .with_fix(format!(
+                                "has {} of type {}",
+                                fname.display(),
+                                ty.display()
+                            ))
+                            .with_fix_why("without `shared` there is no cross-task access for the guard to serialize"),
+                        );
+                    }
+                    fields.push(FieldDecl { name: fname, ty, span: fstart.to(tspan), shared });
                 }
                 Some(Kw::Construction) => {
                     // 10.3: `construction` — a named constructor. The clause
@@ -800,6 +1247,7 @@ impl<'src> Parser<'src> {
                     params.push(Param {
                         name: Name { words: vec!["myself".to_string()], span: cstart },
                         ty: TypeExpr::User(name.clone()),
+                        mode: ParamMode::None,
                         span: cstart,
                     });
                     loop {
@@ -828,6 +1276,7 @@ impl<'src> Parser<'src> {
                         params,
                         returns: Some(TypeExpr::User(name.clone())),
                         can_fail: false,
+                        exported: false,
                         body: Block {
                             stmts: {
                                 let mut s = body_stmts;
@@ -876,10 +1325,12 @@ impl<'src> Parser<'src> {
                         params: vec![Param {
                             name: Name { words: vec!["myself".to_string()], span: dstart },
                             ty: TypeExpr::User(name.clone()),
+                            mode: ParamMode::None,
                             span: dstart,
                         }],
                         returns: None,
                         can_fail: false,
+                        exported: false,
                         body,
                         span: dstart.to(self.peek().1),
                     };
@@ -945,6 +1396,7 @@ impl<'src> Parser<'src> {
                     params.push(Param {
                         name: Name { words: vec!["myself".to_string()], span: mname.span },
                         ty: TypeExpr::User(name.clone()),
+                        mode: ParamMode::None,
                         span: mname.span,
                     });
                     let mut returns = None;
@@ -981,6 +1433,7 @@ impl<'src> Parser<'src> {
                         params,
                         returns,
                         can_fail,
+                        exported: false,
                         body,
                         span: mstart.to(self.peek().1),
                     };
@@ -1044,7 +1497,7 @@ impl<'src> Parser<'src> {
             let ty = self.parse_type("After `of type`, write the field's type.")?;
             let tspan = ty_span(&ty);
             self.end_of_line("the field line")?;
-            fields.push(FieldDecl { name: fname, ty, span: fstart.to(tspan) });
+            fields.push(FieldDecl { name: fname, ty, span: fstart.to(tspan), shared: false });
         }
         self.expect_tok(Tok::Dedent, "the end of this structure's field list (un-dent)")?;
         Ok(fields)
@@ -1099,6 +1552,61 @@ impl<'src> Parser<'src> {
     }
 
     /// `test "name" block` (5.1, 26.3).
+    /// `try many random a from 1 to 10, b from 1 to 10` + indented body.
+    fn try_many_stmt(&mut self) -> PResult<Stmt> {
+        let start = self.expect_kw(Kw::Try, "the word `try`")?;
+        let times = if self.eat_kw(Kw::Many).is_some() {
+            100
+        } else {
+            match self.peek() {
+                (Item::Tok(Tok::Int(n)), span) => {
+                    let n = *n;
+                    self.bump();
+                    if n < 1 {
+                        self.errors.push(
+                            Diagnostic::error(
+                                "E0412",
+                                "A property needs at least one trial.",
+                                span,
+                            )
+                            .with_fix("Use `try many random …` or a positive count."),
+                        );
+                        1
+                    } else {
+                        n
+                    }
+                }
+                (_, span) => {
+                    self.errors.push(
+                        Diagnostic::error(
+                            "E0412",
+                            "`try` needs a trial count or the word `many`.",
+                            span,
+                        )
+                        .with_fix("Write `try many random a from 1 to 10` or `try 50 random …`."),
+                    );
+                    return Err(());
+                }
+            }
+        };
+        self.expect_kw(Kw::Random, "the word `random` after the trial count")?;
+        let mut bindings = Vec::new();
+        loop {
+            let name = self.parse_name("a name for the sampled value")?;
+            self.expect_kw(Kw::From, "`from` with the sampled value's low bound")?;
+            let from = self.expr()?;
+            self.expect_kw(Kw::To, "`to` with the sampled value's high bound")?;
+            let to = self.expr()?;
+            bindings.push(TryBinding { name, from, to });
+            if self.eat_tok(&Tok::Comma).is_none() {
+                break;
+            }
+        }
+        let body = self.block("This property needs a body indented under its header.")?;
+        let span = start.to(body.span);
+        Ok(Stmt::TryMany { times, bindings, body, span })
+    }
+
     fn test_decl(&mut self) -> PResult<TestDecl> {
         let start = self.expect_kw(Kw::Test, "the word `test`")?;
         let (name, name_span) = match self.peek_tok() {
@@ -1282,6 +1790,8 @@ impl<'src> Parser<'src> {
             }
             Item::Kw(Kw::Attempt) => self.attempt_stmt().map(Some),
             Item::Kw(Kw::StartTask) => self.start_task_stmt().map(Some),
+            Item::Kw(Kw::Unsafe) => self.unsafe_stmt().map(Some),
+            Item::Kw(Kw::Within) => self.within_stmt().map(Some),
             Item::Kw(Kw::WaitForAllTasks) => {
                 self.bump();
                 self.end_of_line("`wait for all tasks`")?;
@@ -1295,6 +1805,7 @@ impl<'src> Parser<'src> {
                 let full = span.to(expr_span(&expr));
                 Ok(Some(Stmt::CheckThat { expr, span: full }))
             }
+            Item::Kw(Kw::Try) => self.try_many_stmt().map(Some),
             // Any expression-shaped start: a flowing call used for effect (`say …`,
             // `ask …`, `bump c`) or a bare name (exprstmt, 7.15).
             _ => {
@@ -1529,6 +2040,96 @@ impl<'src> Parser<'src> {
         let body = self.block("After `start a task`, indent the task's body.")?;
         let span = start.to(body.span);
         Ok(Stmt::StartTask { body, keep_going, span })
+    }
+
+    /// `unsafe [because "<reason>"]` block (18.1). The justification is
+    /// optional in the grammar and required by the checker (E0401) — the
+    /// parser only rejects a `because` with no quoted reason (E0400), which
+    /// is a malformed line rather than an unaccountable region.
+    fn unsafe_stmt(&mut self) -> PResult<Stmt> {
+        let start = self.expect_kw(Kw::Unsafe, "the word `unsafe`")?;
+        let at_line_end = |p: &Self| {
+            matches!(
+                p.peek().0,
+                Item::Tok(Tok::Newline) | Item::Tok(Tok::Dedent) | Item::Tok(Tok::Eof)
+            )
+        };
+        let because = if self.eat_kw(Kw::Because).is_some() {
+            if at_line_end(self) {
+                let (_, span) = self.peek();
+                self.errors.push(
+                    Diagnostic::error(
+                        "E0400",
+                        "`unsafe because` needs a one-line reason.",
+                        span,
+                    )
+                    .with_explanation(
+                        "The word `because` promises a reason; a bare `because` leaves the contract empty, so a reader cannot tell what the escape hatch is for.",
+                    )
+                    .with_fix("unsafe because calling a C function that needs a raw buffer")
+                    .with_fix_why(
+                        "the written reason is what turns an escape hatch into a reviewed decision.",
+                    ),
+                );
+                return Err(());
+            }
+            // The documented style writes the justification as words
+            // (`unsafe because calling a C function …`, 18.1's example); a
+            // quoted reason is also accepted (7.15 spells the slot as a text
+            // literal). Both store the same unquoted reason, so the checker
+            // and formatter have one representation.
+            let quoted = match (self.peek().0, self.peek_at(1).0) {
+                (
+                    Item::Tok(Tok::Text(text)),
+                    Item::Tok(Tok::Newline) | Item::Tok(Tok::Dedent) | Item::Tok(Tok::Eof),
+                ) => Some(text.clone()),
+                _ => None,
+            };
+            Some(match quoted {
+                Some(text) => {
+                    self.bump();
+                    text
+                }
+                None => {
+                    let start_off = self.peek().1.start;
+                    let mut end_off = start_off;
+                    while !at_line_end(self) {
+                        end_off = self.bump().1.end;
+                    }
+                    self.src[start_off..end_off].trim().to_string()
+                }
+            })
+        } else {
+            None
+        };
+        let body = self.block("After `unsafe`, indent the region's body.")?;
+        let span = start.to(body.span);
+        Ok(Stmt::Unsafe { because, body, span })
+    }
+
+    /// `within owning` block (9.6). M3 ships the ownership region; arenas
+    /// (9.8) are M4, so `within arena …` gets its own teaching refusal here
+    /// rather than parsing as a mysterious name.
+    fn within_stmt(&mut self) -> PResult<Stmt> {
+        let start = self.expect_kw(Kw::Within, "the word `within`")?;
+        if self.eat_kw(Kw::Owning).is_none() {
+            let (_, span) = self.peek();
+            self.errors.push(
+                Diagnostic::error(
+                    "E0407",
+                    "M3 understands `within owning`; arenas arrive at M4.",
+                    span,
+                )
+                .with_explanation(
+                    "The ownership region (9.6) is the expert tier's zero-cost region: values have one owner and borrows are checked. Allocator-backed arenas (9.8) are a later layer, so this build refuses the region rather than pretending the allocations inside go to one.",
+                )
+                .with_fix("within owning"),
+            );
+            return Err(());
+        }
+        let body = self.block("After `within owning`, indent the region's body.")?;
+        let span = start.to(body.span);
+        Ok(Stmt::Within { body, span })
     }
 
     /// `attempt orexpr [tail]` — ONE production for statement and expression
@@ -2232,6 +2833,21 @@ impl<'src> Parser<'src> {
 
     fn try_name_or_call(&mut self) -> PResult<Expr> {
         let callee = self.parse_name("a value or a call")?;
+        // 14.3: `send` is reserved channel vocabulary, not a user call head.
+        // A bound value must not be absorbed into the multi-word run:
+        // `send note to messages` splits into `send(note) to messages` here,
+        // while the literal forms (`send "hello" to messages`) already split
+        // naturally. Parentheses remain the way to send a larger expression.
+        if callee.words.len() >= 2 && callee.words[0] == "send" {
+            let head = Name { words: vec![callee.words[0].clone()], span: callee.span };
+            let value = Name { words: callee.words[1..].to_vec(), span: callee.span };
+            let span = value.span;
+            let first = Box::new(Arg {
+                expr: Box::new(Expr::Name { name: value, span }),
+                span,
+            });
+            return self.finish_call_after_first(head, Some(first));
+        }
         // 7.1/S-14: `say`/`ask` are ordinary standard-module functions whose
         // readable sentence form puts the value after the head word. When a
         // multi-word run starts with one of them and an infix operator
@@ -2641,8 +3257,7 @@ impl Parser<'_> {
 
     /// The unified call grammar (7.15, R-1): first positional arg, prepositional
     /// args, `and`-separated args, then `with`-labeled suffixes.
-    fn finish_call(&mut self, mut callee: Name) -> PResult<Expr> {
-        let start = callee.span;
+    fn finish_call(&mut self, callee: Name) -> PResult<Expr> {
         let first = if self.starts_additive() {
             // R-4: arguments bind at the additive level — a comparison that
             // follows belongs to the enclosing context (7.15:
@@ -2654,6 +3269,17 @@ impl Parser<'_> {
         } else {
             None
         };
+        self.finish_call_after_first(callee, first)
+    }
+
+    /// The prep/`and`/`with`/`using`/`where` tail, reused when the caller has
+    /// already parsed the first argument (14.3's `send note to ch`).
+    fn finish_call_after_first(
+        &mut self,
+        mut callee: Name,
+        first: Option<Box<Arg>>,
+    ) -> PResult<Expr> {
+        let start = callee.span;
         let mut preps = Vec::new();
         loop {
             let prep = match self.peek_kw() {
@@ -3039,11 +3665,14 @@ fn kw_text(kw: Kw) -> &'static str {
         TimesWord => "times",
         Using => "using",
         While => "while",
+        Try => "try",
+        Many => "many",
         ForEach => "for each",
         In => "in",
         Stop => "stop",
         Next => "next",
         Function => "function",
+        Export => "export",
         Takes => "takes",
         Called => "called",
         Returns => "returns",
@@ -3070,6 +3699,19 @@ fn kw_text(kw: Kw) -> &'static str {
         WaitForAllTasks => "wait for all tasks",
         StartTask => "start a task",
         KeepGoing => "keep going",
+        Unsafe => "unsafe",
+        Because => "because",
+        Shared => "shared",
+        Guarded => "guarded",
+        Within => "within",
+        Owning => "owning",
+        Owned => "owned",
+        Borrowed => "borrowed",
+        CNumber => "C number",
+        CDecimal => "C decimal",
+        CString => "C string",
+        AtCompileTime => "at compile time",
+        CLibrary => "C library",
         AChannelOf => "a channel of",
         Kind => "kind",
         Match => "match",
@@ -3440,6 +4082,24 @@ mod tests {
                 }
                 other => panic!("{other:?}"),
             },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn send_to_accepts_a_bound_name_value() {
+        let p = parse_ok("send note to messages");
+        match single_expr(&p) {
+            Expr::Call(c) => {
+                assert_eq!(c.callee.display(), "send");
+                let first = c.first.as_deref().expect("the bound value is the first argument");
+                match first.expr.as_ref() {
+                    Expr::Name { name, .. } => assert_eq!(name.display(), "note"),
+                    other => panic!("{other:?}"),
+                }
+                assert_eq!(c.preps.len(), 1);
+                assert_eq!(c.preps[0].0, Prep::To);
+            }
             other => panic!("{other:?}"),
         }
     }

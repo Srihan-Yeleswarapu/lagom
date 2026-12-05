@@ -15,16 +15,16 @@
 # release page's Assets section and run `sh install.sh` — no clone.
 # (When the repo is public, curl -fsSL <raw install.sh URL> | sh works too.)
 #
-# What it does: pick the package for your OS, verify its sha256, unpack to
+# What it does: pick the package for your OS and chip, verify its sha256, unpack to
 # ~/.lagom, sanity-check the binary (mach-O/ELF header, `lagom version`),
 # and append one PATH line to your shell rc — idempotently, never twice.
 # What it never does: touch ~/.cargo (a `cargo install` copy is removed
 # with `cargo uninstall lagom`), or write anywhere outside the install
 # dir, the rc file, and the download temp dir.
 #
-# On Apple Silicon vs Intel: the release binary's architecture is checked
-# against this machine (an Intel mac refuses an arm64 package with a clear
-# message, never a mysterious "bad CPU type" later).
+# On Apple Silicon vs Intel: the installer picks the matching package and
+# checks the Mach-O architecture before installing, so a mismatch stops with
+# a clear message instead of a mysterious "bad CPU type" from the OS.
 # ---install.sh-help-end---
 set -eu
 
@@ -77,8 +77,21 @@ fi
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 case "$OS" in
-    Darwin) PKG_OS="macOS" ;;
-    Linux)  PKG_OS="Linux" ;;
+    Darwin)
+        # A terminal running under Rosetta reports x86_64. Prefer this Mac's
+        # native arm64 package instead of installing a translated copy.
+        if [ "$ARCH" = "x86_64" ] \
+           && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = "1" ]; then
+            ARCH="arm64"
+        fi
+        case "$ARCH" in
+            arm64)  PKG="lagom-macOS.tar.gz" ;;
+            x86_64) PKG="lagom-macOS-x64.tar.gz" ;;
+            *) echo "error: unsupported Mac architecture: $ARCH" >&2; exit 1 ;;
+        esac
+        ;;
+    Linux)
+        PKG="lagom-Linux.tar.gz" ;;
     *) echo "error: this installer covers macOS and Linux. On Windows, download
        lagom-Windows.zip from https://github.com/$REPO/releases and follow its README." >&2; exit 1 ;;
 esac
@@ -114,7 +127,6 @@ fetch() { # fetch <remote-url> <local-path>  via gh (private repos) or curl
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-PKG="lagom-$PKG_OS.tar.gz"
 echo "==> downloading ${VERSION:-latest} $PKG" >&2
 fetch "$PKG"            "$TMP/$PKG"
 fetch "sha256sums.txt"  "$TMP/sha256sums.txt"
@@ -138,15 +150,13 @@ case "$OS" in
         # cputype: little-endian arm64 = 0c 00 00 01 at offset 4..7; x86_64 = 07 00 00 01.
         CPU="$(dd if="$TMP/inspect/lagom" bs=1 skip=4 count=4 2>/dev/null | od -A n -t x1 | tr -d ' \n')"
         if [ "$PKG_ARCH" = "arm64" ] && [ "$CPU" != "0c000001" ]; then
-            echo "error: this Lagom release was built for Intel macs, but this machine is Apple Silicon (or vice versa).
-       Install Rosetta, or build from source:
-         git clone https://github.com/$REPO && cd lagom && cargo install --path crates/lagom_cli" >&2
+            echo "error: the downloaded package is not an Apple Silicon binary (Mach-O cputype: $CPU).
+       This machine reports $ARCH; report the mismatch at https://github.com/$REPO/issues" >&2
             exit 1
         fi
         if [ "$PKG_ARCH" = "x64" ] && [ "$CPU" != "07000001" ]; then
-            echo "error: this Lagom release was built for Apple Silicon, but this machine is Intel.
-       Build from source instead:
-         git clone https://github.com/$REPO && cd lagom && cargo install --path crates/lagom_cli" >&2
+            echo "error: the downloaded package is not an Intel binary (Mach-O cputype: $CPU).
+       This machine reports $ARCH; report the mismatch at https://github.com/$REPO/issues" >&2
             exit 1
         fi
         ;;

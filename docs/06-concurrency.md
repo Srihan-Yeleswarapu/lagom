@@ -14,7 +14,7 @@
 7. **Atomics and memory ordering** — the expert API (`load with relaxed ordering` etc.), the ordering ladder, and the fence between safe and unsafe concurrency ([§14.5 of 00](00-architecture.md#145-atomics-and-lock-free-programming--expert)).
 8. **Scheduler contract** — work-stealing pool sizing, fair scheduling guarantees (propose: fairness best-effort, documented, no hard contract at v1), blocking-call policy (detection + diagnostic when a `can wait` task blocks a pool thread; **the stdlib marks every blocking API so the checker can warn; C calls are blocking by definition — a `can wait` function calling C must be flagged unless the wrapper provides an async variant**), and embedded/no-runtime behavior (tasks disabled, document the fallback).
 9. **Shutdown semantics** — region-join at `main`'s exit gives quiescence; unclosed channels with waiting senders at shutdown are a diagnostic, not a hang.
-10. **Task events for LOM (D-32)** — spawn/join/cancel events feed the observability model ([00 §26.5](00-architecture.md#265-the-lagom-observability-model-lom--the-9010-debugging-contract)); doc 09 owns the failure-report format.
+10. **Task events for LOM (D-32)** — spawn/start/end/join events feed the observability model ([00 §26.5](00-architecture.md#265-the-lagom-observability-model-lom--the-9010-debugging-contract)); doc 09 owns the failure-report format. Cancel is reserved with the rest of cancellation: v0.1 has no cancellation semantics, so no cancel event is emitted.
 
 ## Decisions inherited from 00 (binding here)
 
@@ -26,6 +26,14 @@
 - ~~Supervision semantics for task regions~~ — **resolved:** fail-fast by default, `keep going` per-task override (structured-concurrency precedent; spec here).
 - Timer/timeout primitives: builtin (`wait for 2 seconds`?) or stdlib-only? (Propose: stdlib; decide at M2.)
 - ~~Does `repeat for each` over a channel close the channel at loop exit?~~ — **resolved:** no — explicit close.
+
+## M3 LOM task-event record (2026-11)
+
+The interpreter and native runtime emit the same dev-only lifecycle events at the same points: spawn when a task is queued, start when the join reaches it, end after its body returns (carrying `failed`, even for `keep going`), and one join count after the region's queued bodies have run. The failure report and timeline render them from one shared `LomEvent`/`TraceStep` definition, so the backends cannot drift in wording or order. The ring stays bounded and reports drops; a task queued before an earlier failure can appear as a spawn with no start, which is the honest observation. Pinned by `crates/lagom_driver/tests/integration.rs::task_lom_events_match_across_backends` and the `lagom_mir` rendering test.
+
+## M3 actor-pattern record (2026-12)
+
+Actors are a **library pattern**, not a named stdlib module in v0.1. The language already ships the two primitives the pattern is made of — a task owns its state and a typed channel is its inbox — and the structured-task region gives the join and failure supervision. That is the D-24 composition, and it is deliberately not a second concurrency vocabulary: an `actor` class would add a new word for "a task with a channel" before any validated program needs it. A package can build the pattern without compiler support; [validation/actors.lagom](../validation/actors.lagom) is the working statement of it (two actors, one request/reply channel each, joined by the enclosing region), pinned by `crates/lagom_driver/tests/actor_pattern.rs` on both backends. This is a scope correction to 00 §14's "stdlib provides it at M3": the stdlib is a set of compiler-builtin modules, and the honest ship is the pattern plus its validated example, not a module that would only wrap two existing primitives.
 
 ## Cross-references
 

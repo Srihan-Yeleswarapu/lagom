@@ -9,6 +9,132 @@
 /// The write-up for a code, if one exists.
 pub fn lookup(code: &str) -> Option<String> {
     let body = match code {
+        "E0400" => (
+            "`unsafe because` needs a one-line reason.",
+            "The word `because` promises a reason. A bare `because` leaves the contract empty, so a reader cannot tell what the escape hatch is for — and there is nothing to review later. Write the reason as words on the same line as `unsafe`.",
+            "unsafe because reading a device register",
+            "Unsafe regions (18.1)",
+        ),
+        "E0401" => (
+            "This `unsafe` region does not say why it is unsafe.",
+            "Every `unsafe` region is accountable: the `because` line is the contract that says what justifies leaving the safe language. Without it the region is an unexplained escape hatch, so the compiler refuses it rather than letting an unexplained risk ship. Unsafe is not forbidden here — it is reviewed.",
+            "unsafe because calling a C function that needs a raw buffer",
+            "Unsafe regions (18.1)",
+        ),
+        "E0402" => (
+            "This is a shared field — only its class's methods may touch it.",
+            "A `shared` field is guarded by its class: entering a method acquires the lock and holds it for the whole method body, which is what makes the field safe to share between tasks. A read or write from outside a method would bypass that guard, so the checker refuses it. Add a method that does the work, and call the method.",
+            "add a method to the class that touches the field, then call the method",
+            "Shared fields and guards (14.4)",
+        ),
+        "E0403" => (
+            "A `shared` field must say its guard.",
+            "A `shared` field is reached by several tasks, so the class must say what protects it: `has shared count of type number guarded by a lock`. The guard is acquired on method entry and held for the whole body; without it, the field would be shared with no protection. The reverse is also refused — an ordinary field has nothing to guard.",
+            "has shared count of type number guarded by a lock",
+            "Shared fields and guards (14.4)",
+        ),
+        "E0404" => (
+            "This value was given away.",
+            "An `owned` parameter takes the value from the caller: after the call, the callee owns it. Using it again would read something that is no longer yours. Make a copy before the call, or pass the copy; if the later use is the point, change the parameter to `borrowed`.",
+            "make copy equal to value",
+            "Ownership and borrowing (9.6)",
+        ),
+        "E0405" => (
+            "A borrowed value cannot be given back.",
+            "A borrow is a loan for the call, not a gift: the caller still owns the value, and returning the loan would outlive the owner. Return an owned copy, or return a class reference, or take a continuation.",
+            "return an owned result instead of the borrowed parameter",
+            "Ownership and borrowing (9.6)",
+        ),
+        "E0406" => (
+            "This function uses ownership modes — call it inside `within owning`.",
+            "`owned` and `borrowed` mark how a value transfers during the call (9.6). That discipline is only in force inside `within owning`, so a call outside the region cannot be checked.",
+            "within owning",
+            "Ownership and borrowing (9.6)",
+        ),
+        "E0407" => (
+            "M3 understands `within owning`; arenas arrive at M4.",
+            "The ownership region is the expert tier's zero-cost region (9.6). Allocator-backed arenas (9.8) are a later layer; this build refuses the region rather than pretending the allocations inside go to one.",
+            "within owning",
+            "Ownership and borrowing (9.6)",
+        ),
+        "E0408" => (
+            "A C function is called only inside `unsafe because …`.",
+            "A C call crosses the boundary where Lagom's guarantees stop: the C function may read raw memory, and its contract is the C library's. The `unsafe` region is where that risk is named and reviewed (18.1). Move the call into a region whose `because` says which library is being trusted and why.",
+            "unsafe because calling libc for the absolute value",
+            "The C boundary (17.2)",
+        ),
+        "E0409" => (
+            "This compile-time value cannot leave its region yet.",
+            "Value-level comptime embeds numbers, decimals, text, booleans, lists, maps, and pairs of those into the program. Structures, class instances, and closures carry shape or identity beyond the constant pool, so they cannot leave the region yet. Keep them inside the region, or export the values that describe them.",
+            "at compile time\n    make limit equal to 100",
+            "Compile-time evaluation (16.2)",
+        ),
+        "E0411" => (
+            "This compile-time constant's type is unknown.",
+            "Embedding a constant needs a known type. The usual cause is a call to a function that infers its return from `gives back` without a `returns` clause: the checker keeps that type permissive, so the compile-time boundary cannot embed it. Add the explicit `returns` clause.",
+            "returns a number",
+            "Compile-time evaluation (16.2)",
+        ),
+        "E0415" => (
+            "An exported function cannot fail.",
+            "A C caller sees one return value and no Lagom failure channel, so the exported boundary cannot promise `can fail`. Handle the failure inside the function and return a status or sentinel the C caller can inspect; keep the readable `can fail` API as an ordinary Lagom wrapper around it.",
+            "export function lagom open\n    takes a C string called path\n    returns a C number",
+            "Being called from C (17.3)",
+        ),
+        "E0416" => (
+            "This type cannot cross the C boundary.",
+            "An exported signature carries C's scalar and string types: `C number` (int64_t), `C decimal` (double), and `C string` (const char *). Lists, maps, options, structures, and classes have no agreed C layout, and ownership modes describe an internal transfer C cannot join.",
+            "takes a C number called n",
+            "Being called from C (17.3)",
+        ),
+        "E0417" => (
+            "An exported function must say `returns`.",
+            "The generated C header needs the function's exact C return type. There is no `void` spelling in this build, so name the value the function hands back (for example `returns a C number`).",
+            "returns a C number",
+            "Being called from C (17.3)",
+        ),
+        "E0420" => (
+            "This exported name is not usable as a C function name.",
+            "The generated header must parse as C and C++. A C/C++ keyword cannot name a function, and a leading underscore is reserved to the C implementation. Rename the exported function; a `lagom_` prefix keeps it out of the way.",
+            "export function lagom total",
+            "Being called from C (17.3)",
+        ),
+        "E0419" => (
+            "Two exported functions would become one C symbol.",
+            "An exported name's words join with underscores, so `a b` and `a_b` both become `a_b`. A C symbol identifies exactly one function; rename one of them.",
+            "export function lagom add",
+            "Being called from C (17.3)",
+        ),
+        "E0418" => (
+            "This name is reserved for the generated library surface.",
+            "The compiler emits `lagom_main`, `lagom_library_init`, `lagom_free_string`, the `lagom_c_export_*` wrappers, and the runtime's `rt_*` functions into every library build. An export with one of those symbols would collide with (or override) generated code instead of naming a new C entry point.",
+            "export function lagom greet",
+            "Being called from C (17.3)",
+        ),
+        "E0414" => (
+            "A property belongs in a test.",
+            "`try many random` samples inputs and asserts with `check that`, and `lagom test` is what runs it and reports the counterexample. A test is not part of the released program, so the sampled inputs never ship.",
+            "test \"addition is commutative\"",
+            "Property testing (26.3)",
+        ),
+        "E0412" => (
+            "`try` needs a positive number of trials or the word `many`.",
+            "A property samples inputs for each trial, and zero trials would prove nothing. Write a count (`try 50 random …`) or `try many random …` for the default 100.",
+            "try many random a from 1 to 10",
+            "Property testing (26.3)",
+        ),
+        "E0413" => (
+            "A property's sampled bounds must be numbers.",
+            "`try many random` samples whole numbers between the `from` and `to` bounds, so both bounds must be numeric expressions.",
+            "try many random a from 1 to 10",
+            "Property testing (26.3)",
+        ),
+        "E0410" => (
+            "An `at compile time` region failed.",
+            "Compile-time work runs while the program is being built, so a failure there stops the build: the constants it was meant to produce do not exist. Fix the failing computation (or handle the failure inside the region) and build again.",
+            "at compile time\n    make limit equal to compute the limit",
+            "Compile-time evaluation (16.2)",
+        ),
         "E0330" => (
             "A name can only mean one thing.",
             "You made the same name twice. If you need a second value, pick a different name; if you want to change the value, make the first one `changing` and use `set`.",

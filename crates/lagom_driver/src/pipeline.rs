@@ -50,10 +50,13 @@ pub fn frontend(src: &str) -> Result<Frontend, FrontendError> {
         return Err(FrontendError::Diagnostics(errors));
     }
     let hir = lagom_hir::lower(checked);
-    let mir = lagom_mir::lower(hir);
+    let mut mir = lagom_mir::lower(hir);
     if let Err(message) = lagom_mir::verify(&mir) {
         return Err(FrontendError::Internal { stage: "MIR verify", message });
     }
+    // 16.2: compile-time regions run here, before any backend sees the
+    // program; their exported constants are embedded into the entry.
+    crate::comptime::evaluate(&mut mir, src)?;
     let has_entry = mir
         .items
         .iter()

@@ -31,9 +31,11 @@ use lagom_sema::Type;
 use lagom_mir::{
     BinOp, BlockId, Conv, EventRing, FileOp, FormatPart, Instr, LocalId, LomConfig, LomEvent,
     NetOp,
-    MathOp, MirFunction, MirItem, MirProgram, Operand, Term, TextOp, UnOp, failure_report,
-    instrument,
+    MathOp, MirForeign, MirFunction, MirItem, MirProgram, Operand, Term, TextOp, UnOp,
+    failure_report, instrument,
 };
+
+mod ffi;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -224,6 +226,30 @@ enum Exit {
     Fail(String),
     /// A panic: aborts everything (not catchable).
     Trap(Trap),
+    /// `lagom debug`'s `quit`: stop the run without a failure. The debugger
+    /// is the only installer of a hook, so a normal run never sees this.
+    DebugStop,
+}
+
+/// The debugger's hook into the interpreter (§26 tooling, M3). `wants` is
+/// consulted before every instruction (cheap, no snapshot); `pause` is called
+/// only when it answers true and receives the frame's named locals. Returning
+/// false from `pause` stops the run with an ordinary completed outcome.
+pub trait DebugHook {
+    fn wants(&mut self, function: &str, span: Span) -> bool;
+    fn pause(&mut self, function: &str, span: Span, locals: &[(String, String)]) -> bool;
+    /// A pause inside a task body. The default keeps the ordinary frame
+    /// behavior; frontends override it to name the spawning function.
+    fn pause_task(
+        &mut self,
+        function: &str,
+        task_owner: &str,
+        span: Span,
+        locals: &[(String, String)],
+    ) -> bool {
+        let _ = task_owner;
+        self.pause(function, span, locals)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -238,6 +264,11 @@ pub struct Host {
     pub stdin: Vec<String>,
     /// Everything `say` printed, in order.
     pub stdout: Vec<String>,
+    /// A live tap for each line just printed, before the run ends (the DAP
+    /// adapter turns these into `output` events while the program runs).
+    /// `stdout` remains the full transcript; a run without a tap behaves
+    /// exactly as before.
+    pub on_output: Option<Box<dyn FnMut(&str)>>,
     /// The working directory for file operations (§19.1's `files` module).
     /// Tests point it at a temp dir; the CLI leaves it at the process cwd.
     pub workdir: std::path::PathBuf,
@@ -254,18 +285,18 @@ pub type AskHook = Box<dyn FnMut(&str, &[String]) -> Option<String>>;
 
 impl Host {
     pub fn new(stdin: Vec<String>) -> Host {
-        Host { stdin, stdout: Vec::new(), workdir: std::env::current_dir().unwrap_or_default(), ask_hook: None, rng: 0x2545_F491_4F6C_DD1D }
+        Host { stdin, stdout: Vec::new(), on_output: None, workdir: std::env::current_dir().unwrap_or_default(), ask_hook: None, rng: 0x2545_F491_4F6C_DD1D }
     }
 
     /// A fixed seed, for replay-determinism tests.
     pub fn with_seed(stdin: Vec<String>, seed: u64) -> Host {
-        Host { stdin, stdout: Vec::new(), workdir: std::env::current_dir().unwrap_or_default(), ask_hook: None, rng: seed | 1 }
+        Host { stdin, stdout: Vec::new(), on_output: None, workdir: std::env::current_dir().unwrap_or_default(), ask_hook: None, rng: seed | 1 }
     }
 
     /// A host pinned to a working directory (file-op tests, validation
     /// projects running in a sandbox dir).
     pub fn with_workdir(stdin: Vec<String>, dir: std::path::PathBuf) -> Host {
-        Host { stdin, stdout: Vec::new(), workdir: dir, ask_hook: None, rng: 0x2545_F491_4F6C_DD1D }
+        Host { stdin, stdout: Vec::new(), on_output: None, workdir: dir, ask_hook: None, rng: 0x2545_F491_4F6C_DD1D }
     }
 
 
@@ -310,6 +341,41 @@ pub struct TestOutcome {
     pub report: Option<String>,
 }
 
+/// The fixed budget for task-run records (26.5: observability never grows
+/// without bound). The profile reports what was omitted.
+pub const TASK_RUN_BUDGET: usize = 256;
+
+/// One completed `start a task` body, for `lagom profile`'s per-task view.
+/// Durations are wall-clock and include the task body's own function calls;
+/// `failed` records a task failure even when `keep going` consumed it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskRun {
+    pub function: String,
+    pub elapsed: std::time::Duration,
+    pub failed: bool,
+}
+
+/// The fixed budget for distinct functions in the profile's inclusive-time
+/// table. At most this many user functions are named; the profile reports
+/// any omitted names rather than hiding truncation.
+pub const FUNCTION_TIME_BUDGET: usize = 256;
+
+/// The fixed budget for distinct functions in the profile's call-count
+/// table. Counts themselves are exact; names beyond this budget are counted
+/// as omitted calls so the profile can say its view is incomplete.
+pub const FUNCTION_CALL_BUDGET: usize = 256;
+
+/// Inclusive wall-clock time spent in one called function across a profiled
+/// run. `elapsed` includes callees and excludes the entry frame (`main`),
+/// matching the call-count rows. A recursive function's time is counted in
+/// every active call, so this table is not additive.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionTime {
+    pub function: String,
+    pub elapsed: std::time::Duration,
+    pub runs: u64,
+}
+
 pub struct Interp {
     pub host: Host,
     /// The LOM ring — present only in dev builds (release records nothing:
@@ -333,8 +399,14 @@ pub struct Interp {
     /// a rooted object's last reference would never disappear and its
     /// finalizer would never run. Empty outside a run.
     entry_scope: Vec<(String, Type, String)>,
+    /// The same final bindings' actual values (26.4's REPL shows the printed
+    /// form; comptime needs the value itself to embed it).
+    entry_values: Vec<(String, Value)>,
     /// 10.4 finalizers: class name → the `deinit <class>` function.
     deinits: HashMap<String, String>,
+    /// 17.2: foreign display name → its library/symbol/signature. Calls to
+    /// these names execute through `ffi` instead of `call_user`.
+    foreign: HashMap<String, MirForeign>,
     /// 12.3/10.6 body-side dispatch: interface name → (class → implementing
     /// callee). A call to `iface <I> <m>` looks up the receiver's runtime
     /// class here — the vtable for "the concrete type is not known".
@@ -349,7 +421,38 @@ pub struct Interp {
     /// one region at a time); the join consumes the queue. Tasks spawned by
     /// different functions of one run share the queue — the join at the
     /// innermost region drains what that region spawned.
-    tasks: Vec<(Value, bool)>,
+    tasks: Vec<(Value, bool, String)>,
+    /// The spawning function and synthetic body of the task currently being
+    /// run, if any. The debugger uses them to label only the task's own frame,
+    /// not helpers it calls; execution ignores both.
+    task_owner: Option<String>,
+    task_body: Option<String>,
+    /// `lagom debug`'s breakpoint/step hook; `None` for every other run.
+    debug: Option<Box<dyn DebugHook>>,
+    /// Completed task bodies in execution order — `lagom profile`'s per-task
+    /// view, capped at [`TASK_RUN_BUDGET`]. Purely observational: recording
+    /// never changes task semantics.
+    task_runs: Vec<TaskRun>,
+    /// Task runs omitted after the budget was exhausted.
+    task_runs_dropped: usize,
+    /// Whether this run records per-function wall-clock time. Off for
+    /// ordinary dev/debug runs (no clock read per call); `lagom profile`
+    /// turns it on before the run starts.
+    profile: bool,
+    /// Inclusive function time for `lagom profile`, in first-call order.
+    function_times: Vec<FunctionTime>,
+    /// Calls not timed because the [`FUNCTION_TIME_BUDGET`] name table was
+    /// already full.
+    function_times_dropped: usize,
+    /// Exact called-function counts when profiling; independent of the
+    /// bounded LOM ring, whose oldest events are evicted on long runs.
+    function_calls: Vec<(String, u64)>,
+    /// Calls not counted because the [`FUNCTION_CALL_BUDGET`] name table was
+    /// already full.
+    function_calls_dropped: usize,
+    /// Active called functions, outermost first (the entry frame `main` is
+    /// implicit). Failure events snapshot it for the report's call chain.
+    call_stack: Vec<String>,
 }
 
 /// The interpreter's net registry: open listeners and connections by
@@ -406,10 +509,28 @@ impl Interp {
             net: NetRegistry::default(),
             struct_fields,
             entry_scope: Vec::new(),
+            entry_values: Vec::new(),
             deinits,
             iface_dispatch,
+            foreign: prog
+                .foreign
+                .iter()
+                .cloned()
+                .map(|f| (f.name.clone(), f))
+                .collect(),
             id: NEXT_INTERP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             tasks: Vec::new(),
+            task_owner: None,
+            task_body: None,
+            debug: None,
+            task_runs: Vec::new(),
+            task_runs_dropped: 0,
+            profile: false,
+            function_times: Vec::new(),
+            function_times_dropped: 0,
+            function_calls: Vec::new(),
+            function_calls_dropped: 0,
+            call_stack: Vec::new(),
         }
     }
 
@@ -421,11 +542,67 @@ impl Interp {
         self.ring.as_ref()
     }
 
+    /// Completed task bodies in execution order (wall-clock durations).
+    pub fn task_runs(&self) -> &[TaskRun] {
+        &self.task_runs
+    }
+
+    /// Task runs omitted after [`TASK_RUN_BUDGET`] was reached.
+    pub fn task_runs_dropped(&self) -> usize {
+        self.task_runs_dropped
+    }
+
+    /// Enable per-function inclusive-time recording. Must be set before
+    /// `run`; ordinary dev and debug runs leave it off.
+    pub fn set_profile(&mut self, on: bool) {
+        self.profile = on;
+    }
+
+    /// Whether this run has the profiler's exact counters enabled.
+    pub fn is_profiled(&self) -> bool {
+        self.profile
+    }
+
+    /// Exact per-function call counts in first-call order. Only populated
+    /// when [`Interp::set_profile`] was enabled before the run.
+    pub fn function_calls(&self) -> &[(String, u64)] {
+        &self.function_calls
+    }
+
+    /// Calls not counted because [`FUNCTION_CALL_BUDGET`] names were already
+    /// recorded.
+    pub fn function_calls_dropped(&self) -> usize {
+        self.function_calls_dropped
+    }
+
+    /// Inclusive per-function time in first-call order.
+    pub fn function_times(&self) -> &[FunctionTime] {
+        &self.function_times
+    }
+
+    /// Calls not timed because the [`FUNCTION_TIME_BUDGET`] name table was
+    /// already full.
+    pub fn function_times_dropped(&self) -> usize {
+        self.function_times_dropped
+    }
+
+    /// Install the debugger hook (`lagom debug`). The hook sees every
+    /// instruction before it executes; anything else runs untouched.
+    pub fn set_debug(&mut self, hook: Box<dyn DebugHook>) {
+        self.debug = Some(hook);
+    }
+
     /// The entry frame's final named locals — `(name, type, printed value)`
     /// — filled by the last `run` of a program with a script body (26.4's
     /// REPL data). Printed, not live: see the field docs.
     pub fn entry_scope(&self) -> &[(String, Type, String)] {
         &self.entry_scope
+    }
+
+    /// The entry frame's final named bindings as values (used by comptime to
+    /// embed what the region computed).
+    pub fn entry_values(&self) -> &[(String, Value)] {
+        &self.entry_values
     }
 
     /// Run the script body (§19.1) to completion, or to the first unhandled
@@ -460,12 +637,13 @@ impl Interp {
         // end-of-program cleanup, never skipped.
         self.drain_deinits(&functions);
         match outcome {
-            Ok(()) | Err(Exit::Return(_)) => RunOutcome::Completed,
+            Ok(()) | Err(Exit::Return(_)) | Err(Exit::DebugStop) => RunOutcome::Completed,
             Err(Exit::Fail(message)) => {
                 let report = self.ring.as_ref().map(|r| failure_report(r, &main.name, src));
                 RunOutcome::Failed { message, report }
             }
             Err(Exit::Trap(t)) => {
+                self.record_panic(&t.message);
                 let report = self.ring.as_ref().map(|r| failure_report(r, &main.name, src));
                 RunOutcome::Panicked { message: t.render(src), report }
             }
@@ -496,7 +674,7 @@ impl Interp {
         for t in tests {
             let outcome = self.call_function(t, &[], &functions);
             out.push(match outcome {
-                Ok(()) | Err(Exit::Return(_)) => TestOutcome {
+                Ok(()) | Err(Exit::Return(_)) | Err(Exit::DebugStop) => TestOutcome {
                     name: t.name.clone(),
                     passed: true,
                     message: None,
@@ -511,15 +689,18 @@ impl Interp {
                         .as_ref()
                         .map(|r| failure_report(r, &t.name, src)),
                 },
-                Err(Exit::Trap(trap)) => TestOutcome {
-                    name: t.name.clone(),
-                    passed: false,
-                    message: Some(trap.render(src)),
-                    report: self
-                        .ring
-                        .as_ref()
-                        .map(|r| failure_report(r, &t.name, src)),
-                },
+                Err(Exit::Trap(trap)) => {
+                    self.record_panic(&trap.message);
+                    TestOutcome {
+                        name: t.name.clone(),
+                        passed: false,
+                        message: Some(trap.render(src)),
+                        report: self
+                            .ring
+                            .as_ref()
+                            .map(|r| failure_report(r, &t.name, src)),
+                    }
+                }
             });
         }
         out
@@ -533,8 +714,9 @@ impl Interp {
     /// to its pad (catchable by `attempt`, unhandled otherwise).
     fn drain_tasks(&mut self, functions: &HashMap<&str, &MirFunction>) -> Result<(), String> {
         let tasks = std::mem::take(&mut self.tasks);
+        let joined = tasks.len();
         let mut first_failure: Option<String> = None;
-        for (task, keep_going) in tasks {
+        for (task, keep_going, owner) in tasks {
             let Value::Closure { function, captures } = task else {
                 continue;
             };
@@ -543,7 +725,37 @@ impl Interp {
             // body's list is exactly its captures, which `MakeClosure` packed
             // in formals-then-captures order... zero formals → captures only).
             let list = Value::List(captures);
-            match self.call_user(&function, vec![list], functions) {
+            self.record_task(LomEvent::TaskStart {
+                function: function.clone(),
+            });
+            // Task records are dev observability, not execution state: release
+            // runs pay no clock read, and dev runs stop at a fixed budget.
+            let started = self.dev.then(std::time::Instant::now);
+            let previous_owner = self.task_owner.replace(owner);
+            let previous_body = self.task_body.replace(function.clone());
+            let outcome = self.call_user(&function, vec![list], functions);
+            self.task_body = previous_body;
+            self.task_owner = previous_owner;
+            let failed = matches!(
+                &outcome,
+                CallResult::Fail(_) | CallResult::Exit(Exit::Trap(_))
+            );
+            self.record_task(LomEvent::TaskEnd {
+                function: function.clone(),
+                failed,
+            });
+            if let Some(started) = started {
+                if self.task_runs.len() < TASK_RUN_BUDGET {
+                    self.task_runs.push(TaskRun {
+                        function: function.clone(),
+                        elapsed: started.elapsed(),
+                        failed,
+                    });
+                } else {
+                    self.task_runs_dropped += 1;
+                }
+            }
+            match outcome {
                 CallResult::Done | CallResult::Value(_) => {}
                 CallResult::Fail(msg) => {
                     if !keep_going && first_failure.is_none() {
@@ -565,6 +777,9 @@ impl Interp {
                     }
                 }
             }
+        }
+        if joined > 0 {
+            self.record_task(LomEvent::TaskJoin { count: joined });
         }
         match first_failure {
             Some(msg) => Err(msg),
@@ -613,6 +828,67 @@ impl Interp {
         args: &[Value],
         functions: &HashMap<&str, &MirFunction>,
     ) -> Result<(), Exit> {
+        let track_frame = !f.is_entry;
+        if track_frame {
+            self.call_stack.push(f.name.clone());
+            if self.profile {
+                self.record_call(&f.name);
+            }
+        }
+        let started = self.profile.then(std::time::Instant::now);
+        let result = self.call_function_inner(f, args, functions);
+        if let Some(started) = started {
+            if !f.is_entry {
+                let elapsed = started.elapsed();
+                if let Some(record) = self
+                    .function_times
+                    .iter_mut()
+                    .find(|record| record.function == f.name)
+                {
+                    record.elapsed += elapsed;
+                    record.runs += 1;
+                } else if self.function_times.len() < FUNCTION_TIME_BUDGET {
+                    self.function_times.push(FunctionTime {
+                        function: f.name.clone(),
+                        elapsed,
+                        runs: 1,
+                    });
+                } else {
+                    self.function_times_dropped += 1;
+                }
+            }
+        }
+        // A trap ends the run and its report keeps the whole active stack;
+        // every other result has left this frame, so pop it.
+        if track_frame && !matches!(result, Err(Exit::Trap(_))) {
+            self.call_stack.pop();
+        }
+        result
+    }
+
+    /// Count a called function for `lagom profile`. Keeping this beside the
+    /// profiled timing (rather than deriving it from the ring) is what makes
+    /// the counts exact after the bounded ring starts evicting events.
+    fn record_call(&mut self, function: &str) {
+        if let Some(row) = self
+            .function_calls
+            .iter_mut()
+            .find(|(name, _)| name == function)
+        {
+            row.1 += 1;
+        } else if self.function_calls.len() < FUNCTION_CALL_BUDGET {
+            self.function_calls.push((function.to_string(), 1));
+        } else {
+            self.function_calls_dropped += 1;
+        }
+    }
+
+    fn call_function_inner(
+        &mut self,
+        f: &MirFunction,
+        args: &[Value],
+        functions: &HashMap<&str, &MirFunction>,
+    ) -> Result<(), Exit> {
         // One frame: locals indexed by LocalId.
         let mut locals: Vec<Value> = vec![Value::Nothing; f.locals.len()];
         for (i, param) in f.params.iter().enumerate() {
@@ -627,6 +903,34 @@ impl Interp {
             let pad = block.pad_on_fail;
             let mut jumped: Option<(BlockId, Option<String>)> = None;
             for instr in &block.instrs {
+                if let Some(hook) = &mut self.debug {
+                    if hook.wants(&f.name, instr.span()) {
+                        let snapshot: Vec<(String, String)> = f
+                            .locals
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, l)| !l.name.starts_with('%'))
+                            .map(|(i, l)| {
+                                (
+                                    l.name.clone(),
+                                    locals.get(i).cloned().unwrap_or(Value::Nothing).format(),
+                                )
+                            })
+                            .collect();
+                        let task_owner = self
+                            .task_body
+                            .as_deref()
+                            .filter(|body| *body == f.name)
+                            .and(self.task_owner.as_deref());
+                        let stopped = match task_owner {
+                            Some(owner) => hook.pause_task(&f.name, owner, instr.span(), &snapshot),
+                            None => hook.pause(&f.name, instr.span(), &snapshot),
+                        };
+                        if !stopped {
+                            return Err(Exit::DebugStop);
+                        }
+                    }
+                }
                 match self.exec_instr(instr, f, &mut locals, functions, pad) {
                     Step::Continue => {}
                     Step::Jump(next, msg) => {
@@ -696,6 +1000,18 @@ impl Interp {
                                 (l.name.clone(), l.ty.clone(), lv)
                             })
                             .collect();
+                        self.entry_values = f
+                            .locals
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, l)| !l.name.starts_with('%'))
+                            .map(|(i, l)| {
+                                (
+                                    l.name.clone(),
+                                    locals.get(i).cloned().unwrap_or(Value::Nothing),
+                                )
+                            })
+                            .collect();
                     }
                     return Err(Exit::Return(v));
                 }
@@ -748,8 +1064,38 @@ impl Interp {
     }
 
     fn record_fail(&mut self, message: &str) {
+        let function = self
+            .call_stack
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "main".to_string());
+        let stack = self.call_stack.clone();
         if let Some(ring) = &mut self.ring {
-            ring.push(LomEvent::Failure { message: message.to_string() });
+            ring.push(LomEvent::Failure {
+                message: message.to_string(),
+                function,
+                stack,
+            });
+        }
+    }
+
+    /// A trap records its failure exactly like the native runtime's report
+    /// boundary: only when the ring does not already end with a failure.
+    fn record_panic(&mut self, message: &str) {
+        let function = self
+            .call_stack
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "main".to_string());
+        let stack = self.call_stack.clone();
+        if let Some(ring) = &mut self.ring {
+            if !matches!(ring.events().last(), Some(LomEvent::Failure { .. })) {
+                ring.push(LomEvent::Failure {
+                    message: message.to_string(),
+                    function,
+                    stack,
+                });
+            }
         }
     }
 
@@ -762,9 +1108,26 @@ impl Interp {
         }
     }
 
+    fn record_exit(&mut self, function: &str, value: &str) {
+        if let Some(ring) = &mut self.ring {
+            ring.push(LomEvent::FunctionExit {
+                function: function.to_string(),
+                value: value.to_string(),
+            });
+        }
+    }
+
     fn record_bind(&mut self, name: &str, value: &str, site: usize) {
         if let Some(ring) = &mut self.ring {
             ring.push(LomEvent::Bind { name: name.to_string(), value: value.to_string(), site });
+        }
+    }
+
+    /// Task lifecycle events (doc 06 §10) share the LOM ring with function
+    /// and binding events; release runs have no ring and record nothing.
+    fn record_task(&mut self, event: LomEvent) {
+        if let Some(ring) = &mut self.ring {
+            ring.push(event);
         }
     }
 
@@ -822,6 +1185,20 @@ impl Interp {
                 for a in args {
                     vals.push(self.read(a, locals));
                 }
+                // 17.2: a declared C function is a foreign call, not a lookup
+                // in this program's function table.
+                if let Some(sig) = self.foreign.get(callee).cloned() {
+                    return match ffi::call(&sig, &vals) {
+                        Ok(v) => {
+                            locals[dest.0] = v;
+                            Step::Continue
+                        }
+                        Err(msg) => {
+                            self.record_fail(&msg);
+                            route_fail(msg, pad)
+                        }
+                    };
+                }
                 match self.call_user(callee, vals, functions) {
                     CallResult::Done => {
                         locals[dest.0] = Value::Nothing;
@@ -840,7 +1217,11 @@ impl Interp {
             }
             Instr::Say { value, .. } => {
                 let v = self.read(value, locals);
-                self.host.stdout.push(v.format());
+                let line = v.format();
+                self.host.stdout.push(line.clone());
+                if let Some(sink) = &mut self.host.on_output {
+                    sink(&line);
+                }
                 Step::Continue
             }
             Instr::Ask { dest, question, span } => {
@@ -850,6 +1231,9 @@ impl Interp {
                 let prompt = q.format();
                 let transcript_before = if self.host.stdin.is_empty() { self.host.stdout.clone() } else { Vec::new() };
                 self.host.stdout.push(prompt.clone());
+                if let Some(sink) = &mut self.host.on_output {
+                    sink(&prompt);
+                }
                 let answer = match self.host.stdin.pop_front_line() {
                     Some(line) => Some(line),
                     None => match self.host.ask_hook.as_mut() {
@@ -1027,6 +1411,33 @@ impl Interp {
                         message: format!(
                             "`at` reads a list, a map, or text, but {} at {} is not one.",
                             b.format(),
+                            i.format()
+                        ),
+                        span: *span,
+                    })),
+                }
+            }
+            Instr::MapEntryAt { dest, map, index, span } => {
+                let m = self.read(map, locals);
+                let i = self.read(index, locals);
+                match (m, i) {
+                    (Value::Map(entries), Value::Number(n)) => {
+                        match index_of(entries.len(), n, *span) {
+                            Ok(ix) => {
+                                let (k, v) = &entries[ix];
+                                locals[dest.0] = Value::Pair(
+                                    Box::new(k.clone()),
+                                    Box::new(v.clone()),
+                                );
+                                Step::Continue
+                            }
+                            Err(t) => route_index_error(t, pad),
+                        }
+                    }
+                    (m, i) => Step::Exit(Exit::Trap(Trap {
+                        message: format!(
+                            "map iteration needs a map and a position, but got {} at {}.",
+                            m.format(),
                             i.format()
                         ),
                         span: *span,
@@ -1235,7 +1646,7 @@ impl Interp {
                 };
                 Step::Continue
             }
-            Instr::Check { value, cmp, span } => {
+            Instr::Check { value, cmp, context, span } => {
                 let v = self.read(value, locals);
                 if matches!(v, Value::Boolean(true)) {
                     return Step::Continue;
@@ -1253,6 +1664,18 @@ impl Interp {
                         )
                     }
                     None => "check failed".to_string(),
+                };
+                // A property failure names the sampled inputs that broke it.
+                let detail = if context.is_empty() {
+                    detail
+                } else {
+                    let sampled: Vec<String> = context
+                        .iter()
+                        .map(|(name, op)| {
+                            format!("{name} = {}", self.read(op, locals).format())
+                        })
+                        .collect();
+                    format!("{detail} (counterexample: {})", sampled.join(", "))
                 };
                 Step::Exit(Exit::Trap(Trap { message: detail, span: *span }))
             }
@@ -1342,8 +1765,19 @@ impl Interp {
             Instr::SpawnTask { f, keep_going, span } => {
                 let fv = self.read(f, locals);
                 match fv {
-                    Value::Closure { .. } => {
-                        self.tasks.push((fv, *keep_going));
+                    Value::Closure { ref function, .. } => {
+                        let function = function.clone();
+                        let owner = self
+                            .call_stack
+                            .last()
+                            .cloned()
+                            .unwrap_or_else(|| "main".to_string());
+                        self.record_task(LomEvent::TaskSpawn {
+                            function,
+                            owner: owner.clone(),
+                            keep_going: *keep_going,
+                        });
+                        self.tasks.push((fv, *keep_going, owner));
                         Step::Continue
                     }
                     other => Step::Exit(Exit::Trap(Trap {
@@ -1597,6 +2031,13 @@ impl Interp {
                         rendered.push((n.clone(), v.format()));
                     }
                     self.record_entry(function, &rendered);
+                }
+                Step::Continue
+            }
+            Instr::EventFunctionExit { function, value } => {
+                if self.dev {
+                    let v = self.read(value, locals);
+                    self.record_exit(function, &v.format());
                 }
                 Step::Continue
             }
@@ -2127,6 +2568,7 @@ impl Interp {
             }
             Err(Exit::Fail(m)) => CallResult::Fail(m),
             Err(Exit::Trap(t)) => CallResult::Exit(Exit::Trap(t)),
+            Err(Exit::DebugStop) => CallResult::Exit(Exit::DebugStop),
         }
     }
 }

@@ -1,0 +1,10 @@
+# Property testing (26.3): sample inputs, assert once per trial, and name the
+# counterexample when a trial fails. `lagom test` runs this block.
+
+test "addition is commutative"
+    try many random n from 1 to 100, m from 1 to 100
+        check that n plus m is equal to m plus n
+
+test "every sampled value is in range"
+    try 20 random n from 5 to 10
+        check that n is at least 5 and n is at most 10

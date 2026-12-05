@@ -1,0 +1,46 @@
+{
+  "id": "interop.unsafe",
+  "title": "Say why unsafe code is safe",
+  "objective": "Wrap a risky operation in unsafe because, and see why the compiler refuses an unsafe block with no reason.",
+  "minutes": 6,
+  "body": [
+    {
+      "type": "p",
+      "text": "Lagom checks most programs completely. At the edges — a call into C, a raw buffer, a promise the compiler cannot verify — it asks you to mark the spot with unsafe. The marking is not a switch that turns checking off; it is a place where a person takes responsibility for the part the compiler cannot see."
+    },
+    {
+      "type": "code",
+      "title": "A reasoned region",
+      "language": "lagom",
+      "code": "unsafe because calling libc for the absolute value\n    make n equal to 0 - 42\n    say labs n\n"
+    },
+    {
+      "type": "p",
+      "text": "because is the contract review. Write a short reason that names what is being trusted and why that trust is reasonable. A future reader — or you, in six months — should be able to check the claim without reconstructing the whole program."
+    },
+    {
+      "type": "p",
+      "text": "A bare unsafe is a compile error, E0401: the region does not say why. The fix is not to delete unsafe, and not to move the risky operation somewhere else. The fix is to say what makes it safe here."
+    },
+    {
+      "type": "code",
+      "title": "Refused: no reason",
+      "language": "lagom",
+      "code": "unsafe\n    say \"raw\"\n"
+    },
+    {
+      "type": "code",
+      "title": "The teaching page for the refusal",
+      "language": "sh",
+      "code": "lagom explain E0401\n"
+    },
+    {
+      "type": "p",
+      "text": "The reason is part of the program. The formatter keeps it, so a formatting pass can never quietly remove the accountability that made the region acceptable."
+    },
+    {
+      "type": "note",
+      "text": "unsafe is expert-tier syntax. A beginner writing lessons, lists, loops and functions never needs it. It exists so that the code which really does need a raw operation can stay inside the same language, with its risk written down."
+    }
+  ]
+}

@@ -12,12 +12,19 @@
 //! at the command list.
 
 mod args;
+mod bench;
 mod check;
 mod doc_cmd;
 mod explain;
 mod explain_cmd;
 mod fmt;
 mod fmt_cmd;
+mod fuzz;
+mod bind;
+mod dap;
+mod debug;
+mod teaching;
+mod audit;
 mod help;
 mod license;
 mod lsp;
@@ -25,6 +32,7 @@ mod new;
 mod packages;
 mod play;
 mod profile;
+mod registry;
 mod run;
 mod template;
 mod test;
@@ -70,7 +78,13 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         "doc" => doc_cmd::cmd_doc(rest),
         "add" => packages::cmd_add(rest),
         "remove" => packages::cmd_remove(rest),
+        "publish" => registry::cmd_publish(rest),
         "profile" => profile::cmd_profile(rest),
+        "bench" => bench::cmd_bench(rest),
+        "fuzz" => fuzz::cmd_fuzz(rest),
+        "bind" => bind::cmd_bind(rest),
+        "debug" => debug::cmd_debug(rest),
+        "audit" => audit::cmd_audit(rest),
         "build" => run::cmd_build(rest),
         "test" => test::cmd_test(rest),
         "check" => check::cmd_check(rest),

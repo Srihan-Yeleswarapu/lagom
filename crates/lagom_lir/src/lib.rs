@@ -46,6 +46,45 @@ pub struct LirProgram {
     pub iface_dispatch: Vec<(String, Vec<(String, String)>)>,
     /// The function name invoked by the entry shim's `lagom_main`.
     pub entry: String,
+    /// 17.3: the C-ABI exports, in declaration order. Codegen emits one
+    /// wrapper each; `lagom build --library` writes the matching header.
+    pub exports: Vec<LirExport>,
+}
+
+/// 17.3: the C type an exported signature position carries. The bridge is
+/// deliberately small: C's integer, its double, and a NUL-terminated string.
+pub use lagom_ast::c_symbol;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportAbi {
+    /// `C number` - `int64_t` by value.
+    Number,
+    /// `C decimal` - `double` by value.
+    Decimal,
+    /// `C string` - `const char *` in, owned `char *` out.
+    Text,
+}
+
+impl ExportAbi {
+    /// The C spelling used in the generated header.
+    pub fn c_type(self, param: bool) -> &'static str {
+        match self {
+            ExportAbi::Number => "int64_t",
+            ExportAbi::Decimal => "double",
+            ExportAbi::Text if param => "const char *",
+            ExportAbi::Text => "char *",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LirExport {
+    /// The internal Lagom function the wrapper calls.
+    pub function: String,
+    /// The public C symbol (`lagom add` -> `lagom_add`).
+    pub symbol: String,
+    pub params: Vec<ExportAbi>,
+    pub ret: ExportAbi,
 }
 
 impl LirProgram {
@@ -133,6 +172,19 @@ pub enum LirInstr {
     Binary { dest: SlotId, op: i64, left: LirOperand, right: LirOperand, line: i64 },
     /// `dest = callee(args…)` — a user call; the failed flag is explicit.
     Call { dest: SlotId, callee: String, args: Vec<LirOperand>, line: i64 },
+    /// 17.2: a direct C call. The symbol is extern; the driver links the
+    /// declared library. Only C number/C decimal shapes reach LIR (the driver
+    /// refuses string signatures for the native backend).
+    CallForeign {
+        dest: SlotId,
+        symbol: String,
+        args: Vec<LirOperand>,
+        arg_decimals: Vec<bool>,
+        arg_strings: Vec<bool>,
+        ret_decimal: bool,
+        ret_string: bool,
+        line: i64,
+    },
     /// `dest = iface <I> <m>(receiver, args…)` (12.3/10.6): vtable dispatch
     /// on the receiver's runtime class — the native counterpart of the
     /// interpreter's `iface_dispatch` lookup. Failure rides the out triple
@@ -159,6 +211,8 @@ pub enum LirInstr {
     FieldSet { base: SlotId, field: StrId, value: LirOperand, line: i64 },
     /// `dest = base[index]` — list index read or map key lookup.
     IndexGet { dest: SlotId, base: LirOperand, index: LirOperand, line: i64 },
+    /// `dest = map[index]` by insertion position (map iteration).
+    MapEntryAt { dest: SlotId, map: LirOperand, index: LirOperand, line: i64 },
     /// `base[index] = value`.
     IndexSet { base: SlotId, index: LirOperand, value: LirOperand, line: i64 },
     /// `dest = [a, b, …]`.
@@ -233,6 +287,8 @@ pub enum LirInstr {
     // them in this very lowering (the release-identity boundary) -----
     /// Function-entry probe with argument snapshots.
     LomEntry { function: StrId, args: Vec<(StrId, LirOperand)> },
+    /// Function-exit probe with the returned value's snapshot.
+    LomExit { function: StrId, value: LirOperand },
     /// Binding-record probe (`site` = byte offset for the line number).
     LomBind { name: StrId, value: LirOperand, site: i64 },
     /// Failure-record probe (before a `Fail` term / routed failure).
@@ -288,13 +344,31 @@ pub fn lower(prog: &MirProgram, dev: bool) -> LirProgram {
     // never in native code. LIR carries the script and functions only, so
     // `lagom build`/`lagom run` are unaffected by tests and the entry is
     // always the script body.
+    // 17.2: foreign calls lower to direct external calls. The signature is
+    // reduced to the one distinction codegen needs: number vs decimal.
+    let foreign: std::collections::HashMap<String, ForeignSig> = prog
+        .foreign
+        .iter()
+        .map(|f| {
+            (
+                f.name.clone(),
+                ForeignSig {
+                    symbol: f.symbol.clone(),
+                    arg_decimals: (0..f.params.len()).map(|i| f.param_is_decimal(i)).collect(),
+                    arg_strings: (0..f.params.len()).map(|i| f.param_is_string(i)).collect(),
+                    ret_decimal: f.ret_is_decimal(),
+                    ret_string: f.ret_is_string(),
+                },
+            )
+        })
+        .collect();
     let mut functions = Vec::new();
     for item in &prog.items {
         match item {
             lagom_mir::MirItem::Main(f) | lagom_mir::MirItem::Function(f) => {
-                functions.push(lower_function(f, dev, &mut inr))
+                functions.push(lower_function(f, dev, &mut inr, &foreign))
             }
-            lagom_mir::MirItem::Test(_) => {}
+            lagom_mir::MirItem::Test(_) | lagom_mir::MirItem::Comptime(_) => {}
         }
     }
 
@@ -302,6 +376,36 @@ pub fn lower(prog: &MirProgram, dev: bool) -> LirProgram {
     // statements (a library of functions, or tests only) has no script to
     // run — the native binary initializes the runtime and exits 0 (tests
     // stay on the interpreter per S-12).
+    // 17.3: exported functions become C wrappers. Sema has already refused
+    // anything outside the bridge types, so a missing ABI mapping here is a
+    // compiler bug. Fail loudly instead of silently emitting a header and a
+    // library that omit a symbol the program declared.
+    let exports: Vec<LirExport> = prog
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            lagom_mir::MirItem::Function(f) if f.exported => Some(LirExport {
+                function: f.name.clone(),
+                symbol: c_symbol(&f.name),
+                params: f
+                    .params
+                    .iter()
+                    .map(|id| {
+                        export_abi(&f.local(*id).ty)
+                            .expect("sema validates exported parameter types")
+                    })
+                    .collect(),
+                ret: export_abi(
+                    f.ret
+                        .as_ref()
+                        .expect("sema requires an exported function to declare returns"),
+                )
+                .expect("sema validates an exported return type"),
+            }),
+            _ => None,
+        })
+        .collect();
+
     let entry = prog
         .items
         .iter()
@@ -321,6 +425,17 @@ pub fn lower(prog: &MirProgram, dev: bool) -> LirProgram {
         deinits: prog.deinits.clone(),
         iface_dispatch: prog.iface_dispatch.clone(),
         entry,
+        exports,
+    }
+}
+
+/// 17.3: the C bridge's type mapping, shared by the wrapper and the header.
+fn export_abi(ty: &lagom_mir::Type) -> Option<ExportAbi> {
+    match ty {
+        lagom_mir::Type::CNumber => Some(ExportAbi::Number),
+        lagom_mir::Type::CDecimal => Some(ExportAbi::Decimal),
+        lagom_mir::Type::CString => Some(ExportAbi::Text),
+        _ => None,
     }
 }
 
@@ -347,7 +462,21 @@ impl Interner {
     }
 }
 
-fn lower_function(f: &lagom_mir::MirFunction, dev: bool, inr: &mut Interner) -> LirFunction {
+/// The native bridge's view of one C function (17.2).
+struct ForeignSig {
+    symbol: String,
+    arg_decimals: Vec<bool>,
+    arg_strings: Vec<bool>,
+    ret_decimal: bool,
+    ret_string: bool,
+}
+
+fn lower_function(
+    f: &lagom_mir::MirFunction,
+    dev: bool,
+    inr: &mut Interner,
+    foreign: &std::collections::HashMap<String, ForeignSig>,
+) -> LirFunction {
     let name_id = inr.intern(&f.name);
     let mut slot_names: Vec<Option<StrId>> = Vec::new();
     for l in &f.locals {
@@ -368,7 +497,7 @@ fn lower_function(f: &lagom_mir::MirFunction, dev: bool, inr: &mut Interner) -> 
     for b in &f.blocks {
         let mut instrs = Vec::new();
         for i in &b.instrs {
-            lower_instr(i, dev, inr, &mut instrs);
+            lower_instr(i, dev, inr, &mut instrs, foreign);
         }
         let term = match &b.term {
             lagom_mir::Term::Goto(t) => LirTerm::Goto(BlockId(t.0)),
@@ -411,7 +540,13 @@ fn lower_function(f: &lagom_mir::MirFunction, dev: bool, inr: &mut Interner) -> 
     }
 }
 
-fn lower_instr(i: &lagom_mir::Instr, dev: bool, inr: &mut Interner, out: &mut Vec<LirInstr>) {
+fn lower_instr(
+    i: &lagom_mir::Instr,
+    dev: bool,
+    inr: &mut Interner,
+    out: &mut Vec<LirInstr>,
+    foreign: &std::collections::HashMap<String, ForeignSig>,
+) {
     use lagom_mir::Instr as M;
     match i {
         M::Copy { dest, value, span } => out.push(LirInstr::Copy {
@@ -451,6 +586,19 @@ fn lower_instr(i: &lagom_mir::Instr, dev: bool, inr: &mut Interner, out: &mut Ve
                 iface,
                 method,
                 args: args.iter().map(|a| lower_operand(a, inr)).collect(),
+                line: line_of(span),
+            });
+        }
+        M::Call { dest, callee, args, span, .. } if foreign.contains_key(callee) => {
+            let f = &foreign[callee];
+            out.push(LirInstr::CallForeign {
+                dest: SlotId(dest.0),
+                symbol: f.symbol.clone(),
+                args: args.iter().map(|a| lower_operand(a, inr)).collect(),
+                arg_decimals: f.arg_decimals.clone(),
+                arg_strings: f.arg_strings.clone(),
+                ret_decimal: f.ret_decimal,
+                ret_string: f.ret_string,
                 line: line_of(span),
             });
         }
@@ -502,6 +650,12 @@ fn lower_instr(i: &lagom_mir::Instr, dev: bool, inr: &mut Interner, out: &mut Ve
         M::IndexGet { dest, base, index, span } => out.push(LirInstr::IndexGet {
             dest: SlotId(dest.0),
             base: lower_operand(base, inr),
+            index: lower_operand(index, inr),
+            line: line_of(span),
+        }),
+        M::MapEntryAt { dest, map, index, span } => out.push(LirInstr::MapEntryAt {
+            dest: SlotId(dest.0),
+            map: lower_operand(map, inr),
             index: lower_operand(index, inr),
             line: line_of(span),
         }),
@@ -598,7 +752,7 @@ fn lower_instr(i: &lagom_mir::Instr, dev: bool, inr: &mut Interner, out: &mut Ve
             value: lower_operand(value, inr),
             line: line_of(span),
         }),
-        M::Check { value, cmp, span } => out.push(LirInstr::Check {
+        M::Check { value, cmp, span, .. } => out.push(LirInstr::Check {
             value: lower_operand(value, inr),
             has_cmp: cmp.is_some(),
             cmp_op: cmp.as_ref().map(|(op, _, _)| binop_discriminant(op)).unwrap_or(0),
@@ -621,6 +775,10 @@ fn lower_instr(i: &lagom_mir::Instr, dev: bool, inr: &mut Interner, out: &mut Ve
                 .map(|(n, v)| (inr.intern(n), lower_operand(v, inr)))
                 .collect(),
         }),
+        M::EventFunctionExit { function, value } if dev => out.push(LirInstr::LomExit {
+            function: inr.intern(function),
+            value: lower_operand(value, inr),
+        }),
         M::EventBind { name, value, site } if dev => out.push(LirInstr::LomBind {
             name: inr.intern(name),
             value: lower_operand(value, inr),
@@ -629,7 +787,10 @@ fn lower_instr(i: &lagom_mir::Instr, dev: bool, inr: &mut Interner, out: &mut Ve
         M::EventFail { message } if dev => out.push(LirInstr::LomFail {
             message: lower_operand(message, inr),
         }),
-        M::EventFunctionEntry { .. } | M::EventBind { .. } | M::EventFail { .. } => {}
+        M::EventFunctionEntry { .. }
+        | M::EventFunctionExit { .. }
+        | M::EventBind { .. }
+        | M::EventFail { .. } => {}
 
         // ----- M1 instructions: pure carriers (one MIR op = one LIR op) -----
         M::VariantTag { dest, value, span } => out.push(LirInstr::VariantTag {
@@ -895,7 +1056,13 @@ mod tests {
         let has_probes = lir.functions.iter().any(|f| {
             f.blocks.iter().any(|b| {
                 b.instrs.iter().any(|i| {
-                    matches!(i, LirInstr::LomBind { .. } | LirInstr::LomEntry { .. } | LirInstr::LomFail { .. })
+                    matches!(
+                        i,
+                        LirInstr::LomBind { .. }
+                            | LirInstr::LomEntry { .. }
+                            | LirInstr::LomExit { .. }
+                            | LirInstr::LomFail { .. }
+                    )
                 })
             })
         });

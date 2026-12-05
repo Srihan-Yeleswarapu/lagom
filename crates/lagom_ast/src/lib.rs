@@ -33,7 +33,46 @@ pub enum Item {
     TypeAlias(TypeAliasDecl),
     Test(TestDecl),
     Use(UseDecl),
+    /// `from the C library "libsqlite3"` (17.2): foreign declarations.
+    CLibrary(CLibraryDecl),
+    /// `at compile time` (16.2): a value-level compile-time region.
+    Comptime(ComptimeDecl),
     Stmt(Stmt),
+}
+
+/// A compile-time region (16.2): statements the compiler evaluates, plus
+/// functions it may call during evaluation (they also remain callable at
+/// runtime). Bindings that leave the region become compile-time constants.
+#[derive(Debug)]
+pub struct ComptimeDecl {
+    pub functions: Vec<FunctionDecl>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+/// A C-library declaration block (17.2): the library's linker name plus the
+/// functions the program may call. C calls return values, never implicit
+/// failures (R-20.4) — error translation belongs in the Lagom wrapper.
+#[derive(Debug)]
+pub struct CLibraryDecl {
+    pub library: String,
+    pub functions: Vec<ForeignFunction>,
+    pub span: Span,
+}
+
+/// One foreign function: its Lagom display name, its C symbol (the name words
+/// joined with underscores), and its C-typed signature.
+#[derive(Debug)]
+pub struct ForeignFunction {
+    pub name: Name,
+    /// The C symbol when it differs from the name words joined with
+    /// underscores (`is called "sqlite3_libversion_number"`). The name words
+    /// stay callable Lagom, so a C symbol ending in a keyword (`…number`) does
+    /// not make the function impossible to spell at a call site.
+    pub symbol: Option<String>,
+    pub params: Vec<Param>,
+    pub returns: TypeExpr,
+    pub span: Span,
 }
 
 /// `a type called score is a number` (8.4): a new name for an existing type.
@@ -84,6 +123,27 @@ pub struct VariantDecl {
 // Declarations
 // ---------------------------------------------------------------------------
 
+/// 17.3: the C symbol an exported Lagom name denotes - its words joined by
+/// underscores (`lagom add` becomes `lagom_add`). Every non-identifier
+/// character becomes `_`; Lagom names are lowercase words, so distinct names
+/// stay distinct.
+pub fn c_symbol(name: &str) -> String {
+    name.split_whitespace()
+        .map(|w| {
+            w.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
 /// `function calculate average … takes … returns … block` (7.8).
 #[derive(Debug, Clone)]
 pub struct FunctionDecl {
@@ -91,6 +151,10 @@ pub struct FunctionDecl {
     pub params: Vec<Param>,
     pub returns: Option<TypeExpr>,
     pub can_fail: bool,
+    /// 17.3: `export function …` — the function is emitted with a C ABI and
+    /// its name becomes a public C symbol. Exported functions are ordinary
+    /// Lagom functions too; `lagom build --library` packages them.
+    pub exported: bool,
     pub body: Block,
     pub span: Span,
 }
@@ -100,7 +164,20 @@ pub struct FunctionDecl {
 pub struct Param {
     pub name: Name,
     pub ty: TypeExpr,
+    /// 9.6: the owning-tier transfer mode. `None` is the student tier's
+    /// ordinary by-value/by-reference parameter; `Owned` takes the caller's
+    /// value (a move), `Borrowed` loans it for the call only.
+    pub mode: ParamMode,
     pub span: Span,
+}
+
+/// 9.6's `parammode`: `takes an owned buffer called input` /
+/// `takes a borrowed text called s`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamMode {
+    None,
+    Owned,
+    Borrowed,
 }
 
 /// `class counter … has … can … block` (10.2): fields plus methods. Methods
@@ -159,6 +236,11 @@ pub struct StructureDecl {
 pub struct FieldDecl {
     pub name: Name,
     pub ty: TypeExpr,
+    /// 14.4: `has shared count of type number guarded by a lock` — the field
+    /// is protected for cross-task sharing, so only the class's own methods
+    /// may touch it (the guard is held for the whole method body). Always
+    /// accompanied by the guard clause; structures never carry it.
+    pub shared: bool,
     pub span: Span,
 }
 
@@ -195,6 +277,14 @@ impl Block {
     pub fn new(stmts: Vec<Stmt>, span: Span) -> Self {
         Block { stmts, span }
     }
+}
+
+/// One sampled input of a `try many random` property.
+#[derive(Debug, Clone)]
+pub struct TryBinding {
+    pub name: Name,
+    pub from: Expr,
+    pub to: Expr,
 }
 
 #[derive(Debug, Clone)]
@@ -240,6 +330,9 @@ pub enum Stmt {
     Attempt { expr: Box<Expr>, tail: Option<AttemptTail>, span: Span },
     /// `check that <comparison>` (5.1).
     CheckThat { expr: Expr, span: Span },
+    /// `try many random a from 1 to 10, b from 1 to 10` (26.3's property
+    /// testing): each trial samples every binding, then runs the body.
+    TryMany { times: i64, bindings: Vec<TryBinding>, body: Block, span: Span },
     /// `match <expr> { when <pattern> block } [otherwise block]` (7.12/7.15).
     Match { scrutinee: Expr, arms: Vec<(Pattern, Block)>, otherwise: Option<Block>, span: Span },
     /// A bare flowing call used for effect: `bump c` (7.15 exprstmt).
@@ -257,6 +350,24 @@ pub enum Stmt {
     /// phrase-token needs no payload; the join's failure surface is the
     /// supervision rule.
     WaitForAllTasks { span: Span },
+    /// `unsafe [because "<reason>"]` block (18.1): the accountability region.
+    /// The `because` justification is required by the checker (an `unsafe`
+    /// without one is a compile error), and the reason is kept so a later
+    /// raw-operation slice can report it without re-parsing. The region has
+    /// no runtime representation: its body is the enclosing body.
+    Unsafe {
+        because: Option<String>,
+        body: Block,
+        span: Span,
+    },
+    /// `within owning` block (9.6): the region where ownership discipline
+    /// applies. Its body is an ordinary nested block; the tier changes
+    /// annotations and runtime cost, never results (9.1). Arenas (`within
+    /// arena <name>`) are M4 and are not part of this node yet.
+    Within {
+        body: Block,
+        span: Span,
+    },
 }
 
 /// Patterns (7.15's `pattern` production, M1):
@@ -510,6 +621,13 @@ pub enum TypeExpr {
     TypeParam {
         iface: Option<(String, Span)>,
     },
+    /// C `long long` (17.2) — the FFI integer type, usable only at the C
+    /// boundary (and inside `unsafe`).
+    CNumber,
+    /// C `double` (17.2).
+    CDecimal,
+    /// C `const char *` (17.2), read-only for the duration of the call.
+    CString,
     /// Missing annotation (inferred).
     Inferred,
 }
@@ -532,6 +650,9 @@ impl TypeExpr {
             TypeExpr::TypeParam {
                 iface: Some((i, _)),
             } => format!("anything that does {i}"),
+            TypeExpr::CNumber => "a C number".into(),
+            TypeExpr::CDecimal => "a C decimal".into(),
+            TypeExpr::CString => "a C string".into(),
             TypeExpr::Inferred => "inferred".into(),
         }
     }

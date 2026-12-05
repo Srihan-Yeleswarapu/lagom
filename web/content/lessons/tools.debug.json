@@ -1,0 +1,55 @@
+{
+  "id": "tools.debug",
+  "title": "Step through a program",
+  "objective": "Run a program under lagom debug, stop on a line, inspect the frame's values, and connect the same debugger to an editor.",
+  "minutes": 7,
+  "body": [
+    {
+      "type": "p",
+      "text": "When the output is not enough, run the program under the debugger. lagom debug runs the teaching interpreter and stops where you ask, so you can look at the values that exist at that moment instead of guessing from printed lines."
+    },
+    {
+      "type": "code",
+      "title": "A debugging session",
+      "language": "sh",
+      "code": "$ lagom debug main.lagom\n(lagom) break 10\n(lagom) continue\n(lagom) locals\n(lagom) print total\n(lagom) step\n(lagom) delete 10\n(lagom) continue\n"
+    },
+    {
+      "type": "p",
+      "text": "The prompt accepts a small, explicit set of commands. Each one does one thing, so the session stays easy to replay and easy to explain."
+    },
+    {
+      "type": "list",
+      "items": [
+        "continue (c) runs to the next breakpoint, or to the end.",
+        "step (s) executes one instruction.",
+        "locals (l) shows the named bindings in the current frame.",
+        "print NAME (p) shows one binding.",
+        "break N adds a breakpoint at a line; delete N removes it.",
+        "quit (q) stops the program."
+      ]
+    },
+    {
+      "type": "p",
+      "text": "Every stop also comes with a teaching pane: what changed since the last stop in that function, as a short list of new bindings and new values. That is often the useful part. You do not have to remember the whole frame; the debugger points at the difference."
+    },
+    {
+      "type": "p",
+      "text": "lagom debug --dap serves the same debugger over the Debug Adapter Protocol on stdio. The VS Code extension starts it for you, so breakpoints, stepping, the Locals view and evaluate all work in the editor. Both frontends share one DebugHook over one evaluator, so the terminal and the editor cannot disagree about when a breakpoint fires."
+    },
+    {
+      "type": "code",
+      "title": "The adapter on its own",
+      "language": "sh",
+      "code": "lagom debug --dap\n"
+    },
+    {
+      "type": "p",
+      "text": "A breakpoint inside a task body stops in the task's own frame, not at the spawn line in the enclosing function. The frame label names the function that started the task, which is the question you actually have when a background task misbehaves."
+    },
+    {
+      "type": "note",
+      "text": "This debugger runs the interpreter. Native DWARF and multi-frame debugging are a later upgrade; for now, the native backend is for speed and the interpreter is for looking inside."
+    }
+  ]
+}

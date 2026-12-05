@@ -545,6 +545,145 @@ say xs at 5
     assert!(report.contains("`xs` became [1] (line 3)"), "{report}");
 }
 
+/// The report's "what the program was doing" section names the active call
+/// chain, from the entry frame to the failing function, on both backends.
+#[test]
+fn failure_report_names_the_call_chain_on_both_backends() {
+    let src = r#"
+function inner
+    say 1 divided by 0
+
+function outer
+    inner
+
+outer
+"#;
+    let (_, outcome) = lagom_driver::run_interpreted(src, Vec::new(), None);
+    let report = match outcome {
+        lagom_interp::RunOutcome::Panicked { report, .. } => report.expect("dev builds report"),
+        other => panic!("expected a panic, got {other:?}"),
+    };
+    assert!(
+        report.contains("call chain: main → outer → inner"),
+        "{report}"
+    );
+
+    let dev = build_exe("lom_call_chain", src, true, true);
+    let (code, stdout, stderr) = run(&dev, "", &[]);
+    assert_ne!(code, 0, "the unhandled failure must exit non-zero");
+    assert_eq!(stdout, "", "{stdout}");
+    assert!(
+        stderr.contains("call chain: main → outer → inner"),
+        "{stderr}"
+    );
+}
+
+/// A handled failure unwinds its frame before the caller continues, so a
+/// later trap's chain must not still contain the handled function.
+#[test]
+fn handled_failure_unwinds_before_a_later_call_chain() {
+    let src = r#"
+function failer
+    can fail
+    fail with "handled"
+
+function trap
+    say 1 divided by 0
+
+function handle
+    attempt failer if it fails then
+        say "caught"
+    otherwise
+        say "no"
+    trap
+
+handle
+"#;
+    let (_, outcome) = lagom_driver::run_interpreted(src, Vec::new(), None);
+    let report = match outcome {
+        lagom_interp::RunOutcome::Panicked { report, .. } => report.expect("dev builds report"),
+        other => panic!("expected a panic, got {other:?}"),
+    };
+    assert!(
+        report.contains("call chain: main → handle → trap"),
+        "{report}"
+    );
+
+    let dev = build_exe("lom_unwind_chain", src, true, true);
+    let (code, stdout, stderr) = run(&dev, "", &[]);
+    assert_ne!(code, 0, "the trap must exit non-zero");
+    assert!(stdout.contains("caught"), "{stdout}");
+    assert!(
+        stderr.contains("call chain: main → handle → trap"),
+        "{stderr}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The LOM failure report (26.5) on the native backend — D-32's M3 item:
+// provenance in native dev builds. Same renderer, same source, same stderr
+// channel as the interpreter; release carries no report at all.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn native_dev_build_reports_provenance_and_release_stays_silent() {
+    let src = "\nmake bottom equal to 0\nmake xs equal to a list of 1\nsay xs at 5\n";
+    let dev = build_exe("lom_native_dev", src, true, true);
+    let (code, stdout, stderr) = run(&dev, "", &[]);
+    assert_ne!(code, 0, "the trap must exit non-zero");
+    assert_eq!(stdout, "", "a failing program's stdout stays its own output: {stdout}");
+    assert!(stderr.contains("what happened"), "{stderr}");
+    assert!(stderr.contains("what the program was doing"), "{stderr}");
+    assert!(stderr.contains("`bottom` became 0 (line 2)"), "{stderr}");
+    assert!(stderr.contains("`xs` became [1] (line 3)"), "{stderr}");
+    assert!(
+        stderr.contains("it failed with:") && stderr.contains("past the end"),
+        "the report carries the failure itself: {stderr}"
+    );
+
+    let release = build_exe("lom_native_rel", src, false, true);
+    let (code, stdout, stderr) = run(&release, "", &[]);
+    assert_ne!(code, 0, "the trap must still exit non-zero in release");
+    assert_eq!(stdout, "", "{stdout}");
+    assert!(
+        !stderr.contains("what the program was doing") && !stderr.contains("became"),
+        "release builds carry no LOM report: {stderr}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 18.1: the `unsafe` region is accountable. It has no runtime
+// representation yet — the M3 slice ships the accountability contract; the
+// raw-operation surface lands with FFI — so a reasoned region runs its body.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unsafe_region_runs_and_keeps_its_reason() {
+    let src = "unsafe because reading a device register\n    say \"device\"\n";
+    assert_says("unsafe_region", src, &["device"]);
+}
+
+// ---------------------------------------------------------------------------
+// 14.4: shared fields + guard. The method is the unit of atomicity — entering
+// it holds the guard for the whole body — so a shared field is reachable only
+// from its class's own methods. The guard itself has no runtime work to do
+// while tasks cannot overlap; the enforced shape is what this slice proves.
+// ---------------------------------------------------------------------------
+
+// 9.6: `within owning` is transparent at runtime (tiers change cost, not
+// results), so the documented owned-parameter shape runs natively too.
+#[test]
+fn owning_region_runs_natively() {
+    let src = "function measure\n    takes an owned text called s\n    returns a number\n    within owning\n        gives back size of s\n\nwithin owning\n    make greeting equal to \"hello\"\n    say measure greeting\n";
+    assert_says("owning_region", src, &["5"]);
+}
+
+#[test]
+fn shared_fields_are_touched_through_methods() {
+    let src = "class tally\n    has shared count of type number guarded by a lock\n    can add one\n        returns a number\n        increase count of myself by 1\n        gives back count of myself\n\nmake t equal to a new tally with count 0\nsay add one of t\nsay add one of t\n";
+    assert_says("shared_tally", src, &["1", "2"]);
+}
+
 // ---------------------------------------------------------------------------
 // Invalid programs: student diagnostics, never a compiler crash
 // ---------------------------------------------------------------------------
@@ -596,6 +735,30 @@ fn invalid_programs_get_source_aware_diagnostics() {
         "E0354",
         "add",
     );
+}
+
+/// 14.4/R-9: a shared field is readable only inside its class's methods —
+/// outside, the guard would not be held, so the read is refused.
+#[test]
+fn shared_field_read_outside_a_method_is_refused() {
+    let src = "class tally\n    has shared count of type number guarded by a lock\n    can add one\n        increase count of myself by 1\n\nmake t equal to a new tally with count 0\nsay count of t\n";
+    expect_diagnostic(src, "E0402", "count of t");
+}
+
+/// The write path is the same rule: `set` outside a method must not reach a
+/// shared field (the guard would be bypassed exactly as for a read).
+#[test]
+fn shared_field_write_outside_a_method_is_refused() {
+    let src = "class tally\n    has shared count of type number guarded by a lock\n    can add one\n        increase count of myself by 1\n\nmake t equal to a new tally with count 0\nset count of t to 3\n";
+    expect_diagnostic(src, "E0402", "count of t");
+}
+
+/// The pair rule: `shared` without its guard says nothing protects the field,
+/// so the declaration is a parse error at the field line.
+#[test]
+fn shared_field_without_a_guard_is_refused() {
+    let src = "class tally\n    has shared count of type number\n    can add one\n        increase count of myself by 1\n";
+    expect_diagnostic(src, "E0403", "shared");
 }
 
 // ---------------------------------------------------------------------------
@@ -848,6 +1011,161 @@ otherwise
     assert!(matches!(outcome, lagom_interp::RunOutcome::Completed), "{outcome:?}");
     assert_eq!(host.stdout, vec!["caught: boom"], "interpreter: supervised join");
     assert_says("task_supervision", fail_src, &["caught: boom"]);
+}
+
+/// A handled failure propagates through several frames, but it is one
+/// failure: the trace groups the consecutive propagation events instead of
+/// printing the same line four times.
+#[test]
+fn trace_groups_repeated_failure_events() {
+    let src = "\
+function inner
+    can fail
+    fail with \"boom\"
+
+function outer
+    can fail
+    attempt inner and pass the problem on
+    say \"ok\"
+
+attempt outer if it fails then
+    say \"caught: {problem}\"
+";
+    let trace = lagom_driver::run_traced(src, Vec::new(), Some(1)).expect("trace");
+    let rendered = format!("{trace}");
+    assert_eq!(rendered.matches("failure: boom").count(), 1, "{rendered}");
+    assert!(
+        rendered.contains("failure: boom in `inner`"),
+        "the trace names the failing frame: {rendered}"
+    );
+    assert!(
+        rendered.contains("the same failure propagated through"),
+        "{rendered}"
+    );
+}
+
+/// Function exits (26.5's entry/exit snapshots) show the returned value in
+/// the teaching timeline, so a function call has both ends.
+#[test]
+fn trace_reports_function_returns() {
+    let src = "\
+function double
+    takes number called n
+    gives back n times 2
+say double of 3
+";
+    let trace = lagom_driver::run_traced(src, Vec::new(), Some(1)).expect("trace");
+    let rendered = format!("{trace}");
+    assert!(rendered.contains("call double"), "{rendered}");
+    assert!(rendered.contains("`double` returned 6"), "{rendered}");
+}
+
+/// The exit event is part of the failure report too, and both backends emit
+/// it at the same point: a function returns, then a later failure is reported.
+#[test]
+fn function_exit_events_match_across_backends() {
+    let src = "\
+function add one
+    takes number called n
+    gives back n plus 1
+make total equal to add one of 2
+make xs equal to a list of 1
+say xs at 5
+";
+    let (_, outcome) = lagom_driver::run_interpreted(src, Vec::new(), Some(1));
+    let lagom_interp::RunOutcome::Panicked { report: Some(report), .. } = outcome else {
+        panic!("expected a dev failure report, got {outcome:?}");
+    };
+    assert!(report.contains("`add one` returned 3."), "{report}");
+
+    let dev = build_exe("lom_function_exit", src, true, true);
+    let (code, stdout, stderr) = run(&dev, "", &[]);
+    assert_ne!(code, 0, "the unhandled failure must exit non-zero");
+    assert_eq!(stdout, "", "{stdout}");
+    let body = |text: &str| {
+        let at = text
+            .find("— what happened —")
+            .unwrap_or_else(|| panic!("no report body in:\n{text}"));
+        text[at..].trim_end().to_string()
+    };
+    assert_eq!(
+        body(&report),
+        body(&stderr),
+        "both backends must render the same return event:\nnative stderr:\n{stderr}"
+    );
+}
+
+/// LOM task events (doc 06 §10) are observational and identical across
+/// backends: spawn, start, failed end, completed join. The interpreter's
+/// report and the native dev build's stderr are the same renderer over the
+/// same event sequence, including the synthetic task's internal name.
+#[test]
+fn task_lom_events_match_across_backends() {
+    let src = "\
+start a task
+    say \"from task\"
+    fail with \"task failed\"
+wait for all tasks
+";
+    let (host, outcome) = lagom_driver::run_interpreted(src, Vec::new(), Some(1));
+    assert!(
+        host.stdout.join("").contains("from task"),
+        "{:?}",
+        host.stdout
+    );
+    let lagom_interp::RunOutcome::Failed { message, report: Some(report) } = outcome else {
+        panic!("expected a dev failure report, got {outcome:?}");
+    };
+    assert!(message.contains("task failed"), "{message}");
+    assert!(
+        report.contains("call chain: main → %lambda"),
+        "the task body's frame must be in the chain: {report}"
+    );
+
+    let dev = build_exe("lom_task_events", src, true, true);
+    let (code, stdout, stderr) = run(&dev, "", &[]);
+    assert_ne!(code, 0, "the re-raised task failure must exit non-zero");
+    assert!(stdout.contains("from task"), "{stdout}");
+
+    let lifecycle = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|line| {
+                line.contains("started a task `")
+                    || line.contains("the task `")
+                    || line.contains("waited for ")
+            })
+            .map(str::to_string)
+            .collect()
+    };
+    let interpreted = lifecycle(&report);
+    assert_eq!(interpreted.len(), 4, "spawn/start/end/join: {report}");
+    assert!(
+        interpreted[0].contains("started a task `%lambda") && interpreted[0].contains("in `main`"),
+        "{report}"
+    );
+    assert!(interpreted[1].contains("began."), "{report}");
+    assert!(interpreted[2].contains("failed."), "{report}");
+    assert!(interpreted[3].contains("waited for 1 task."), "{report}");
+    assert_eq!(
+        interpreted,
+        lifecycle(&stderr),
+        "both backends must emit the same task events:\nnative stderr:\n{stderr}"
+    );
+
+    // The whole rendered report — not just the task lines — must match: the
+    // shared renderer is the contract, and the events feeding it include the
+    // task body's failure and the join's re-raise in the same order.
+    let body = |text: &str| {
+        let at = text
+            .find("— what happened —")
+            .unwrap_or_else(|| panic!("no report body in:\n{text}"));
+        text[at..].trim_end().to_string()
+    };
+    assert_eq!(
+        body(&report),
+        body(&stderr),
+        "both backends must render the same failure report:\nnative stderr:\n{stderr}"
+    );
 }
 
 /// 14.2 nesting: a task inside a task and a task inside a function each join

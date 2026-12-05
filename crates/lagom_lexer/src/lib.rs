@@ -77,6 +77,8 @@ pub enum Kw {
     Stop,
     Next,
     Function,
+    /// `export` (17.3) — a C-ABI entry-point declaration head.
+    Export,
     Takes,
     Called,
     Returns,
@@ -113,6 +115,35 @@ pub enum Kw {
     StartTask,
     KeepGoing,
     WaitForAllTasks,
+    /// `unsafe` (18.1) — the accountability region head. Reserved so no name
+    /// can be mistaken for an escape hatch.
+    Unsafe,
+    /// `because` (18.1) — the required justification word. A phrase-token so
+    /// no name run can absorb it.
+    Because,
+    /// `shared` (14.4) — a class field whose access is guarded for sharing
+    /// across tasks.
+    Shared,
+    /// `guarded` (14.4) — the head of a shared field's guard clause.
+    Guarded,
+    /// `within` (9.6) — the ownership-region head.
+    Within,
+    /// `owning` (9.6) — the ownership region's tier word.
+    Owning,
+    /// `owned` (9.6) — an owning-tier parameter that takes the value.
+    Owned,
+    /// `borrowed` (9.6) — an owning-tier parameter that only loans it.
+    Borrowed,
+    /// `C number` (17.2) — the FFI integer type (`long long`).
+    CNumber,
+    /// `C decimal` (17.2) — the FFI floating type (`double`).
+    CDecimal,
+    /// `C string` (17.2) — a `const char *` the call may read.
+    CString,
+    /// `C library` (17.2) — the FFI declaration block's head.
+    CLibrary,
+    /// `at compile time` (16.2) — a compile-time evaluation region.
+    AtCompileTime,
 
     // expressions
     And,
@@ -150,6 +181,8 @@ pub enum Kw {
     Text,
     Boolean,
     Random,
+    Try,
+    Many,
 
     // option comparisons (M0 basic options, 7.6/8.5/D-34)
     IsNothing,
@@ -593,6 +626,8 @@ const PHRASES: &[&[&str]] = &[
     &["greater", "than"],
     &["less", "than"],
     &["equal", "to"],
+    // 16.2: value-level comptime (longest match before the `at` phrases).
+    &["at", "compile", "time"],
     &["at", "least"],
     &["at", "most"],
     &["remainder", "of"],
@@ -618,6 +653,18 @@ const PHRASES: &[&[&str]] = &[
     // 10.4: the finalizer header — four plain words, matched as one phrase
     // before any single-word head (10.2 comment applies: longest match wins).
     &["before", "last", "reference", "disappears"],
+    &["unsafe"],
+    &["because"],
+    // 14.4: the guarded-field vocabulary (a closed phrase set — the guard's
+    // subject is always the built-in `lock`, parsed by name).
+    &["shared"],
+    &["guarded"],
+    // 9.6: ownership-region vocabulary. `owned`/`borrowed` are parameter
+    // modes, so they are reserved like every other clause word.
+    &["within"],
+    &["owning"],
+    &["owned"],
+    &["borrowed"],
     &["class"],
     &["can"],
     &["construction"],
@@ -639,6 +686,7 @@ const PHRASES: &[&[&str]] = &[
     &["false"],
     &["nothing"],
     &["function"],
+    &["export"],
     &["structure"],
     &["repeat"],
     &["increase"],
@@ -659,6 +707,8 @@ const PHRASES: &[&[&str]] = &[
     &["takes"],
     &["returns"],
     &["random"],
+    &["try"],
+    &["many"],
     &["test"],
     &["make"],
     &["set"],
@@ -704,6 +754,7 @@ fn phrase_kw(phrase: &[&str]) -> Kw {
         ["greater", "than"] => CmpGreaterThan,
         ["less", "than"] => CmpLessThan,
         ["equal", "to"] => EqualTo,
+        ["at", "compile", "time"] => AtCompileTime,
         ["at", "least"] => CmpAtLeast,
         ["at", "most"] => CmpAtMost,
         ["divided", "evenly", "by"] => DividedEvenlyBy,
@@ -752,8 +803,17 @@ fn phrase_kw(phrase: &[&str]) -> Kw {
         ["false"] => False,
         ["nothing"] => Nothing,
         ["function"] => Function,
+        ["export"] => Export,
         ["construction"] => Construction,
         ["before", "last", "reference", "disappears"] => BeforeLastReferenceDisappears,
+        ["unsafe"] => Unsafe,
+        ["because"] => Because,
+        ["shared"] => Shared,
+        ["guarded"] => Guarded,
+        ["within"] => Within,
+        ["owning"] => Owning,
+        ["owned"] => Owned,
+        ["borrowed"] => Borrowed,
         ["structure"] => Structure,
         ["repeat"] => Repeat,
         ["increase"] => Increase,
@@ -771,6 +831,8 @@ fn phrase_kw(phrase: &[&str]) -> Kw {
         ["takes"] => Takes,
         ["returns"] => Returns,
         ["random"] => Random,
+        ["try"] => Try,
+        ["many"] => Many,
         ["test"] => Test,
         ["make"] => Make,
         ["set"] => Set,
@@ -897,11 +959,90 @@ fn foreign_punctuation_hint(
     })
 }
 
+/// `unsafe because <reason>` — the justification is free prose, not code:
+/// 18.1's own example contains a capital (`calling a C function …`), and a
+/// reason may carry punctuation no expression would accept. Recognizing the
+/// head here lets the rest of the line be one text token without teaching the
+/// identifier scanner to accept capitals or inventing a comment syntax.
+/// Returns `(line_lead, because_start, reason_start, line_end)`; `None` when
+/// the line is not an `unsafe because` header, when the reason is empty (the
+/// parser emits E0400), or when it is quoted (the normal scanner reads it, so
+/// escapes behave).
+fn unsafe_because_head(src: &str) -> Option<(usize, usize, usize, usize)> {
+    let lead = src.len() - src.trim_start().len();
+    let line = src.trim_end();
+    let body = line.get(lead..)?;
+    let rest = body.strip_prefix("unsafe")?;
+    if !rest.starts_with(|c: char| c.is_whitespace()) {
+        return None;
+    }
+    let after = rest.trim_start();
+    let because_start = line.len() - after.len();
+    let tail = after.strip_prefix("because")?;
+    if !(tail.is_empty() || tail.starts_with(|c: char| c.is_whitespace())) {
+        return None;
+    }
+    let reason_raw = &line[because_start + "because".len()..];
+    let trimmed = reason_raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('"') {
+        return None;
+    }
+    let leading = reason_raw.len() - reason_raw.trim_start().len();
+    Some((
+        lead,
+        because_start,
+        because_start + "because".len() + leading,
+        line.len(),
+    ))
+}
+
+/// The C type vocabulary is written with a capital `C` (17.2), which the
+/// identifier scanner deliberately refuses (words are lowercase). Recognize
+/// the fixed phrases before the unknown-character path so the FFI surface can
+/// spell `C number`, `C decimal`, and `from the C library` without teaching
+/// ordinary names to start with a capital.
+fn match_c_type(src: &str, at: usize) -> Option<(Kw, usize)> {
+    let rest = src.get(at..)?;
+    for (text, kw) in [
+        ("C library", Kw::CLibrary),
+        ("C number", Kw::CNumber),
+        ("C decimal", Kw::CDecimal),
+        ("C string", Kw::CString),
+    ] {
+        if rest.starts_with(text) {
+            let end = at + text.len();
+            let boundary = src[end..]
+                .chars()
+                .next()
+                .map_or(true, |c| !(c.is_alphanumeric() || c == '_'));
+            if boundary {
+                return Some((kw, text.len()));
+            }
+        }
+    }
+    None
+}
+
 fn scan_line(line: &LogicalLine) -> (Vec<(Item, Span)>, Vec<Diagnostic>) {
     let mut sc = LineScan {
         items: Vec::new(),
         errors: Vec::new(),
     };
+    // 18.1: the accountability header is lexed as a head plus one prose token.
+    if let Some((lead, because_start, reason_start, reason_end)) = unsafe_because_head(&line.joined) {
+        sc.push_kw(Kw::Unsafe, lead, lead + "unsafe".len());
+        sc.push_kw(
+            Kw::Because,
+            because_start,
+            because_start + "because".len(),
+        );
+        sc.push_tok(
+            Tok::Text(line.joined[reason_start..reason_end].trim().to_string()),
+            reason_start,
+            reason_end,
+        );
+        return (sc.items, sc.errors);
+    }
     let src = &line.joined;
     let bytes = src.as_bytes();
     let mut pos = 0usize;
@@ -946,6 +1087,13 @@ fn scan_line(line: &LogicalLine) -> (Vec<(Item, Span)>, Vec<Diagnostic>) {
             b if b.is_ascii_digit() => scan_number(src, &mut pos, &mut sc),
             b if is_word_start(b) => scan_words(src, &mut pos, &mut sc),
             _ => {
+                if b == b'C' {
+                    if let Some((kw, len)) = match_c_type(src, pos) {
+                        sc.push_kw(kw, pos, pos + len);
+                        pos += len;
+                        continue;
+                    }
+                }
                 let ch = src[pos..].chars().next().unwrap();
                 let end = pos + ch.len_utf8();
                 let next = src[end..].chars().next();

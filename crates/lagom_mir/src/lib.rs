@@ -25,7 +25,7 @@
 //! invariant, enforced and tested here).
 
 use lagom_diagnostics::Span;
-use lagom_sema::Type;
+pub use lagom_sema::Type;
 
 // ---------------------------------------------------------------------------
 // Program structure
@@ -46,6 +46,105 @@ pub struct MirProgram {
     /// field lists with the backends' struct tables (a variant value is a
     /// struct value named by the variant).
     pub kinds: Vec<MirKind>,
+    /// 17.2: the foreign functions. A call whose callee names one of these is
+    /// a C call at execution time (the interpreter resolves the symbol; the
+    /// native backend refuses until its ABI lowering lands).
+    pub foreign: Vec<MirForeign>,
+}
+
+/// One foreign function (17.2) as MIR carries it.
+#[derive(Debug, Clone)]
+pub struct MirForeign {
+    pub name: String,
+    pub symbol: String,
+    pub library: String,
+    pub params: Vec<Type>,
+    pub ret: Type,
+}
+
+impl MirForeign {
+    /// 17.2: whether a parameter is C's floating type (the native bridge's
+    /// only argument-shape distinction is number vs decimal).
+    pub fn param_is_decimal(&self, i: usize) -> bool {
+        matches!(self.params.get(i), Some(Type::CDecimal))
+    }
+
+    pub fn ret_is_decimal(&self) -> bool {
+        matches!(self.ret, Type::CDecimal)
+    }
+
+    pub fn param_is_string(&self, i: usize) -> bool {
+        matches!(self.params.get(i), Some(Type::CString))
+    }
+
+    pub fn ret_is_string(&self) -> bool {
+        matches!(self.ret, Type::CString)
+    }
+
+    /// C strings need the interpreter's marshalling in this build; the
+    /// native scalar bridge cannot pass or return them yet.
+    pub fn has_string_surface(&self) -> bool {
+        self.ret == Type::CString || self.params.iter().any(|t| *t == Type::CString)
+    }
+}
+
+impl MirProgram {
+    /// The first foreign call in the program, if any — the native backend's
+    /// refusal names it so a `lagom build` failure is actionable.
+    pub fn first_foreign_call(&self) -> Option<String> {
+        let foreign: std::collections::HashSet<&str> =
+            self.foreign.iter().map(|f| f.name.as_str()).collect();
+        for item in &self.items {
+            let f = match item {
+                MirItem::Main(f)
+                | MirItem::Function(f)
+                | MirItem::Test(f)
+                | MirItem::Comptime(f) => f,
+            };
+            for block in &f.blocks {
+                for instr in &block.instrs {
+                    if let Instr::Call { callee, .. } = instr {
+                        if foreign.contains(callee.as_str()) {
+                            return Some(callee.clone());
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The first call to a foreign function the native scalar bridge cannot
+    /// marshal (any C string in its signature), if one exists.
+    pub fn first_unsupported_foreign_call(&self) -> Option<String> {
+        let unsupported: std::collections::HashSet<&str> = self
+            .foreign
+            .iter()
+            .filter(|f| f.has_string_surface())
+            .map(|f| f.name.as_str())
+            .collect();
+        if unsupported.is_empty() {
+            return None;
+        }
+        for item in &self.items {
+            let f = match item {
+                MirItem::Main(f)
+                | MirItem::Function(f)
+                | MirItem::Test(f)
+                | MirItem::Comptime(f) => f,
+            };
+            for block in &f.blocks {
+                for instr in &block.instrs {
+                    if let Instr::Call { callee, .. } = instr {
+                        if unsupported.contains(callee.as_str()) {
+                            return Some(callee.clone());
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +172,10 @@ pub enum MirItem {
     Function(MirFunction),
     /// A test body, zero parameters (the test runner calls each).
     Test(MirFunction),
+    /// 16.2: an `at compile time` body. The driver evaluates it during
+    /// compilation; it never runs at program start, so the native backend and
+    /// LIR skip it.
+    Comptime(MirFunction),
 }
 
 /// The capability set (§22.2: capabilities are explicit on functions). M0 has
@@ -90,6 +193,9 @@ pub struct MirFunction {
     /// `None` = the function returns no value (script/test bodies).
     pub ret: Option<Type>,
     pub can_fail: bool,
+    /// 17.3: a C-ABI export; LIR turns these into wrappers with the C
+    /// signature and `lagom build --library` emits the header and artifact.
+    pub exported: bool,
     pub capabilities: Vec<Capability>,
     pub locals: Vec<Local>,
     pub blocks: Vec<Block>,
@@ -220,6 +326,9 @@ pub enum Instr {
     FieldSet { base: Operand, field: String, value: Operand, span: Span },
     /// `dest = base[index]` — list index read or map key lookup.
     IndexGet { dest: LocalId, base: Operand, index: Operand, span: Span },
+    /// `dest = base[index]` by insertion position — the map-iteration read.
+    /// Distinct from `IndexGet`, whose map form looks up the index *as a key*.
+    MapEntryAt { dest: LocalId, map: Operand, index: Operand, span: Span },
     /// `base[index] = value` — list element store or map insert.
     IndexSet { base: Operand, index: Operand, value: Operand, span: Span },
     /// `dest = [a, b, …]`.
@@ -305,6 +414,9 @@ pub enum Instr {
     Check {
         value: Operand,
         cmp: Option<(BinOp, Operand, Operand)>,
+        /// `try many random` bindings, rendered with a failing check so the
+        /// report shows the counterexample; empty for an ordinary check.
+        context: Vec<(String, Operand)>,
         span: Span,
     },
 
@@ -312,10 +424,70 @@ pub enum Instr {
     /// Function entry with argument snapshots (provenance: the parameter's
     /// own binding site).
     EventFunctionEntry { function: String, args: Vec<(String, Operand)> },
+    /// Function exit with the returned value's snapshot, immediately before
+    /// a normal `Return` terminator. Failures unwind without an exit event:
+    /// the failing frame is still part of what the report shows.
+    EventFunctionExit { function: String, value: Operand },
     /// A binding record: where a value came from (26.5's value provenance).
     EventBind { name: String, value: Operand, site: Span },
     /// A failure about to propagate (the ring's payoff record).
     EventFail { message: Operand },
+}
+
+impl Instr {
+    /// The source span that produced this instruction (the debugger's line
+    /// granularity; LOM probes carry the binding site or the default span).
+    pub fn span(&self) -> Span {
+        match self {
+            Instr::Copy { span, .. }
+            | Instr::Unary { span, .. }
+            | Instr::Binary { span, .. }
+            | Instr::Call { span, .. }
+            | Instr::Say { span, .. }
+            | Instr::Ask { span, .. }
+            | Instr::StructNew { span, .. }
+            | Instr::ObjectNew { span, .. }
+            | Instr::FieldGet { span, .. }
+            | Instr::FieldSet { span, .. }
+            | Instr::IndexGet { span, .. }
+            | Instr::MapEntryAt { span, .. }
+            | Instr::IndexSet { span, .. }
+            | Instr::ListNew { span, .. }
+            | Instr::MapNew { span, .. }
+            | Instr::PairNew { span, .. }
+            | Instr::Format { span, .. }
+            | Instr::Convert { span, .. }
+            | Instr::JsonParse { span, .. }
+            | Instr::JsonFormat { span, .. }
+            | Instr::FileOp { span, .. }
+            | Instr::NetOp { span, .. }
+            | Instr::Random { span, .. }
+            | Instr::FirstOf { span, .. }
+            | Instr::SizeOf { span, .. }
+            | Instr::Join { span, .. }
+            | Instr::TextOp { span, .. }
+            | Instr::MathOp { span, .. }
+            | Instr::SplitText { span, .. }
+            | Instr::SortList { span, .. }
+            | Instr::VariantTag { span, .. }
+            | Instr::PairGet { span, .. }
+            | Instr::MakeClosure { span, .. }
+            | Instr::CallClosure { span, .. }
+            | Instr::SpawnTask { span, .. }
+            | Instr::DrainTasks { span }
+            | Instr::SendChannel { span, .. }
+            | Instr::ReceiveChannel { span, .. }
+            | Instr::NewChannel { span, .. }
+            | Instr::MapList { span, .. }
+            | Instr::KeepList { span, .. }
+            | Instr::CombineList { span, .. }
+            | Instr::Check { span, .. } => *span,
+            Instr::EventFunctionEntry { .. }
+            | Instr::EventFunctionExit { .. }
+            | Instr::EventFail { .. } => Span::default(),
+            Instr::EventBind { site, .. } => *site,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -451,6 +623,17 @@ pub fn lower(program: lagom_hir::HirProgram) -> MirProgram {
     let mut items: Vec<MirItem> = Vec::new();
     let deinits: Vec<(String, String)> = program.deinits.clone();
     let iface_dispatch = program.iface_dispatch.clone();
+    let foreign: Vec<MirForeign> = program
+        .foreign
+        .iter()
+        .map(|f| MirForeign {
+            name: f.name.clone(),
+            symbol: f.symbol.clone(),
+            library: f.library.clone(),
+            params: f.params.clone(),
+            ret: f.ret.clone(),
+        })
+        .collect();
     // Lambda lowering is a two-phase affair inside `lower`: every lowering
     // pass shares one `pending` queue so lambdas in lambdas also land.
     let mut pending: Vec<(lagom_hir::HirExprKind, Vec<(String, Type)>)> = Vec::new();
@@ -521,6 +704,14 @@ pub fn lower(program: lagom_hir::HirProgram) -> MirProgram {
                 items.push(MirItem::Test(mf));
                 pending.append(&mut lambdas);
             }
+            lagom_hir::HirItem::Comptime(c) => {
+                let (mut mf, mut lambdas) = lower_script(c.body, &fn_names);
+                mf.name = c.name;
+                mf.is_entry = false;
+                mf.span = c.span;
+                items.push(MirItem::Comptime(mf));
+                pending.append(&mut lambdas);
+            }
             lagom_hir::HirItem::Main(stmt) => script.push(stmt),
         }
     }
@@ -547,7 +738,7 @@ pub fn lower(program: lagom_hir::HirProgram) -> MirProgram {
             pending.extend(more);
         }
     }
-    MirProgram { items, structs, kinds, deinits, iface_dispatch }
+    MirProgram { items, structs, kinds, deinits, iface_dispatch, foreign }
 }
 
 /// The build-mode configuration — a compile-time choice, not a runtime
@@ -569,6 +760,7 @@ fn lower_function(
     fn_names: &std::collections::HashSet<String>,
 ) -> (MirFunction, Vec<(lagom_hir::HirExprKind, Vec<(String, Type)>)>) {
     let mut lx = FunctionLowerer::new_named(f.name.clone(), Some(f.ret.clone()), f.can_fail, is_entry, f.span, fn_names.clone());
+    lx.exported = f.exported;
     for (name, ty, span) in &f.params {
         let id = lx.new_local(name, ty.clone(), false, *span);
         lx.declare(name, id);
@@ -652,6 +844,8 @@ struct FunctionLowerer {
     name: String,
     ret: Option<Type>,
     can_fail: bool,
+    /// 17.3: whether this is an `export function` (see `MirFunction`).
+    exported: bool,
     is_entry: bool,
     span: Span,
     params: Vec<LocalId>,
@@ -688,6 +882,8 @@ struct FunctionLowerer {
     /// 14.2: whether an unrejoined `start a task` ran in this body — the
     /// implicit region join is injected at function end when it did.
     saw_spawn: bool,
+    /// Sampled property bindings visible to checks in the current body.
+    property_bindings: Vec<(String, lagom_hir::HirExpr)>,
 }
 
 impl FunctionLowerer {
@@ -721,6 +917,7 @@ impl FunctionLowerer {
             name,
             ret,
             can_fail,
+            exported: false,
             is_entry,
             span,
             params: Vec::new(),
@@ -736,6 +933,7 @@ impl FunctionLowerer {
             captured_types: std::collections::HashMap::new(),
             lambda_seq: seed,
             saw_spawn: false,
+            property_bindings: Vec::new(),
         }
     }
 
@@ -882,6 +1080,7 @@ impl FunctionLowerer {
             params: self.params,
             ret: self.ret,
             can_fail: self.can_fail,
+            exported: self.exported,
             capabilities,
             locals: self.locals,
             blocks: self.blocks,
@@ -1506,6 +1705,13 @@ impl FunctionLowerer {
                 self.lower_attempt(inner, tail, span)
             }
             lagom_hir::HirStmtKind::Check { expr, cmp } => {
+                // Property checks carry their sampled bindings so a failure
+                // names the counterexample, not just the comparison.
+                let context_exprs = self.property_bindings.clone();
+                let context: Vec<(String, Operand)> = context_exprs
+                    .into_iter()
+                    .map(|(name, e)| (name, self.op(e)))
+                    .collect();
                 // G-4: when the checked expression is a comparison, evaluate
                 // its two sides once and reuse the operands for both the
                 // boolean value and the failure report.
@@ -1529,7 +1735,19 @@ impl FunctionLowerer {
                     }
                     None => (self.expr(expr), None),
                 };
-                self.emit(Instr::Check { value: Operand::Local(value), cmp: cmp_mir, span });
+                self.emit(Instr::Check {
+                    value: Operand::Local(value),
+                    cmp: cmp_mir,
+                    context,
+                    span,
+                });
+            }
+            lagom_hir::HirStmtKind::PropertyContext { bindings, body } => {
+                let saved = std::mem::replace(&mut self.property_bindings, bindings);
+                for s in body {
+                    self.stmt(s);
+                }
+                self.property_bindings = saved;
             }
             lagom_hir::HirStmtKind::Effect(e) => self.effect(e, span),
             lagom_hir::HirStmtKind::Match { scrutinee, arms, otherwise } => {
@@ -1553,6 +1771,20 @@ impl FunctionLowerer {
             lagom_hir::HirStmtKind::WaitAllTasks => {
                 self.emit(Instr::DrainTasks { span });
                 self.saw_spawn = false;
+            }
+            // 18.1: the `unsafe` region is transparent at runtime — its body
+            // is the enclosing body. The accountability check lives in sema.
+            lagom_hir::HirStmtKind::Unsafe { body } => {
+                for s in body {
+                    self.stmt(s);
+                }
+            }
+            // 9.6: the ownership tier is transparent at runtime — tiers
+            // change annotations and cost, never results (9.1).
+            lagom_hir::HirStmtKind::Within { body } => {
+                for s in body {
+                    self.stmt(s);
+                }
             }
             // 14.3 channels: send is a statement (queues a copy); receive in
             // statement position discards the value.
@@ -1921,6 +2153,7 @@ impl FunctionLowerer {
         // `size of list` — one loop form reaches the backend.
         let list = self.expr(iter);
         let list_ty = self.local_ty(list);
+        let is_map = matches!(list_ty, Type::Map(..));
         let size_local = self.new_local("%size", Type::Number, true, span);
         self.emit(Instr::SizeOf { dest: size_local, value: Operand::Local(list), span });
         let counter = self.new_local("%i", Type::Number, true, span);
@@ -1947,12 +2180,23 @@ impl FunctionLowerer {
 
         self.set_active(body_b);
         let elem = self.new_local("%elem", element_of(&list_ty), true, span);
-        self.emit(Instr::IndexGet {
-            dest: elem,
-            base: Operand::Local(list),
-            index: Operand::Local(counter),
-            span,
-        });
+        if is_map {
+            // Maps iterate by insertion position, yielding a `(key, value)`
+            // pair; numeric `IndexGet` would look up the counter as a key.
+            self.emit(Instr::MapEntryAt {
+                dest: elem,
+                map: Operand::Local(list),
+                index: Operand::Local(counter),
+                span,
+            });
+        } else {
+            self.emit(Instr::IndexGet {
+                dest: elem,
+                base: Operand::Local(list),
+                index: Operand::Local(counter),
+                span,
+            });
+        }
         let (item_name, item_span) = item;
         let item_local = self.new_local(&item_name, element_of(&list_ty), false, item_span);
         self.emit(Instr::Copy { dest: item_local, value: Operand::Local(elem), span });
@@ -2400,6 +2644,7 @@ impl FunctionLowerer {
 fn element_of(ty: &Type) -> Type {
     match ty {
         Type::List(e) => (**e).clone(),
+        Type::Map(k, v) => Type::Pair(k.clone(), v.clone()),
         _ => Type::Error,
     }
 }
@@ -2478,6 +2723,14 @@ fn collect_free_stmt(kind: &lagom_hir::HirStmtKind, bound: &[String], out: &mut 
             collect_free_place(target, bound, out);
             collect_free(&value.kind, bound, out);
         }
+        S::PropertyContext { bindings, body } => {
+            for (_, e) in bindings {
+                collect_free(&e.kind, bound, out);
+            }
+            let mut inner = bound.to_vec();
+            inner.extend(bindings.iter().map(|(n, _)| n.clone()));
+            walk_stmts(body, &inner, out);
+        }
         S::If { branches, otherwise } => {
             for (cond, body, _) in branches {
                 collect_free(&cond.kind, bound, out);
@@ -2488,6 +2741,11 @@ fn collect_free_stmt(kind: &lagom_hir::HirStmtKind, bound: &[String], out: &mut 
             }
         }
         S::RepeatCount { body, .. } => walk_stmts(body, bound, out),
+        // 18.1: the region is transparent — its body's free names are the
+        // enclosing body's, so a lambda capturing through an `unsafe` region
+        // sees them.
+        S::Unsafe { body } => walk_stmts(body, bound, out),
+        S::Within { body } => walk_stmts(body, bound, out),
         S::RepeatWhile { cond, body } => {
             collect_free(&cond.kind, bound, out);
             walk_stmts(body, bound, out);
@@ -2497,7 +2755,30 @@ fn collect_free_stmt(kind: &lagom_hir::HirStmtKind, bound: &[String], out: &mut 
             walk_stmts(body, bound, out);
         }
         S::Return { value } | S::Fail { message: value } => collect_free(&value.kind, bound, out),
-        S::Attempt { inner, .. } => collect_free(&inner.kind, bound, out),
+        S::Attempt { inner, tail } => {
+            collect_free(&inner.kind, bound, out);
+            // 13.1's handlers are part of the statement: a name used ONLY in
+            // `if it fails then …` / `otherwise …` is still a capture of an
+            // enclosing lambda (the concurrent-server task counts its
+            // requests from inside the success arm).
+            match tail {
+                Some(lagom_hir::HirAttemptTail::IfItFails { then_block, otherwise }) => {
+                    walk_stmts(then_block, bound, out);
+                    if let Some(otherwise) = otherwise {
+                        walk_stmts(otherwise, bound, out);
+                    }
+                }
+                Some(lagom_hir::HirAttemptTail::As { name, block, otherwise, .. }) => {
+                    let mut inner_bound = bound.to_vec();
+                    inner_bound.push(name.clone());
+                    walk_stmts(block, &inner_bound, out);
+                    if let Some(otherwise) = otherwise {
+                        walk_stmts(otherwise, bound, out);
+                    }
+                }
+                Some(lagom_hir::HirAttemptTail::Propagate) | None => {}
+            }
+        }
         S::Check { expr, cmp } => {
             collect_free(&expr.kind, bound, out);
             if let Some((_, l, r)) = cmp {
@@ -2598,7 +2879,10 @@ pub fn instrument(prog: &mut MirProgram, cfg: LomConfig) -> usize {
             // and emit nothing — "release builds are silent".
             for item in &mut prog.items {
                 let f = match item {
-                    MirItem::Main(f) | MirItem::Function(f) | MirItem::Test(f) => f,
+                    MirItem::Main(f)
+                | MirItem::Function(f)
+                | MirItem::Test(f)
+                | MirItem::Comptime(f) => f,
                 };
                 for b in &mut f.blocks {
                     b.instrs.retain(|i| !is_event(i));
@@ -2610,10 +2894,16 @@ pub fn instrument(prog: &mut MirProgram, cfg: LomConfig) -> usize {
             let mut added = 0;
             for item in &mut prog.items {
                 let f = match item {
-                    MirItem::Main(f) | MirItem::Function(f) | MirItem::Test(f) => f,
+                    MirItem::Main(f)
+                | MirItem::Function(f)
+                | MirItem::Test(f)
+                | MirItem::Comptime(f) => f,
                 };
-                // Function entry: snapshot the parameters (entries have none).
-                if !f.params.is_empty() {
+                // Function entry: snapshot the parameters. The script entry
+                // (`main`) is not a called function, so it stays out of the
+                // profile's call counts; every other function is recorded,
+                // including zero-parameter functions.
+                if !f.params.is_empty() || !f.is_entry {
                     let args: Vec<(String, Operand)> = f
                         .params
                         .iter()
@@ -2651,8 +2941,19 @@ pub fn instrument(prog: &mut MirProgram, cfg: LomConfig) -> usize {
                     f.blocks[bi].instrs.insert(ii, probe);
                     added += 1;
                 }
-                // Failure events: before every Fail terminator.
+                // Function exits and failures: before their terminators.
+                // `main` has no entry probe, so it gets no exit probe either.
+                let exit_function = (!f.is_entry).then(|| f.name.clone());
                 for b in &mut f.blocks {
+                    if let Term::Return { value } = &b.term {
+                        if let Some(function) = &exit_function {
+                            b.instrs.push(Instr::EventFunctionExit {
+                                function: function.clone(),
+                                value: value.clone(),
+                            });
+                            added += 1;
+                        }
+                    }
                     if let Term::Fail { message, .. } = &b.term {
                         b.instrs.push(Instr::EventFail { message: message.clone() });
                         added += 1;
@@ -2667,7 +2968,10 @@ pub fn instrument(prog: &mut MirProgram, cfg: LomConfig) -> usize {
 pub fn is_event(i: &Instr) -> bool {
     matches!(
         i,
-        Instr::EventFunctionEntry { .. } | Instr::EventBind { .. } | Instr::EventFail { .. }
+        Instr::EventFunctionEntry { .. }
+            | Instr::EventFunctionExit { .. }
+            | Instr::EventBind { .. }
+            | Instr::EventFail { .. }
     )
 }
 
@@ -2682,6 +2986,18 @@ pub struct EventRing {
     events: Vec<LomEvent>,
     capacity: usize,
     dropped: usize,
+}
+
+impl LomEvent {
+    /// A failure event with no recorded frame context, for tests and legacy
+    /// callers that only exercise the message shape.
+    pub fn failure(message: impl Into<String>) -> LomEvent {
+        LomEvent::Failure {
+            message: message.into(),
+            function: "main".into(),
+            stack: Vec::new(),
+        }
+    }
 }
 
 impl EventRing {
@@ -2724,8 +3040,44 @@ impl EventRing {
 #[derive(Debug, Clone, PartialEq)]
 pub enum LomEvent {
     FunctionEntry { function: String, args: Vec<(String, String)> },
+    /// A function returned normally; failures unwind without this event.
+    FunctionExit {
+        function: String,
+        value: String,
+    },
     Bind { name: String, value: String, site: usize },
-    Failure { message: String },
+    /// A failure and the frame that produced it. `stack` is the active
+    /// called-function stack from outermost to innermost (the entry frame is
+    /// not stored; the renderer adds the report root). Propagation records
+    /// the caller's stack on each re-raise, so the first event of a grouped
+    /// propagation keeps the failing frame's chain.
+    Failure {
+        message: String,
+        function: String,
+        stack: Vec<String>,
+    },
+    /// `start a task` queued its body (doc 06 §10). `owner` is the function
+    /// that executed the spawn; `keep_going` is the supervision mode the
+    /// spawn declared.
+    TaskSpawn {
+        function: String,
+        owner: String,
+        keep_going: bool,
+    },
+    /// The join reached the task and its body is about to run.
+    TaskStart {
+        function: String,
+    },
+    /// The task body returned; `failed` records a failure even when the
+    /// task declared `keep going` (the event is observational).
+    TaskEnd {
+        function: String,
+        failed: bool,
+    },
+    /// The region join completed, having run `count` task bodies.
+    TaskJoin {
+        count: usize,
+    },
 }
 
 /// Render a dev-build failure report from the ring (26.5's payoff artifact;
@@ -2755,10 +3107,18 @@ pub fn failure_report(ring: &EventRing, function: &str, src: &str) -> String {
         ));
     }
     out.push_str("— what the program was doing —\n");
-    for e in ring.events() {
+    let events = ring.events();
+    let mut skip_until = 0;
+    for (index, e) in events.iter().enumerate() {
+        if index < skip_until {
+            continue;
+        }
         match e {
             LomEvent::FunctionEntry { function, args } => {
                 out.push_str(&format!("called `{function}` with {}.\n", fmt_args(args)));
+            }
+            LomEvent::FunctionExit { function, value } => {
+                out.push_str(&format!("`{function}` returned {value}.\n"));
             }
             LomEvent::Bind { name, value, site } => {
                 let line = line_of(src, *site);
@@ -2769,14 +3129,76 @@ pub fn failure_report(ring: &EventRing, function: &str, src: &str) -> String {
                 row.push('\n');
                 out.push_str(&row);
             }
-            LomEvent::Failure { message } => {
-                out.push_str(&format!("it failed with: {message}\n"));
+            LomEvent::Failure {
+                message,
+                function: failing_function,
+                stack,
+            } => {
+                let mut repeated = 1;
+                let initial_stack = stack;
+                let mut previous_stack = stack;
+                while let Some(LomEvent::Failure {
+                    message: next,
+                    stack: next_stack,
+                    ..
+                }) = events.get(index + repeated)
+                {
+                    if next != message
+                        || !is_unwind_continuation(initial_stack, previous_stack, next_stack)
+                    {
+                        break;
+                    }
+                    repeated += 1;
+                    previous_stack = next_stack;
+                }
+                skip_until = index + repeated;
+                out.push_str(&format!("it failed with: {message}"));
+                if repeated > 1 {
+                    out.push_str(&format!(
+                        " (the same failure propagated through {repeated} recorded events)"
+                    ));
+                }
+                out.push('\n');
+                let mut chain = if stack.is_empty() {
+                    vec![failing_function.clone()]
+                } else {
+                    stack.clone()
+                };
+                if chain.first().map(String::as_str) != Some(function) {
+                    chain.insert(0, function.to_string());
+                }
+                out.push_str(&format!("  call chain: {}\n", chain.join(" → ")));
+            }
+            LomEvent::TaskSpawn {
+                function,
+                owner,
+                keep_going,
+            } => {
+                out.push_str(&format!(
+                    "started a task `{function}` in `{owner}`{}.\n",
+                    if *keep_going { " (keep going)" } else { "" }
+                ));
+            }
+            LomEvent::TaskStart { function } => {
+                out.push_str(&format!("the task `{function}` began.\n"));
+            }
+            LomEvent::TaskEnd { function, failed } => {
+                out.push_str(&format!(
+                    "the task `{function}` {}.\n",
+                    if *failed { "failed" } else { "finished" }
+                ));
+            }
+            LomEvent::TaskJoin { count } => {
+                out.push_str(&format!(
+                    "waited for {count} task{}.\n",
+                    if *count == 1 { "" } else { "s" }
+                ));
             }
         }
     }
     // 26.5's answer 8: the concept, linked from the failure's own words.
     if let Some(failure) = ring.events().iter().rev().find_map(|e| match e {
-        LomEvent::Failure { message } => Some(message.as_str()),
+        LomEvent::Failure { message, .. } => Some(message.as_str()),
         _ => None,
     }) {
         if let Some(lesson) = concept_for_message(failure) {
@@ -2784,6 +3206,22 @@ pub fn failure_report(ring: &EventRing, function: &str, src: &str) -> String {
         }
     }
     out
+}
+
+/// Whether `next` continues a propagation group that began at `initial`:
+/// the message can be re-raised while the failing stack shrinks, and the
+/// call-return boundary may record the new shallower stack twice. An equal
+/// non-empty stack at the group's initial depth is a separate failure, not
+/// propagation; repeated empty stacks are allowed because the entry frame
+/// has no stored frame to pop.
+fn is_unwind_continuation(initial: &[String], previous: &[String], next: &[String]) -> bool {
+    if next.len() > previous.len() {
+        return false;
+    }
+    if next.len() == previous.len() {
+        return next.is_empty() || (next == previous && previous.len() < initial.len());
+    }
+    previous[..next.len()] == *next
 }
 
 /// The trimmed source line containing byte offset `off` (the report's
@@ -2851,8 +3289,34 @@ pub enum TraceStep {
     Call { function: String, args: Vec<(String, String)> },
     /// A binding was made (26.5's provenance: the value and its site).
     Bind { name: String, value: String, line: usize },
-    /// A failure was produced (handled or not — the trace shows the flow).
-    Failure { message: String },
+    /// A function returned normally, with its returned value.
+    FunctionExit {
+        function: String,
+        value: String,
+    },
+    /// A failure was produced (handled or not — the trace shows the flow),
+    /// with the frame that produced it and its active call stack.
+    Failure {
+        message: String,
+        function: String,
+        stack: Vec<String>,
+    },
+    /// A task body was queued, began, ended, or the join completed.
+    TaskSpawn {
+        function: String,
+        owner: String,
+        keep_going: bool,
+    },
+    TaskStart {
+        function: String,
+    },
+    TaskEnd {
+        function: String,
+        failed: bool,
+    },
+    TaskJoin {
+        count: usize,
+    },
 }
 
 impl std::fmt::Display for TraceReport {
@@ -2868,7 +3332,11 @@ impl std::fmt::Display for TraceReport {
         if self.steps.is_empty() {
             writeln!(f, "(no recorded steps — nothing bound or called during the run.)")?;
         }
+        let mut skip_until = 0;
         for (i, step) in self.steps.iter().enumerate() {
+            if i < skip_until {
+                continue;
+            }
             match step {
                 TraceStep::Call { function, args } => {
                     writeln!(f, "{:>4}. call {} ({})", i + 1, function, fmt_args(args))?;
@@ -2876,8 +3344,71 @@ impl std::fmt::Display for TraceReport {
                 TraceStep::Bind { name, value, line } => {
                     writeln!(f, "{:>4}. bound `{name}` = {value} (line {line})", i + 1)?;
                 }
-                TraceStep::Failure { message } => {
-                    writeln!(f, "{:>4}. failure: {message}", i + 1)?;
+                TraceStep::FunctionExit { function, value } => {
+                    writeln!(f, "{:>4}. `{function}` returned {value}", i + 1)?;
+                }
+                TraceStep::Failure {
+                    message,
+                    function,
+                    stack,
+                } => {
+                    let mut repeated = 1;
+                    let initial_stack = stack;
+                    let mut previous_stack = stack;
+                    while let Some(TraceStep::Failure {
+                        message: next,
+                        stack: next_stack,
+                        ..
+                    }) = self.steps.get(i + repeated)
+                    {
+                        if next != message
+                            || !is_unwind_continuation(initial_stack, previous_stack, next_stack)
+                        {
+                            break;
+                        }
+                        repeated += 1;
+                        previous_stack = next_stack;
+                    }
+                    skip_until = i + repeated;
+                    write!(f, "{:>4}. failure: {message} in `{function}`", i + 1)?;
+                    if repeated > 1 {
+                        write!(
+                            f,
+                            " (the same failure propagated through {repeated} recorded events)"
+                        )?;
+                    }
+                    writeln!(f)?;
+                }
+                TraceStep::TaskSpawn {
+                    function,
+                    owner,
+                    keep_going,
+                } => {
+                    writeln!(
+                        f,
+                        "{:>4}. started a task `{function}` in `{owner}`{}",
+                        i + 1,
+                        if *keep_going { " (keep going)" } else { "" }
+                    )?;
+                }
+                TraceStep::TaskStart { function } => {
+                    writeln!(f, "{:>4}. the task `{function}` began", i + 1)?;
+                }
+                TraceStep::TaskEnd { function, failed } => {
+                    writeln!(
+                        f,
+                        "{:>4}. the task `{function}` {}",
+                        i + 1,
+                        if *failed { "failed" } else { "finished" }
+                    )?;
+                }
+                TraceStep::TaskJoin { count } => {
+                    writeln!(
+                        f,
+                        "{:>4}. waited for {count} task{}",
+                        i + 1,
+                        if *count == 1 { "" } else { "s" }
+                    )?;
                 }
             }
         }
@@ -2904,12 +3435,41 @@ pub fn trace_report(ring: &EventRing, ended: &TraceEnd, src: &str) -> TraceRepor
                 function: function.clone(),
                 args: args.clone(),
             },
+            LomEvent::FunctionExit { function, value } => TraceStep::FunctionExit {
+                function: function.clone(),
+                value: value.clone(),
+            },
             LomEvent::Bind { name, value, site } => TraceStep::Bind {
                 name: name.clone(),
                 value: value.clone(),
                 line: line_of(src, *site),
             },
-            LomEvent::Failure { message } => TraceStep::Failure { message: message.clone() },
+            LomEvent::Failure {
+                message,
+                function,
+                stack,
+            } => TraceStep::Failure {
+                message: message.clone(),
+                function: function.clone(),
+                stack: stack.clone(),
+            },
+            LomEvent::TaskSpawn {
+                function,
+                owner,
+                keep_going,
+            } => TraceStep::TaskSpawn {
+                function: function.clone(),
+                owner: owner.clone(),
+                keep_going: *keep_going,
+            },
+            LomEvent::TaskStart { function } => TraceStep::TaskStart {
+                function: function.clone(),
+            },
+            LomEvent::TaskEnd { function, failed } => TraceStep::TaskEnd {
+                function: function.clone(),
+                failed: *failed,
+            },
+            LomEvent::TaskJoin { count } => TraceStep::TaskJoin { count: *count },
         })
         .collect();
     let ended = match ended {
@@ -2929,7 +3489,10 @@ pub fn trace_report(ring: &EventRing, ended: &TraceEnd, src: &str) -> TraceRepor
 pub fn verify(prog: &MirProgram) -> Result<(), String> {
     for item in &prog.items {
         let f = match item {
-            MirItem::Main(f) | MirItem::Function(f) | MirItem::Test(f) => f,
+            MirItem::Main(f)
+            | MirItem::Function(f)
+            | MirItem::Test(f)
+            | MirItem::Comptime(f) => f,
         };
         if f.blocks.is_empty() {
             return Err(format!("`{}` has no blocks", f.name));
@@ -3348,7 +3911,10 @@ mod tests {
             .iter()
             .map(|item| {
                 let f = match item {
-                    MirItem::Main(f) | MirItem::Function(f) | MirItem::Test(f) => f,
+                    MirItem::Main(f)
+                | MirItem::Function(f)
+                | MirItem::Test(f)
+                | MirItem::Comptime(f) => f,
                 };
                 f.blocks
                     .iter()
@@ -3382,6 +3948,108 @@ mod tests {
     }
 
     #[test]
+    fn function_exit_probe_snapshots_the_return_value() {
+        let src = "function double\n    takes number called n\n    gives back n times 2\ndouble of 3";
+        let mut prog = build(src);
+        instrument(&mut prog, LomConfig::DEV);
+        let double = prog
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MirItem::Function(f) if f.name == "double" => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        let exit = double
+            .blocks
+            .iter()
+            .flat_map(|b| b.instrs.iter())
+            .find_map(|i| match i {
+                Instr::EventFunctionExit { function, .. } => Some(function),
+                _ => None,
+            });
+        assert_eq!(exit.map(String::as_str), Some("double"));
+    }
+
+    #[test]
+    fn failure_report_renders_the_active_call_chain() {
+        let src = "say 1";
+        let mut ring = EventRing::new(8);
+        ring.push(LomEvent::Failure {
+            message: "boom".into(),
+            function: "inner".into(),
+            stack: vec!["outer".into(), "inner".into()],
+        });
+        ring.push(LomEvent::Failure {
+            message: "boom".into(),
+            function: "outer".into(),
+            stack: vec!["outer".into()],
+        });
+        ring.push(LomEvent::Failure {
+            message: "boom".into(),
+            function: "main".into(),
+            stack: Vec::new(),
+        });
+        let report = failure_report(&ring, "main", src);
+        assert_eq!(report.matches("it failed with: boom").count(), 1, "{report}");
+        assert!(
+            report.contains("call chain: main → outer → inner"),
+            "the first event of a propagation group keeps the failing frame: {report}"
+        );
+
+        let mut independent = EventRing::new(8);
+        for _ in 0..2 {
+            independent.push(LomEvent::Failure {
+                message: "boom".into(),
+                function: "inner".into(),
+                stack: vec!["inner".into()],
+            });
+        }
+        let report = failure_report(&independent, "main", src);
+        assert_eq!(
+            report.matches("it failed with: boom").count(),
+            2,
+            "equal stacks are independent failures: {report}"
+        );
+    }
+
+    #[test]
+    fn repeated_failures_are_grouped_in_reports_and_traces() {
+        let src = "say 1\n";
+        let mut ring = EventRing::new(8);
+        for _ in 0..3 {
+            ring.push(LomEvent::failure("boom"));
+        }
+        let report = failure_report(&ring, "main", src);
+        assert_eq!(report.matches("it failed with: boom").count(), 1, "{report}");
+        assert!(
+            report.contains("propagated through 3 recorded events"),
+            "{report}"
+        );
+
+        let trace = format!("{}", trace_report(&ring, &TraceEnd::Completed, src));
+        assert_eq!(trace.matches("failure: boom").count(), 1, "{trace}");
+        assert!(
+            trace.contains("propagated through 3 recorded events"),
+            "{trace}"
+        );
+    }
+
+    #[test]
+    fn function_exits_render_in_reports_and_traces() {
+        let src = "function double\n";
+        let mut ring = EventRing::new(8);
+        ring.push(LomEvent::FunctionExit {
+            function: "double".into(),
+            value: "6".into(),
+        });
+        let report = failure_report(&ring, "main", src);
+        assert!(report.contains("`double` returned 6."), "{report}");
+        let trace = format!("{}", trace_report(&ring, &TraceEnd::Completed, src));
+        assert!(trace.contains("`double` returned 6"), "{trace}");
+    }
+
+    #[test]
     fn ring_is_bounded_and_evicts_oldest() {
         let mut ring = EventRing::new(2);
         ring.push(LomEvent::Bind { name: "a".into(), value: "1".into(), site: 0 });
@@ -3402,9 +4070,7 @@ mod tests {
             value: "0".to_string(),
             site: src.find("bottom").unwrap_or(0),
         });
-        ring.push(LomEvent::Failure {
-            message: "cannot divide by zero.".to_string(),
-        });
+        ring.push(LomEvent::failure("cannot divide by zero."));
         let report = failure_report(&ring, "main", src);
         assert!(report.contains("`bottom` became 0 (line 1): `make bottom equal to 0`"), "{report}");
     }
@@ -3432,15 +4098,15 @@ mod tests {
     fn failure_report_links_the_concept_only_when_known() {
         let src = "say 1";
         let mut ring = EventRing::new(8);
-        ring.push(LomEvent::Failure {
-            message: "index 5 is past the end of this list (2 items).".to_string(),
-        });
+        ring.push(LomEvent::failure(
+            "index 5 is past the end of this list (2 items).",
+        ));
         let report = failure_report(&ring, "main", src);
         assert!(report.contains("— the concept —"), "{report}");
         assert!(report.contains("counts from 0"), "{report}");
 
         let mut quiet = EventRing::new(8);
-        quiet.push(LomEvent::Failure { message: "something no lesson covers".to_string() });
+        quiet.push(LomEvent::failure("something no lesson covers"));
         let report = failure_report(&quiet, "main", src);
         assert!(!report.contains("the concept"), "{report}");
     }
@@ -3450,12 +4116,54 @@ mod tests {
         let src = "make bottom equal to 0\nsay bottom";
         let mut ring = EventRing::new(16);
         ring.push(LomEvent::Bind { name: "bottom".into(), value: "0".into(), site: 5 });
-        ring.push(LomEvent::Failure { message: "divided by zero".into() });
+        ring.push(LomEvent::failure("divided by zero"));
         let report = failure_report(&ring, "divide", src);
         assert!(report.contains("`bottom` became 0"), "{report}");
         assert!(report.contains("line 1"), "{report}");
         assert!(report.contains("divided by zero"), "{report}");
         assert!(report.contains("in `divide`"), "{report}");
+    }
+
+    /// Task lifecycle events render in both the failure report and the
+    /// timeline, with the spawn's supervision mode and the end's failure.
+    #[test]
+    fn task_events_render_in_reports_and_traces() {
+        let src = "start a task\n";
+        let mut ring = EventRing::new(8);
+        ring.push(LomEvent::TaskSpawn {
+            function: "%lambda main 1".into(),
+            owner: "main".into(),
+            keep_going: true,
+        });
+        ring.push(LomEvent::TaskStart {
+            function: "%lambda main 1".into(),
+        });
+        ring.push(LomEvent::TaskEnd {
+            function: "%lambda main 1".into(),
+            failed: true,
+        });
+        ring.push(LomEvent::TaskJoin { count: 1 });
+
+        let report = failure_report(&ring, "main", src);
+        assert!(
+            report.contains("started a task `%lambda main 1` in `main` (keep going)."),
+            "{report}"
+        );
+        assert!(report.contains("the task `%lambda main 1` began."), "{report}");
+        assert!(report.contains("the task `%lambda main 1` failed."), "{report}");
+        assert!(report.contains("waited for 1 task."), "{report}");
+
+        let trace = format!("{}", trace_report(&ring, &TraceEnd::Completed, src));
+        assert!(
+            trace.contains("started a task `%lambda main 1` in `main` (keep going)"),
+            "{trace}"
+        );
+        assert!(trace.contains("the task `%lambda main 1` began"), "{trace}");
+        assert!(
+            trace.contains("the task `%lambda main 1` failed"),
+            "{trace}"
+        );
+        assert!(trace.contains("waited for 1 task"), "{trace}");
     }
 
     #[test]
