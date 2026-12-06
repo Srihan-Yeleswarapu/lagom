@@ -221,9 +221,16 @@ fn cross_runtime_rlib(triple: &str) -> Result<(PathBuf, PathBuf), String> {
     let stale = mtime(&rlib)
         .map(|rm| runtime_sources().iter().any(|s| mtime(s).map(|sm| sm > rm).unwrap_or(true)))
         .unwrap_or(true);
-    if !rlib.exists() || stale {
+    if !rlib.exists() || stale || !deps_ready(&rt_dir) {
         let mut cmd = Command::new("cargo");
-        cmd.args(["build", "-p", "lagom_rt", "--target", triple]);
+        cmd.args([
+            "build",
+            "-p",
+            "lagom_rt",
+            "--target",
+            triple,
+            "--message-format=json",
+        ]);
         if env!("LAGOM_RT_PROFILE") == "release" {
             cmd.arg("--release");
         }
@@ -240,6 +247,7 @@ fn cross_runtime_rlib(triple: &str) -> Result<(PathBuf, PathBuf), String> {
                 "the Lagom runtime could not be built for `{triple}` (cargo build -p lagom_rt --target {triple} failed):\n{tail}\n\nInstall the target's Rust standard library (`rustup target add {triple}`) and try again."
             ));
         }
+        materialize_deps(&rt_dir, &output.stdout)?;
     }
     if rlib.exists() {
         return Ok((rlib, rt_dir.join("deps")));
@@ -281,7 +289,10 @@ fn bundled_rlib() -> Option<(PathBuf, PathBuf)> {
     }
     // 2. The shipped copy.
     let rlib = lib_dir.join("liblagom_rt.rlib");
-    if rlib.exists() && stamped_for_this_rustc(&lib_dir.join(RUSTC_STAMP)) {
+    if rlib.exists()
+        && stamped_for_this_rustc(&lib_dir.join(RUSTC_STAMP))
+        && deps_ready(&lib_dir)
+    {
         if !newer_sources_exist(&rlib) {
             return Some((rlib, lib_dir.join("deps")));
         }
@@ -321,7 +332,7 @@ fn workspace_rlib() -> Result<(PathBuf, PathBuf), String> {
     let stale = mtime(&rlib)
         .map(|rm| runtime_sources().iter().any(|s| mtime(s).map(|sm| sm > rm).unwrap_or(true)))
         .unwrap_or(true);
-    if !rlib.exists() || stale {
+    if !rlib.exists() || stale || !deps_ready(&rt_dir) {
         build_runtime(&workspace, env!("LAGOM_RT_PROFILE"), &rt_dir, &[])?;
     }
     if rlib.exists() {
@@ -626,7 +637,10 @@ fn build_runtime(
         .unwrap_or_else(|| target_dir.to_path_buf());
     let mut cmd = Command::new("cargo");
     cmd.args(toolchain);
-    cmd.args(["build", "-p", "lagom_rt"]);
+    // `--message-format=json` names every file the build produced, which is
+    // the only layout-independent way to find the runtime's dependency
+    // rlibs (see `materialize_deps`); progress and errors stay on stderr.
+    cmd.args(["build", "-p", "lagom_rt", "--message-format=json"]);
     if profile == "release" {
         cmd.arg("--release");
     }
@@ -643,8 +657,128 @@ fn build_runtime(
             "the Lagom runtime library could not be built (cargo build -p lagom_rt failed):\n{tail}"
         ));
     }
+    materialize_deps(target_dir, &output.stdout)?;
     refresh_bundle(workspace, target_dir);
     Ok(())
+}
+
+/// Whether `<target_dir>/deps/` already holds the runtime's dependency
+/// rlibs. A fresh `liblagom_rt.rlib` with no `deps/` beside it cannot link a
+/// program (E0463 for `lagom_mir`), so a missing directory counts as stale.
+fn deps_ready(target_dir: &Path) -> bool {
+    std::fs::read_dir(target_dir.join("deps"))
+        .map(|entries| {
+            entries.flatten().any(|e| {
+                e.path().extension().is_some_and(|ext| ext == "rlib")
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Materialize the runtime's dependency rlibs as `<target_dir>/deps/`.
+///
+/// Cargo 1.100's build-dir layout keeps intermediate artifacts under
+/// `build/<package>/<unit-hash>/` and no longer maintains a shared `deps/`
+/// directory, so `rustc -L dependency=…` would have nothing to search (the
+/// program fails with E0463: \"can't find crate for `lagom_mir`\"). Cargo's
+/// JSON messages name every file a build produced — the layout-independent
+/// contract — so those rlibs are copied into one flat directory, which is
+/// exactly the `deps` layout installed packages ship.
+fn materialize_deps(target_dir: &Path, stdout: &[u8]) -> Result<(), String> {
+    let deps = target_dir.join("deps");
+    std::fs::create_dir_all(&deps).map_err(|e| format!("{}: {e}", deps.display()))?;
+    for line in String::from_utf8_lossy(stdout).lines() {
+        if !line.contains("\"reason\":\"compiler-artifact\"") {
+            continue;
+        }
+        for path in artifact_filenames(line) {
+            let src = Path::new(&path);
+            // Skip the uplifted top-level copy: `--extern lagom_rt=` points
+            // at it directly, and a same-named file in `deps/` is noise.
+            if !src.is_file() || src.parent() == Some(target_dir) {
+                continue;
+            }
+            let Some(name) = src.file_name() else {
+                continue;
+            };
+            let dst = deps.join(name);
+            let tmp = dst.with_extension("rlib.tmp");
+            if std::fs::copy(src, &tmp).is_ok() {
+                let _ = std::fs::rename(&tmp, &dst);
+            }
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    Ok(())
+}
+
+/// The `.rlib` paths of one cargo `compiler-artifact` message.
+fn artifact_filenames(line: &str) -> Vec<String> {
+    const KEY: &str = "\"filenames\":[";
+    let Some(start) = line.find(KEY) else {
+        return Vec::new();
+    };
+    let bytes = line.as_bytes();
+    let mut paths = Vec::new();
+    let mut i = start + KEY.len();
+    while i < bytes.len() {
+        match bytes[i] {
+            b']' => break,
+            b'"' => {
+                let (text, next) = json_string(bytes, i + 1);
+                if text.ends_with(".rlib") {
+                    paths.push(text);
+                }
+                i = next;
+            }
+            _ => i += 1,
+        }
+    }
+    paths
+}
+
+/// Decode the JSON string that starts just past an opening quote; returns
+/// the text and the index just past its closing quote.
+fn json_string(bytes: &[u8], mut i: usize) -> (String, usize) {
+    let mut text = String::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return (text, i + 1),
+            b'\\' if i + 1 < bytes.len() => {
+                let escaped = bytes[i + 1];
+                i += 2;
+                match escaped {
+                    b'"' => text.push('"'),
+                    b'\\' => text.push('\\'),
+                    b'/' => text.push('/'),
+                    b'n' => text.push('\n'),
+                    b't' => text.push('\t'),
+                    b'r' => text.push('\r'),
+                    b'b' => text.push('\u{8}'),
+                    b'f' => text.push('\u{c}'),
+                    b'u' if i + 4 <= bytes.len() => {
+                        let hex = std::str::from_utf8(&bytes[i..i + 4]).unwrap_or("");
+                        if let Some(ch) = u32::from_str_radix(hex, 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                        {
+                            text.push(ch);
+                        }
+                        i += 4;
+                    }
+                    other => text.push(other as char),
+                }
+            }
+            _ => match std::str::from_utf8(&bytes[i..]).ok().and_then(|s| s.chars().next()) {
+                Some(ch) => {
+                    text.push(ch);
+                    i += ch.len_utf8();
+                }
+                None => i += 1,
+            },
+        }
+    }
+    (text, i)
 }
 
 /// Copy a freshly built runtime into the bundle next to this binary,

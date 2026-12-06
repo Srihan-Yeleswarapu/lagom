@@ -105,6 +105,12 @@ fn fmt_preserves_the_c_declaration() {
 
 /// Native scalar FFI: the build links the declared library and the external
 /// call runs in the produced binary (no interpreter involved).
+///
+/// POSIX-only: a declaration names its library the linker way (`libm`,
+/// `libsqlite3`) and the native link line passes `-l<name>`, neither of which
+/// Windows' link.exe understands (DLLs are reached through import libraries).
+/// The interpreter bridge is cross-platform and covered above.
+#[cfg(unix)]
 #[test]
 fn native_build_runs_scalar_c_calls() {
     let path = write(ABS);
@@ -129,6 +135,8 @@ fn native_build_runs_scalar_c_calls() {
 }
 
 /// Native decimals cross the C ABI in the right register: `cos 0.0` is 1.
+/// POSIX-only for the same linker-naming reason as the scalar test.
+#[cfg(unix)]
 #[test]
 fn native_build_calls_a_decimal_c_function() {
     let src = r#"from the C library "libm"
@@ -164,6 +172,8 @@ unsafe because calling libm for cosine
 /// C strings cross the native ABI too: a text argument becomes a temporary
 /// NUL-terminated copy, and a returned `char *` is copied back into Lagom
 /// text. SQLite's source id is the real library's string.
+/// POSIX-only for the same linker-naming reason as the scalar test.
+#[cfg(unix)]
 #[test]
 fn native_build_runs_c_string_calls() {
     let src = r#"from the C library "libsqlite3"
