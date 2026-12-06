@@ -55,7 +55,9 @@
 
 use lagom_mir::{failure_report, BinOp as MirBinOp, EventRing, LomEvent};
 use std::cell::RefCell;
+use std::ffi::{CStr, CString};
 use std::io::Write as _;
+use std::os::raw::c_char;
 use std::rc::Rc;
 use std::sync::Mutex;
 
@@ -244,6 +246,9 @@ pub fn format_value(v: &Value) -> String {
 /// The teaching-panic exit: the interpreter's exact `Trap::render` format.
 pub fn rt_panic_at(message: &str, line: i64) -> ! {
     eprintln!("panicked on line {line}: {message}");
+    // 26.5's LOM test covers *any* unhandled failure in a dev build — a trap
+    // is one, and its report names the values that led to it.
+    print_lom_report(message);
     std::process::exit(101);
 }
 
@@ -273,6 +278,24 @@ pub extern "C" fn rt_set_dev(flag: i64) {
     DEV.with(|d| *d.borrow_mut() = flag != 0);
 }
 
+/// 17.3: run a generated library-initialization body exactly once, whichever
+/// entry point reaches it first (`lagom_main` or an exported C wrapper) and
+/// from whichever thread. Without this, a C host that never calls
+/// `lagom_main` would have no structure, closure, finalizer, or interface
+/// tables registered.
+///
+/// # Safety
+/// `init` must be the address of a no-argument function that remains valid
+/// for the life of the process — generated code's `lagom_library_init`.
+#[no_mangle]
+pub unsafe extern "C" fn rt_init_once(init: i64) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let f: extern "C" fn() = std::mem::transmute(init);
+        f();
+    });
+}
+
 fn dev() -> bool {
     DEV.with(|d| *d.borrow())
 }
@@ -284,9 +307,35 @@ fn dev() -> bool {
 /// the streams are equivalent, pinned by the differential tests).
 fn set_fail_message(m: String) {
     if dev() {
-        RING.with(|r| r.borrow_mut().push(LomEvent::Failure { message: m.clone() }));
+        let (function, stack) = failure_context();
+        RING.with(|r| {
+            r.borrow_mut().push(LomEvent::Failure {
+                message: m.clone(),
+                function,
+                stack,
+            })
+        });
     }
     FAIL_SLOT.with(|s| *s.borrow_mut() = Some(m));
+}
+
+/// The failing frame and the active called-function stack. `main` is the
+/// implicit root when no called frame is active.
+fn failure_context() -> (String, Vec<String>) {
+    let stack = CALL_STACK.with(|s| s.borrow().clone());
+    let function = stack
+        .last()
+        .cloned()
+        .unwrap_or_else(|| "main".to_string());
+    (function, stack)
+}
+
+/// Task lifecycle events (doc 06 §10), recorded on the same dev-only ring as
+/// function/binding/failure events so both backends produce one timeline.
+fn record_task(event: LomEvent) {
+    if dev() {
+        RING.with(|r| r.borrow_mut().push(event));
+    }
 }
 
 /// `fail with` — the message operand arrives as a value.
@@ -324,19 +373,44 @@ pub extern "C" fn rt_panic_from_fail(line: i64) -> ! {
 }
 
 /// The unhandled-failure exit at the program boundary (S-10: non-zero exit).
-/// Dev builds print the LOM report first (the ring is empty in release, so
-/// release output is the bare failure line — release identity by structure).
+/// Dev builds print the LOM report first; the channel is stderr — the same one
+/// the interpreter's `report_outcome` uses — so a failing program's stdout
+/// stays exactly what it printed (the differential contract compares stdout).
+/// Release builds have no probes and no source blob, so the ring is empty and
+/// the output is the bare failure line — release identity by structure.
 pub fn rt_unhandled_failure() -> i32 {
     let msg = FAIL_SLOT.with(|s| s.borrow_mut().take());
     let m = msg.unwrap_or_else(|| "internal: unhandled failure with no message.".to_string());
-    if ring_has_events() {
-        let report = failure_report(&borrow_ring(), "main", &borrow_source());
-        print!("{report}");
-        let _ = std::io::stdout().flush();
-    }
-    println!("the program failed: {m}");
-    let _ = std::io::stdout().flush();
+    eprintln!("the program failed: {m}");
+    print_lom_report(&m);
     1
+}
+
+/// Print the dev-build LOM report (§26.5) for a failure that ended the
+/// program. One renderer, one channel: the interpreter prints the same report
+/// to stderr through `report_outcome`, and this is its native counterpart.
+/// A failure event is recorded here only when the ring does not already carry
+/// one (a boundary failure records it at `rt_set_fail`; a trap does not).
+fn print_lom_report(message: &str) {
+    if !dev() {
+        return;
+    }
+    RING.with(|r| {
+        let mut ring = r.borrow_mut();
+        if !matches!(ring.events().last(), Some(LomEvent::Failure { .. })) {
+            let (function, stack) = failure_context();
+            ring.push(LomEvent::Failure {
+                message: message.to_string(),
+                function,
+                stack,
+            });
+        }
+        if ring.is_empty() {
+            return;
+        }
+        let report = failure_report(&ring, "main", &borrow_source());
+        eprintln!("{report}");
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -438,6 +512,70 @@ pub unsafe extern "C" fn rt_const_text(out: *mut i64, ptr: *const u8, len: i64) 
 // Arithmetic and comparison (S-1/S-3, D-10) — the binop table, mirrored from
 // the interpreter exactly (differential parity is a test)
 // ---------------------------------------------------------------------------
+
+/// 17.2: a text argument as a NUL-terminated copy for a C call. The caller
+/// frees it with [`rt_cstring_free`] immediately after the call.
+/// # Safety
+/// `pay` must be a live text box pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rt_cstring_from_text(pay: i64) -> i64 {
+    let Value::Text(s) = deref_value(pay) else {
+        rt_panic("internal: a C string argument was not text.")
+    };
+    match CString::new(s.as_bytes()) {
+        Ok(c) => c.into_raw() as i64,
+        Err(_) => rt_panic("a text value passed to C contains a NUL byte."),
+    }
+}
+
+/// Free a copy made by [`rt_cstring_from_text`].
+/// # Safety
+/// `ptr` must be 0 or a pointer returned by `rt_cstring_from_text`.
+#[no_mangle]
+pub unsafe extern "C" fn rt_cstring_free(ptr: i64) {
+    if ptr != 0 {
+        drop(CString::from_raw(ptr as *mut c_char));
+    }
+}
+
+/// 17.2: a C string result as Lagom text (copied; the C library keeps its
+/// storage). A null result is a runtime failure — there is no text to make —
+/// and so is a byte sequence that is not UTF-8: text is UTF-8 by definition,
+/// so silently replacing bytes would hand Lagom a different string than C
+/// returned.
+/// # Safety
+/// `out` must point at 16 writable bytes; `ptr` must be null or NUL-terminated
+/// and valid UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn rt_text_from_cstring(out: *mut i64, ptr: i64) -> i64 {
+    if ptr == 0 {
+        rt_panic("a C function returned a null string.");
+    }
+    let s = match CStr::from_ptr(ptr as *const c_char).to_str() {
+        Ok(s) => s.to_owned(),
+        Err(_) => rt_panic("a C function returned a string that is not valid UTF-8."),
+    };
+    *out = Value::TAG_TEXT;
+    *out.add(1) = box_value(Value::Text(Rc::new(s)));
+    0
+}
+
+/// 17.3: an exported function's text result, handed to C as an owned
+/// NUL-terminated copy. The runtime consumes the returned value box (C now
+/// owns a copy); `lagom_free_string` on the caller's side releases it.
+/// # Safety
+/// `pay` must be a live value-box pointer returned by an exported function.
+#[no_mangle]
+pub unsafe extern "C" fn rt_export_cstring(pay: i64) -> i64 {
+    let value = Box::from_raw(pay as *mut Value);
+    let Value::Text(s) = *value else {
+        rt_panic("internal: an exported text result was not text.")
+    };
+    match CString::new(s.as_bytes()) {
+        Ok(c) => c.into_raw() as i64,
+        Err(_) => rt_panic("an exported text result contains a NUL byte."),
+    }
+}
 
 /// `op` is the `MirBinOp` discriminant; `line` feeds the trap messages.
 /// # Safety
@@ -1100,6 +1238,47 @@ pub unsafe extern "C" fn rt_index_get(
     }
 }
 
+/// Map iteration: the `(key, value)` pair at an insertion position. Numeric
+/// `rt_index_get` cannot serve this — on a map its index is a *key* lookup.
+/// # Safety
+/// `out` must point at 16 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rt_map_entry_at(
+    out: *mut i64,
+    m_tag: i64,
+    m_pay: i64,
+    i_tag: i64,
+    i_pay: i64,
+    _line: i64,
+) -> i64 {
+    let m = unbox(m_tag, m_pay);
+    let i = unbox(i_tag, i_pay);
+    match (m, i) {
+        (Value::Map(entries), Value::Number(n)) => match index_of(entries.len(), n) {
+            Ok(ix) => {
+                let (k, v) = &entries[ix];
+                write_out(
+                    out,
+                    &Value::Pair(Box::new(deep_clone(k)), Box::new(deep_clone(v))),
+                );
+                0
+            }
+            Err(msg) => {
+                rt_set_fail_text(msg);
+                1
+            }
+        },
+        (m, i) => {
+            rt_set_fail_text(format!(
+                "map iteration needs a map and a position, but got {} at {}.",
+                format_value(&m),
+                format_value(&i)
+            ));
+            1
+        }
+    }
+}
+
 /// Index/entry write: in-place on the base local's box (never shared).
 /// Status 1 = out-of-range list write (message in the fail slot).
 /// # Safety
@@ -1480,27 +1659,9 @@ thread_local! {
     /// Scratch accumulating the current entry event's args.
     static ENTRY_ARGS: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
     static ENTRY_FN: RefCell<String> = RefCell::new(String::new());
-}
-
-fn ring_has_events() -> bool {
-    RING.with(|r| !r.borrow().is_empty())
-}
-
-fn borrow_ring() -> EventRing {
-    // The renderer takes ownership-shaped access; clone the (small, bounded)
-    // ring out — the report is rendered once per process.
-    RING.with(|r| {
-        let ring = r.borrow();
-        clone_ring(&ring)
-    })
-}
-
-fn clone_ring(ring: &EventRing) -> EventRing {
-    let mut out = EventRing::new(256);
-    for e in ring.events() {
-        out.push(e.clone());
-    }
-    out
+    /// Active called functions, outermost first (the entry frame `main` is
+    /// implicit). Failure events snapshot it for the report's call chain.
+    static CALL_STACK: RefCell<Vec<String>> = RefCell::new(Vec::new());
 }
 
 fn borrow_source() -> String {
@@ -1540,10 +1701,44 @@ pub unsafe extern "C" fn rt_lom_entry_arg(n_ptr: *const u8, n_len: i64, v_tag: i
 pub extern "C" fn rt_lom_entry_end() {
     let args = ENTRY_ARGS.with(|a| std::mem::take(&mut *a.borrow_mut()));
     let function = ENTRY_FN.with(|s| s.borrow().clone());
-    RING.with(|r| {
-        r.borrow_mut()
-            .push(LomEvent::FunctionEntry { function, args })
-    });
+    if dev() {
+        CALL_STACK.with(|s| s.borrow_mut().push(function.clone()));
+        RING.with(|r| {
+            r.borrow_mut()
+                .push(LomEvent::FunctionEntry { function, args })
+        });
+    }
+}
+
+/// Record a normal function exit with its returned value snapshot.
+/// # Safety
+/// `f_ptr` must point to `f_len` bytes of valid UTF-8; `v_pay` must be a
+/// live value box.
+#[no_mangle]
+pub unsafe extern "C" fn rt_lom_exit(f_ptr: *const u8, f_len: i64, v_tag: i64, v_pay: i64) {
+    let function = read_str(f_ptr, f_len);
+    let value = format_value(&unbox(v_tag, v_pay));
+    if dev() {
+        RING.with(|r| {
+            r.borrow_mut()
+                .push(LomEvent::FunctionExit { function, value })
+        });
+        CALL_STACK.with(|s| {
+            s.borrow_mut().pop();
+        });
+    }
+}
+
+/// A function is leaving by failure, not by a normal return. Pop its frame so
+/// a later failure in the caller records the caller's chain; the failure
+/// event itself was recorded before this hook, while the frame was active.
+#[no_mangle]
+pub extern "C" fn rt_lom_unwind() {
+    if dev() {
+        CALL_STACK.with(|s| {
+            s.borrow_mut().pop();
+        });
+    }
 }
 
 /// A binding record (26.5's value provenance).
@@ -1566,9 +1761,13 @@ pub unsafe extern "C" fn rt_lom_bind(n_ptr: *const u8, n_len: i64, v_tag: i64, v
 #[no_mangle]
 pub extern "C" fn rt_lom_fail(m_tag: i64, m_pay: i64) {
     let m = unsafe { unbox(m_tag, m_pay) };
+    let (function, stack) = failure_context();
     RING.with(|r| {
-        r.borrow_mut()
-            .push(LomEvent::Failure { message: format_value(&m) })
+        r.borrow_mut().push(LomEvent::Failure {
+            message: format_value(&m),
+            function,
+            stack,
+        })
     });
 }
 
@@ -1957,11 +2156,19 @@ pub unsafe extern "C" fn rt_spawn_task(f_tag: i64, f_pay: i64, keep_going: i64) 
             0,
         );
     };
+    let function = c.0.clone();
+    let keep_going = keep_going != 0;
+    let (owner, _) = failure_context();
+    record_task(LomEvent::TaskSpawn {
+        function: function.clone(),
+        owner,
+        keep_going,
+    });
     TASKS.with(|q| {
         q.borrow_mut().push(Task {
-            function: c.0.clone(),
+            function,
             captures: c.1.iter().map(deep_clone).collect(),
-            keep_going: keep_going != 0,
+            keep_going,
         })
     });
 }
@@ -1971,6 +2178,7 @@ pub unsafe extern "C" fn rt_spawn_task(f_tag: i64, f_pay: i64, keep_going: i64) 
 /// consume (`keep going`) — 1 with the message stored, 0 when all passed.
 fn drain_tasks(line: i64) -> i64 {
     let mut tasks: Vec<Task> = TASKS.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    let joined = tasks.len();
     for task in tasks.drain(..) {
         // The uniform closure ABI: the packed args list is the synthetic
         // function's one parameter (formals first — a zero-param task body's
@@ -1990,8 +2198,15 @@ fn drain_tasks(line: i64) -> i64 {
             );
         };
         let mut slot = [0i64; 3];
+        record_task(LomEvent::TaskStart {
+            function: task.function.clone(),
+        });
         unsafe { f(slot.as_mut_ptr(), l_tag, l_pay) };
         let failed = slot[2] != 0;
+        record_task(LomEvent::TaskEnd {
+            function: task.function.clone(),
+            failed,
+        });
         if failed {
             let msg = FAIL_SLOT.with(|s| s.borrow_mut().take());
             if let Some(m) = msg {
@@ -2005,6 +2220,9 @@ fn drain_tasks(line: i64) -> i64 {
                 }
             }
         }
+    }
+    if joined > 0 {
+        record_task(LomEvent::TaskJoin { count: joined });
     }
     let failure = TASK_FAILURE.with(|t| t.borrow_mut().take());
     match failure {

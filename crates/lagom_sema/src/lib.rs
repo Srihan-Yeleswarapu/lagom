@@ -100,6 +100,21 @@ pub enum CheckedItem {
         /// the class declares `before last reference disappears`.
         deinit: Option<CheckedFunction>,
     },
+    /// 17.2: a `from the C library` block. The functions are signatures, not
+    /// bodies; both backends need the library + symbol mapping.
+    Foreign {
+        library: String,
+        functions: Vec<CheckedForeign>,
+    },
+    /// 16.2: an `at compile time` region. Its functions are ordinary
+    /// functions; its body runs during compilation, and the `exports` become
+    /// embedded constants (M3 value-level scope: scalar/text/boolean).
+    Comptime {
+        functions: Vec<CheckedFunction>,
+        body: Vec<CheckedStmt>,
+        exports: Vec<(String, Type)>,
+        span: Span,
+    },
     /// `kind` (7.12) — carried to HIR as the variant table.
     Kind(CheckedKind),
     Test(CheckedFunction),
@@ -121,6 +136,9 @@ pub struct CheckedFunction {
     pub params: Vec<CheckedParam>,
     pub returns: Option<Type>,
     pub can_fail: bool,
+    /// 17.3: an `export function` — emitted with a C ABI and a public C
+    /// symbol. Its signature is restricted to the C bridge's types.
+    pub exported: bool,
     pub body: Vec<CheckedStmt>,
     pub span: Span,
 }
@@ -132,11 +150,28 @@ pub struct CheckedParam {
     pub span: Span,
 }
 
+/// One checked C function (17.2): its Lagom display name, the C symbol the
+/// runtime resolves, the library it came from, and its C-typed signature.
+#[derive(Debug, Clone)]
+pub struct CheckedForeign {
+    pub name: String,
+    pub symbol: String,
+    pub library: String,
+    pub params: Vec<Type>,
+    pub ret: Type,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone)]
 pub struct CheckedStructure {
     pub name: String,
     /// Fields in declaration order: (name, type, decl span).
     pub fields: Vec<(String, Type, Span)>,
+    /// 14.4: the `shared` field names. The field table itself is positional
+    /// and shared with structures; this list rides only in the checker (the
+    /// backends need no new field slot) and decides the method-only access
+    /// rule. Empty for every structure.
+    pub shared: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -206,6 +241,13 @@ pub enum CheckedStmtKind {
     CheckThat {
         expr: TypedExpr,
     },
+    /// `try many random …` (property testing): sampled number bindings and
+    /// the body checked once, in their scope.
+    TryMany {
+        times: i64,
+        bindings: Vec<(String, Span, TypedExpr, TypedExpr)>,
+        body: Vec<CheckedStmt>,
+    },
     /// `match` (7.12): scrutinee + checked arms.
     Match {
         scrutinee: TypedExpr,
@@ -226,6 +268,17 @@ pub enum CheckedStmtKind {
     },
     /// `wait for all tasks` — the explicit region join (14.2).
     WaitForAllTasks,
+    /// `unsafe [because …]` block (18.1): the accountability region. The
+    /// body is checked in the enclosing context; the node survives so a later
+    /// raw-operation slice can gate operations at this boundary.
+    Unsafe {
+        body: Vec<CheckedStmt>,
+    },
+    /// `within owning` (9.6): the region where `owned`/`borrowed` calls are
+    /// legal. Its body is checked in a nested scope.
+    Within {
+        body: Vec<CheckedStmt>,
+    },
 }
 
 /// The checked form of one `when` pattern: types resolved against the
@@ -346,6 +399,14 @@ pub enum Type {
     /// every occurrence in one function body is the same type (12.1's
     /// per-call-site unification).
     Anything,
+    /// C `long long` (17.2): the FFI integer. Distinct from `number` so the
+    /// safe language cannot silently mix a C value into arithmetic; it is
+    /// created and consumed at the `unsafe` C boundary.
+    CNumber,
+    /// C `double` (17.2).
+    CDecimal,
+    /// C `const char *` (17.2) — text the C call may read, never retain.
+    CString,
     /// A value whose type satisfies an interface — the constrained type
     /// parameter (12.3: `some type that does comparable`) or the existential
     /// reading (`anything that does drawable`). The name is the interface.
@@ -381,13 +442,21 @@ impl Type {
             Type::NumericLit => "number".into(),
             Type::NothingLit => "nothing".into(),
             Type::Anything => "anything".into(),
+            Type::CNumber => "C number".into(),
+            Type::CDecimal => "C decimal".into(),
+            Type::CString => "C string".into(),
             Type::Iface(i) => format!("anything that does {i}"),
             Type::Error => "an unknown type (because of an earlier error)".into(),
         }
     }
 
     fn is_numeric(&self) -> bool {
-        matches!(self, Type::Number | Type::Decimal | Type::NumericLit)
+        // 17.2: a C scalar is the number/decimal it carries, so it orders and
+        // compares like one; `unify_numeric` maps it to the safe type.
+        matches!(
+            self,
+            Type::Number | Type::Decimal | Type::NumericLit | Type::CNumber | Type::CDecimal
+        )
     }
 }
 
@@ -398,6 +467,9 @@ impl From<&TypeExpr> for Type {
             TypeExpr::Decimal => Type::Decimal,
             TypeExpr::Text => Type::Text,
             TypeExpr::Boolean => Type::Boolean,
+            TypeExpr::CNumber => Type::CNumber,
+            TypeExpr::CDecimal => Type::CDecimal,
+            TypeExpr::CString => Type::CString,
             TypeExpr::List(e) => Type::List(Box::new(e.as_ref().into())),
             TypeExpr::Channel(e) => Type::Channel(Box::new(e.as_ref().into())),
             TypeExpr::Map(k, v) => {
@@ -456,6 +528,8 @@ struct Binding {
     ty: Type,
     mutable: bool,
     span: Span,
+    /// 9.6: has this binding been given away to an `owned` parameter?
+    moved: bool,
 }
 
 struct Scope {
@@ -521,6 +595,18 @@ pub struct Checker<'a> {
     /// myself` inside `can` bodies — so the checker resolves them against
     /// this class's field table.
     current_method_class: Option<String>,
+    /// 9.6: depth of enclosing `within owning` regions. An owning-tier
+    /// function may only be called from inside one; 0 is the student tier.
+    in_owning: usize,
+    /// 9.6: callable name → its parameters' transfer modes. Kept beside the
+    /// signature (rather than in `Callable`) so the builtin table needs no
+    /// new field; only user functions and methods have entries.
+    param_modes: HashMap<String, Vec<ast::ParamMode>>,
+    /// 17.2: foreign display name → (library, C symbol). Calls are legal only
+    /// inside `unsafe` (the C boundary is exactly what the region is for).
+    foreign_sites: HashMap<String, (String, String)>,
+    /// 18.1: depth of enclosing `unsafe` regions — foreign calls gate on it.
+    in_unsafe: usize,
     /// 10.5 calling-up: while checking `method <class> <name>`, a call whose
     /// receiver is `myself` and whose resolution lands on THIS method must
     /// skip to the base chain's declaration — `speak of myself` inside an
@@ -565,6 +651,10 @@ pub struct Checker<'a> {
     /// a *function value* use to its declaration through this, so
     /// `make f equal to area` jumps to `area` and rename finds its uses.
     function_spans: HashMap<String, Span>,
+    /// 17.3: exported C symbol -> the declaration that claimed it. Two
+    /// distinct Lagom names can mangle alike (`a b` and `a_b`), and a C
+    /// symbol must name exactly one function.
+    exported_symbols: HashMap<String, Span>,
     /// Checked block-lambda bodies (11.1), keyed by the lambda's span — the
     /// side table HIR reads to lower the block form into its synthetic
     /// function (§11.1: Lagom's lambda is a full function).
@@ -606,6 +696,10 @@ pub fn check(program: &Program, src: &str) -> CheckedProgram {
         attempt_depth: 0,
         in_deinit: false,
         current_method_class: None,
+        in_owning: 0,
+        param_modes: HashMap::new(),
+        foreign_sites: HashMap::new(),
+        in_unsafe: 0,
         current_checked_name: None,
         construction_depth: 0,
         interfaces: HashMap::new(),
@@ -622,6 +716,7 @@ pub fn check(program: &Program, src: &str) -> CheckedProgram {
         lambda_bodies: HashMap::new(),
         resolved_uses: HashMap::new(),
         function_spans: HashMap::new(),
+        exported_symbols: HashMap::new(),
         diags: Diagnostics::new(),
     };
     cx.install_builtins();
@@ -838,6 +933,18 @@ impl<'a> Checker<'a> {
         for item in &program.items {
             match item {
                 ast::Item::Function(f) => self.register_function_sig(f),
+                // 17.2: C declarations register as callables (so calls
+                // resolve) plus the symbol table the unsafe rule and the
+                // backend use.
+                ast::Item::CLibrary(c) => self.register_foreign(c),
+                // 16.2: functions declared in a comptime region are ordinary
+                // callables (the region may call them, and so may runtime
+                // code).
+                ast::Item::Comptime(c) => {
+                    for f in &c.functions {
+                        self.register_function_sig(f);
+                    }
+                }
                 ast::Item::Class(c) => {
                     // Methods are registered as the receiver-first functions
                     // they were parsed into (R-2) — `method <class> <name>`.
@@ -906,6 +1013,88 @@ impl<'a> Checker<'a> {
                     span: u.span,
                 }),
                 ast::Item::Function(f) => items.push(CheckedItem::Function(self.check_function(f))),
+                // 17.2: the C block has no body to check; its signatures ride
+                // to HIR/MIR so calls lower to foreign calls.
+                ast::Item::Comptime(c) => {
+                    let mut functions = Vec::new();
+                    for f in &c.functions {
+                        functions.push(self.check_function(f));
+                    }
+                    self.current_body = Body::Top;
+                    let mut body = Vec::new();
+                    let mut exports = Vec::new();
+                    for s in &c.body {
+                        let checked = self.check_stmt(s);
+                        if let CheckedStmtKind::Make { name, value, .. } = &checked.kind {
+                            let ty = value.ty.clone();
+                            match ty {
+                                // A numeric literal is a number at the value
+                                // level; export the concrete type.
+                                Type::NumericLit => exports.push((name.clone(), Type::Number)),
+                                _ if embeddable(&ty) => exports.push((name.clone(), ty)),
+                                Type::Error => self.diags.push(
+                                    Diagnostic::error(
+                                        "E0411",
+                                        format!(
+                                            "The type of `{name}` is unknown, so it cannot be embedded."
+                                        ),
+                                        checked.span,
+                                    )
+                                    .with_explanation(
+                                        "A compile-time constant needs a known type. A call to a function whose return type is inferred (no `returns` clause) is the usual cause: add the clause, or bind a value whose type is explicit.",
+                                    )
+                                    .with_fix("add `returns a number` to the function this calls"),
+                                ),
+                                _ => self.diags.push(
+                                    Diagnostic::error(
+                                        "E0409",
+                                        format!(
+                                            "`{name}` is {} — a compile-time constant must be a number, decimal, text, boolean, list, map, or pair of those.",
+                                            ty.display()
+                                        ),
+                                        checked.span,
+                                    )
+                                    .with_explanation(
+                                        "Value-level comptime embeds constants built from numbers, decimals, text, booleans, lists, maps, and pairs. Class instances, closures, and structures need the aggregate slice that follows; keep those inside the region for now.",
+                                    )
+                                    .with_fix("make limit equal to a computed number"),
+                                ),
+                            }
+                        }
+                        body.push(checked);
+                    }
+                    items.push(CheckedItem::Comptime {
+                        functions,
+                        body,
+                        exports,
+                        span: c.span,
+                    });
+                }
+                ast::Item::CLibrary(c) => {
+                    let functions: Vec<CheckedForeign> = c
+                        .functions
+                        .iter()
+                        .map(|f| CheckedForeign {
+                            name: f.name.display(),
+                            symbol: f
+                                .symbol
+                                .clone()
+                                .unwrap_or_else(|| f.name.words.join("_")),
+                            library: c.library.clone(),
+                            params: f
+                                .params
+                                .iter()
+                                .map(|p| self.user_type((&p.ty).into()))
+                                .collect(),
+                            ret: self.user_type((&f.returns).into()),
+                            span: f.span,
+                        })
+                        .collect();
+                    items.push(CheckedItem::Foreign {
+                        library: c.library.clone(),
+                        functions,
+                    });
+                }
                 // 10.6: the interface itself produces no runtime item — its
                 // defaults ride on conforming classes (copied above).
                 ast::Item::Interface(_) => {}
@@ -1008,6 +1197,10 @@ impl<'a> Checker<'a> {
                             );
                             // The copy joins the dispatch table (it was
                             // never registered under the interface's name).
+                            self.param_modes.insert(
+                                format!("method {cname} {mname}"),
+                                fd.params.iter().map(|p| p.mode).collect(),
+                            );
                             self.functions.insert(
                                 format!("method {cname} {mname}"),
                                 Callable {
@@ -1055,6 +1248,7 @@ impl<'a> Checker<'a> {
                             )
                         })
                         .collect(),
+                    shared: Vec::new(),
                 })),
                 ast::Item::Kind(k) => {
                     let name = k.name.display();
@@ -1353,6 +1547,9 @@ impl<'a> Checker<'a> {
             ));
             return;
         }
+        if f.exported {
+            self.validate_export_signature(f, &params);
+        }
         self.functions.insert(
             name.clone(),
             Callable {
@@ -1362,9 +1559,57 @@ impl<'a> Checker<'a> {
                 origin: Origin::User,
             },
         );
+        // 9.6: transfer modes ride with the signature (the runtime erases
+        // them — tiers differ in cost, not results).
+        self.param_modes.insert(
+            name.clone(),
+            f.params.iter().map(|p| p.mode).collect(),
+        );
         // The editor's goto-def/rename edge: a name used as a *function
         // value* (11.1's first-class form) resolves to this declaration.
         self.function_spans.insert(name, f.name.span);
+    }
+
+    /// 17.2: register a `from the C library` block. The declared names join
+    /// the one callable namespace (a C name may not shadow a Lagom function),
+    /// and each keeps its library + C symbol for the runtime and the
+    /// `unsafe` gate.
+    fn register_foreign(&mut self, c: &ast::CLibraryDecl) {
+        for f in &c.functions {
+            let name = f.name.display();
+            if self.functions.contains_key(&name) {
+                self.diags.push(Diagnostic::error(
+                    "E0341",
+                    format!("There is already a function called `{name}`."),
+                    f.name.span,
+                ));
+                continue;
+            }
+            let params: Vec<Type> = f
+                .params
+                .iter()
+                .map(|p| self.user_type((&p.ty).into()))
+                .collect();
+            let ret = self.user_type((&f.returns).into());
+            self.functions.insert(
+                name.clone(),
+                Callable {
+                    params,
+                    ret,
+                    can_fail: false,
+                    origin: Origin::User,
+                },
+            );
+            self.foreign_sites.insert(
+                name,
+                (
+                    c.library.clone(),
+                    f.symbol
+                        .clone()
+                        .unwrap_or_else(|| f.name.words.join("_")),
+                ),
+            );
+        }
     }
 
     fn register_structure(&mut self, s: &ast::StructureDecl) {
@@ -1393,6 +1638,7 @@ impl<'a> Checker<'a> {
             CheckedStructure {
                 name: s.name.display(),
                 fields: fields.clone(),
+                shared: Vec::new(),
             },
         );
     }
@@ -1433,11 +1679,18 @@ impl<'a> Checker<'a> {
                 )
             })
             .collect();
+        let shared: Vec<String> = c
+            .fields
+            .iter()
+            .filter(|f| f.shared)
+            .map(|f| f.name.display())
+            .collect();
         self.classes.insert(
             name,
             CheckedStructure {
                 name: c.name.display(),
                 fields,
+                shared,
             },
         );
     }
@@ -1744,7 +1997,7 @@ impl<'a> Checker<'a> {
         // prefix (same names, same relative positions).
         let names: Vec<String> = self.classes.keys().cloned().collect();
         for cname in &names {
-            let inherited: Vec<(String, Type, Span)> = {
+            let (inherited, mut inherited_shared): (Vec<(String, Type, Span)>, Vec<String>) = {
                 let mut acc: Vec<(String, Type, Span)> = Vec::new();
                 let mut chain: Vec<String> = Vec::new();
                 let mut cur = cname.clone();
@@ -1761,12 +2014,17 @@ impl<'a> Checker<'a> {
                     }
                     hops += 1;
                 }
+                let mut shared: Vec<String> = Vec::new();
                 for base in chain.iter().rev() {
                     if let Some(fields) = self.classes.get(base) {
                         acc.extend(fields.fields.iter().cloned());
+                        shared.extend(fields.shared.iter().cloned());
                     }
                 }
-                acc
+                // 14.4: a subclass's methods hold the guard on inherited
+                // shared fields too, so the shared-name list merges with the
+                // table.
+                (acc, shared)
             };
             if !inherited.is_empty() {
                 if let Some(fields) = self.classes.get_mut(cname) {
@@ -1776,6 +2034,10 @@ impl<'a> Checker<'a> {
                     merged.retain(|(n, _, _)| !own.contains(n));
                     merged.extend(fields.fields.drain(..));
                     fields.fields = merged;
+                    let own_shared = fields.shared.clone();
+                    inherited_shared.retain(|n| !own_shared.contains(n));
+                    inherited_shared.extend(own_shared);
+                    fields.shared = inherited_shared;
                 }
             }
         }
@@ -2028,6 +2290,40 @@ impl<'a> Checker<'a> {
             self.declare(&p.name, p.ty.clone(), false, f.span);
         }
         let body = self.check_block_stmts(&f.body);
+        // 9.6/R-7: a borrow is a loan for the call, never a gift. The direct
+        // escape — `gives back <a borrowed parameter>` — is refused; the full
+        // escape analysis is the M4 INVESTIGATE item, and the workaround
+        // ladder (owned copy / ARC'd class / continuation) is documented.
+        let borrowed: Vec<String> = f
+            .params
+            .iter()
+            .filter(|p| p.mode == ast::ParamMode::Borrowed)
+            .map(|p| p.name.display())
+            .collect();
+        if !borrowed.is_empty() {
+            for stmt in &f.body.stmts {
+                if let ast::Stmt::GiveBack { value, span } = stmt {
+                    if let ast::Expr::Name { name, .. } = value {
+                        if borrowed.contains(&name.display()) {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "E0405",
+                                    "A borrowed value cannot be given back.",
+                                    *span,
+                                )
+                                .with_explanation(
+                                    "A borrow is a loan, not a gift: it lives only for the call. Returning it would let the caller keep a reference to a value whose owner may already be gone — the one lifetime rule Lagom keeps without lifetime syntax (9.6, R-7).",
+                                )
+                                .with_fix("return an owned copy, or return a class reference instead")
+                                .with_fix_why(
+                                    "an owned result (or an ARC'd class) carries its own lifetime, so nothing outlives the call's borrow",
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         if let Some(rt) = &ret {
             if !matches!(rt, Type::Error) && !body_gives_back(&f.body) {
                 self.diags.push(
@@ -2054,8 +2350,129 @@ impl<'a> Checker<'a> {
             params,
             returns: ret,
             can_fail: f.can_fail,
+            exported: f.exported,
             body,
             span: f.span,
+        }
+    }
+
+    /// 17.3: an exported function's signature must be expressible in the C
+    /// bridge this build ships. The rules are checked once, at declaration
+    /// time, so a C caller never sees a symbol the compiler guessed at.
+    fn validate_export_signature(&mut self, f: &ast::FunctionDecl, params: &[Type]) {
+        let name = f.name.display();
+        if f.can_fail {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0415",
+                    "An exported function cannot fail.",
+                    f.span,
+                )
+                .with_explanation(
+                    "A C caller has no way to receive a Lagom failure value: C sees one return value and no error channel. Handle the failure inside the exported function (return a sentinel or a status number) and let an ordinary Lagom wrapper declare `can fail`.",
+                )
+                .with_fix("remove `can fail` and return a status the C caller can inspect"),
+            );
+        }
+        if f.returns.is_none() {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0417",
+                    "An exported function must say `returns`.",
+                    f.span,
+                )
+                .with_explanation(
+                    "The generated C header needs the exact C return type. There is no `void` spelling in this build, so name the value the function hands back.",
+                )
+                .with_fix("returns a C number"),
+            );
+        }
+        for (p, ty) in f.params.iter().zip(params) {
+            if p.mode != ast::ParamMode::None {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0416",
+                        "An exported parameter cannot be owned or borrowed.",
+                        p.span,
+                    )
+                    .with_explanation(
+                        "Ownership modes are Lagom's internal transfer discipline (9.6); a C caller passes plain values and cannot participate in it.",
+                    )
+                    .with_fix("pass the value by copying (remove the mode word)"),
+                );
+            }
+            if !matches!(ty, Type::CNumber | Type::CDecimal | Type::CString) {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0416",
+                        format!(
+                            "`{}` cannot cross the C boundary as a parameter.",
+                            ty.display()
+                        ),
+                        p.span,
+                    )
+                    .with_explanation(
+                        "The exported interface carries C's scalar and string types: `C number` (int64_t), `C decimal` (double), and `C string` (const char *). Lists, maps, options, structures, and classes have no agreed C layout.",
+                    )
+                    .with_fix("takes a C number called n"),
+                );
+            }
+        }
+        if let Some(ret) = &f.returns {
+            let ty: Type = ret.into();
+            let ty = self.user_type(ty);
+            if !matches!(ty, Type::CNumber | Type::CDecimal | Type::CString) {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0416",
+                        format!("`{}` cannot cross the C boundary as a return value.", ty.display()),
+                        f.span,
+                    )
+                    .with_explanation(
+                        "The exported interface carries C's scalar and string types: `C number` (int64_t), `C decimal` (double), and `C string` (char * owned by the caller). Lists, maps, options, structures, and classes have no agreed C layout.",
+                    )
+                    .with_fix("returns a C string"),
+                );
+            }
+        }
+        let symbol = lagom_ast::c_symbol(&name);
+        if let Some(reason) = reserved_c_symbol(&symbol) {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0418",
+                    format!("`{symbol}` is reserved for the generated library surface."),
+                    f.name.span,
+                )
+                .with_explanation(format!(
+                    "{reason}. The compiler emits it into every library build, so an export with that symbol would collide with (or override) generated code instead of naming a new C entry point."
+                ))
+                .with_fix("choose another exported name"),
+            );
+        } else if symbol.starts_with('_') || c_keyword(&symbol) {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0420",
+                    format!("`{symbol}` is not usable as a C function name."),
+                    f.name.span,
+                )
+                .with_explanation(
+                    "The generated header must parse as C and C++. A name beginning with an underscore is reserved to the C implementation, and a language keyword cannot name a function.",
+                )
+                .with_fix("rename the exported function (a `lagom_` prefix works)"),
+            );
+        } else if let Some(previous) = self.exported_symbols.insert(symbol.clone(), f.name.span) {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0419",
+                    format!("Two exported functions would both become the C symbol `{symbol}`."),
+                    f.name.span,
+                )
+                .with_explanation(
+                    "An exported name is its words joined by underscores, so `a b` and `a_b` name the same C function. A C symbol must identify exactly one function.",
+                )
+                .with_note(format!("the other declaration is at byte {}", previous.start))
+                .with_fix("rename one of the exported functions"),
+            );
         }
     }
 
@@ -2078,6 +2495,7 @@ impl<'a> Checker<'a> {
             params: Vec::new(),
             returns: None,
             can_fail: false,
+            exported: false,
             body,
             span: t.span,
         }
@@ -2120,7 +2538,7 @@ impl<'a> Checker<'a> {
                 // The shadowing binding wins inside this scope.
                 scope
                     .bindings
-                    .insert(name.to_string(), Binding { ty, mutable, span });
+                    .insert(name.to_string(), Binding { ty, mutable, span, moved: false });
                 return;
             }
             self.diags.push(
@@ -2159,8 +2577,47 @@ impl<'a> Checker<'a> {
         }
         scope
             .bindings
-            .insert(name.to_string(), Binding { ty, mutable, span });
+            .insert(name.to_string(), Binding { ty, mutable, span, moved: false });
         scope.order.push(name.to_string());
+    }
+
+    /// 9.6's move rule, in the student-readable register: an `owned`
+    /// parameter takes the value from the caller, so the caller may not use
+    /// it again. The check is flow-insensitive in this slice (a move in one
+    /// branch marks the binding for the rest of the scope) — the conservative
+    /// reading, pending the M4 borrow-escape investigation (R-7).
+    fn moved_diagnostic(&self, name: &str, span: Span) -> Diagnostic {
+        Diagnostic::error(
+            "E0404",
+            format!("`{name}` was given away — it is no longer yours to use."),
+            span,
+        )
+        .with_explanation(
+            "An `owned` parameter takes the value from the caller: after the call, the value belongs to the callee. Using it again would read something you no longer own.",
+        )
+        .with_fix(format!(
+            "make a copy before the call (`make copy equal to {name}`), or pass the copy"
+        ))
+        .with_fix_why(
+            "the copy stays yours, so the owned call and the later use do not fight over one owner",
+        )
+        .with_note("If the later use is the point, pass a `borrowed` parameter instead of `owned`.")
+    }
+
+    /// Mark a caller binding as moved; `false` when it was already moved.
+    /// A name that is not a plain binding (a literal, a field read, a
+    /// temporary) needs no tracking and returns `true`.
+    fn mark_moved(&mut self, name: &str) -> bool {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(b) = scope.bindings.get_mut(name) {
+                if b.moved {
+                    return false;
+                }
+                b.moved = true;
+                return true;
+            }
+        }
+        true
     }
 
     fn lookup(&self, name: &str) -> Option<Binding> {
@@ -2172,6 +2629,7 @@ impl<'a> Checker<'a> {
                     ty: ty.clone(),
                     mutable: false,
                     span: Span::default(),
+                    moved: false,
                 });
             }
         }
@@ -2497,12 +2955,117 @@ impl<'a> Checker<'a> {
                     span: *span,
                 }
             }
+            Stmt::TryMany { times, bindings, body, span } => {
+                if self.current_body != Body::Test {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0414",
+                            "A property belongs in a test.",
+                            *span,
+                        )
+                        .with_explanation(
+                            "Property blocks sample inputs and assert with `check that`; `lagom test` is the runner that reports a counterexample. Tests are never part of a released program.",
+                        )
+                        .with_fix("move the property under `test \"…\"`"),
+                    );
+                }
+                self.push_scope();
+                let mut checked_bindings = Vec::new();
+                for b in bindings {
+                    let from = self.check_expr(&b.from, Some(&Type::Number));
+                    let to = self.check_expr(&b.to, Some(&Type::Number));
+                    for (e, what) in [(&from, "`from`"), (&to, "`to`")] {
+                        if !matches!(e.ty, Type::Number | Type::NumericLit) {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "E0413",
+                                    format!("A property's {what} bound must be a number."),
+                                    e.span(),
+                                )
+                                .with_explanation(
+                                    "`try many random` samples whole numbers; the bounds describe its inclusive range.",
+                                )
+                                .with_fix("sample from a number range"),
+                            );
+                        }
+                    }
+                    let name = b.name.display();
+                    self.declare(&name, Type::Number, false, b.name.span);
+                    checked_bindings.push((name, b.name.span, from, to));
+                }
+                let body = self.check_block_stmts(body);
+                self.pop_scope();
+                CheckedStmt {
+                    kind: CheckedStmtKind::TryMany {
+                        times: *times,
+                        bindings: checked_bindings,
+                        body,
+                    },
+                    span: *span,
+                }
+            }
             Stmt::Match {
                 scrutinee,
                 arms,
                 otherwise,
                 span,
             } => self.check_match(scrutinee, arms, otherwise, *span),
+            Stmt::Unsafe { because, body, span } => {
+                // 18.1: every `unsafe` region carries its reason. This is a
+                // lint-*error* by design — an unaccountable escape hatch is
+                // rejected wherever it compiles, not warned about.
+                let has_reason = matches!(
+                    because.as_deref().map(str::trim),
+                    Some(reason) if !reason.is_empty()
+                );
+                if !has_reason {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0401",
+                            "This `unsafe` region does not say why it is unsafe.",
+                            *span,
+                        )
+                        .with_explanation(
+                            "Unsafe regions are accountable, not forbidden: the `because` line is the contract that tells a reader (and you, later) what justifies leaving the safe language. Without it the region is an unexplained escape hatch.",
+                        )
+                        .with_fix(
+                            "unsafe because calling a C function that needs a raw buffer",
+                        )
+                        .with_fix_why(
+                            "the written reason is what turns an escape hatch into a reviewed decision.",
+                        )
+                        .with_note(
+                            "If nothing in the region needs unsafe powers, delete the `unsafe` block and keep its statements.",
+                        ),
+                    );
+                }
+                // The region is transparent to checking: its body is checked
+                // in a nested scope of the enclosing function, so bindings
+                // stay local and the region cannot smuggle names out.
+                let saved_unsafe = self.in_unsafe;
+                self.in_unsafe += 1;
+                let checked = self.check_block_stmts(body);
+                self.in_unsafe = saved_unsafe;
+                CheckedStmt {
+                    kind: CheckedStmtKind::Unsafe { body: checked },
+                    span: *span,
+                }
+            }
+            Stmt::Within { body, span } => {
+                // 9.6: the ownership tier is only an annotation regime — the
+                // runtime is unchanged (9.1) — but its **call sites** are
+                // restricted to the region, because that is where ownership
+                // discipline is in force. The body is a nested scope so its
+                // bindings stay local, exactly like `unsafe`.
+                let saved = self.in_owning;
+                self.in_owning += 1;
+                let checked = self.check_block_stmts(body);
+                self.in_owning = saved;
+                CheckedStmt {
+                    kind: CheckedStmtKind::Within { body: checked },
+                    span: *span,
+                }
+            }
             Stmt::StartTask {
                 body,
                 keep_going,
@@ -3346,6 +3909,9 @@ impl<'a> Checker<'a> {
         }
         let base_binding = match self.lookup(&base_name) {
             Some(b) => {
+                if b.moved {
+                    self.diags.push(self.moved_diagnostic(&base_name, target.base.span));
+                }
                 // The editor's use→decl edge for mutation statements:
                 // `set`/`increase`/`decrease` reach the binding here, not
                 // through `check_name_expr`, so this edge otherwise never
@@ -3422,6 +3988,10 @@ impl<'a> Checker<'a> {
                     out.ty = match out.ty.clone() {
                         Type::Struct(sname) => {
                             let field_name = field.display();
+                            // 14.4: writing a shared field is a method-body
+                            // privilege too (`set`/`increase`/`decrease` all
+                            // reach this target walk).
+                            self.check_shared_field_access(&sname, &field_name, *span);
                             match self.struct_or_class_field(&sname, &field_name) {
                                 Some(t) => t,
                                 None => {
@@ -3462,6 +4032,67 @@ impl<'a> Checker<'a> {
         }
         let _ = what;
         out
+    }
+
+    /// 14.4/R-9: a `shared` field is guarded by its class's methods. The
+    /// guard is held for the whole method body, so a read or write from
+    /// outside one would bypass it — a compile error, not a runtime check.
+    /// `current_method_class` is set by `check_function` for every
+    /// receiver-first function (methods, constructions, the finalizer); a
+    /// subclass method may touch a base's shared field, which is why the
+    /// check walks the `extends` chain rather than demanding equality.
+    fn check_shared_field_access(&mut self, type_name: &str, field: &str, span: Span) {
+        let shared = self
+            .classes
+            .get(type_name)
+            .map_or(false, |c| c.shared.iter().any(|n| n == field));
+        if !shared {
+            return;
+        }
+        let allowed = self
+            .current_method_class
+            .as_deref()
+            .map_or(false, |c| self.class_is_or_extends(c, type_name));
+        if allowed {
+            return;
+        }
+        self.diags.push(
+            Diagnostic::error(
+                "E0402",
+                format!(
+                    "`{field}` is a shared field of `{type_name}` — only `{type_name}`'s own methods may touch it."
+                ),
+                span,
+            )
+            .with_explanation(
+                "A `shared` field is guarded by its class: entering a method acquires the guard and holds it for the whole body, which is what makes the field safe to share between tasks. Touching the field from outside a method would bypass that guard.",
+            )
+            .with_fix(format!(
+                "add a method to `{type_name}` that does this, and call the method"
+            ))
+            .with_fix_why(
+                "the method body is where the guard is held, so the field is never read or written outside its protection",
+            ),
+        );
+    }
+
+    /// Is `class` the named class or one of its descendants? Walks the
+    /// single-inheritance chain, bounded so an already-reported cycle cannot
+    /// hang the check.
+    fn class_is_or_extends(&self, class: &str, base: &str) -> bool {
+        let mut cur = Some(class);
+        let mut hops = 0usize;
+        while let Some(c) = cur {
+            if c == base {
+                return true;
+            }
+            if hops > self.class_base.len() {
+                break;
+            }
+            hops += 1;
+            cur = self.class_base.get(c).map(|(b, _)| b.as_str());
+        }
+        false
     }
 
     fn struct_field(&self, sname: &str, field: &str) -> Option<Type> {
@@ -4367,6 +4998,13 @@ impl<'a> Checker<'a> {
         let full = name.display();
         // 1. Whole-run binding (the common case: single word).
         if let Some(b) = self.lookup(&full) {
+            // 9.6: a moved binding is no longer the caller's. Flow-
+            // insensitive in this slice — a branch that did not take the
+            // move still reports — which is the conservative reading of
+            // "moves are destructive".
+            if b.moved {
+                self.diags.push(self.moved_diagnostic(&full, span));
+            }
             self.node_types.insert(span, b.ty.clone());
             // The use→decl edge the editor's goto-def reads: this word run
             // (possibly multi-word, 7.0.3's headline case) resolves to the
@@ -5463,6 +6101,63 @@ impl<'a> Checker<'a> {
                 }
                 checked.extend(checked_extra.iter().cloned());
                 let n = checked.len();
+                // 17.2/18.1: a C call is the unsafe boundary's reason for
+                // existing — it is legal only inside `unsafe because …`.
+                if self.foreign_sites.contains_key(&callee) && self.in_unsafe == 0 {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0408",
+                            format!("`{callee}` is a C function — call it inside `unsafe because …`."),
+                            call.callee.span,
+                        )
+                        .with_explanation(
+                            "A C call crosses the boundary where Lagom's guarantees stop: the C function may use raw memory, and its contract is the C library's. The `unsafe` region is where that risk is named and reviewed (18.1).",
+                        )
+                        .with_fix(format!(
+                            "unsafe because calling {}",
+                            self.foreign_sites
+                                .get(&callee)
+                                .map(|(lib, _)| lib.clone())
+                                .unwrap_or_else(|| "a C library".to_string())
+                        )),
+                    );
+                }
+                // 9.6: owning-tier transfer modes. A call with `owned` or
+                // `borrowed` parameters is legal only inside `within owning`
+                // — that is the region where ownership discipline applies.
+                // `owned` then moves each named argument.
+                if let Some(modes) = self.param_modes.get(&callee).cloned() {
+                    if modes.iter().any(|m| *m != ast::ParamMode::None) {
+                        if self.in_owning == 0 {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "E0406",
+                                    format!("`{callee}` uses ownership modes — call it inside `within owning`."),
+                                    call.callee.span,
+                                )
+                                .with_explanation(
+                                    "`owned` and `borrowed` are the expert tier's marks (9.6): they tell the checker who owns each value during the call. Ownership discipline is only in force inside a `within owning` region, so calling such a function outside one cannot be checked.",
+                                )
+                                .with_fix("wrap the call in `within owning`"),
+                                );
+                        } else {
+                            for (i, mode) in modes.iter().enumerate() {
+                                if *mode != ast::ParamMode::Owned || i >= args.len() {
+                                    continue;
+                                }
+                                if let ast::Expr::Name { name, span } = args[i] {
+                                    if name.display() == "myself" {
+                                        continue;
+                                    }
+                                    if !self.mark_moved(&name.display()) {
+                                        self.diags
+                                            .push(self.moved_diagnostic(&name.display(), *span));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let (ty, can_fail) = match callee.as_str() {
                     // ----- output/input (7.1, S-9) -----
                     "say" => {
@@ -5625,7 +6320,11 @@ impl<'a> Checker<'a> {
                                 .push(self.bad_arity(&callee, 1, n, call.callee.span));
                         } else {
                             match &checked[0].ty {
-                                Type::List(_) | Type::Map(_, _) | Type::Text | Type::Error => {}
+                                Type::List(_)
+                                | Type::Map(_, _)
+                                | Type::Text
+                                | Type::CString
+                                | Type::Error => {}
                                 other => {
                                     self.diags.push(
                                         Diagnostic::error(
@@ -6280,6 +6979,10 @@ impl<'a> Checker<'a> {
                 Type::Error
             }
         };
+        // 14.4: reading a shared field is a method-body privilege.
+        if let Type::Struct(sname) = &base.ty {
+            self.check_shared_field_access(sname, field, span);
+        }
         TypedExpr { expr: rebuilt, ty }
     }
 
@@ -6908,13 +7611,20 @@ impl<'a> Checker<'a> {
         // teaching form for that (7.7).
         let lt = self.check_expr(left, None);
         let rt = self.check_expr(right, expected);
-        if op == BinOp::Add && matches!(lt.ty, Type::Text) && matches!(rt.ty, Type::Text) {
+        // 17.2/17.3: a C boundary type is the value it describes inside
+        // Lagom code. Arithmetic on `C number`/`C decimal` therefore computes
+        // the ordinary safe type, so an exported function can add its
+        // parameters (17.3's own example) and pass results to helpers that
+        // take `number`/`decimal`.
+        let lty = c_underlying(&lt.ty);
+        let rty = c_underlying(&rt.ty);
+        if op == BinOp::Add && matches!(lty, Type::Text) && matches!(rty, Type::Text) {
             return TypedExpr {
                 expr: e_binary(op, &lt.expr, &rt.expr, span),
                 ty: Type::Text,
             };
         }
-        if !lt.ty.is_numeric() && !matches!(lt.ty, Type::Error) {
+        if !lty.is_numeric() && !matches!(lt.ty, Type::Error) {
             self.diags.push(
                 Diagnostic::error(
                     "E0357",
@@ -6927,7 +7637,7 @@ impl<'a> Checker<'a> {
                 .with_explanation(format!("`{}` works on numbers and decimals.", op_word(op))),
             );
         }
-        if !rt.ty.is_numeric() && !matches!(rt.ty, Type::Error) {
+        if !rty.is_numeric() && !matches!(rt.ty, Type::Error) {
             self.diags.push(
                 Diagnostic::error(
                     "E0357",
@@ -6946,12 +7656,12 @@ impl<'a> Checker<'a> {
                 let l = if matches!(lt.ty, Type::Error) {
                     Type::Number
                 } else {
-                    lt.ty.clone()
+                    lty
                 };
                 let r = if matches!(rt.ty, Type::Error) {
                     Type::Number
                 } else {
-                    rt.ty.clone()
+                    rty
                 };
                 unify_numeric(&l, &r).unwrap_or(Type::Error)
             }
@@ -6993,7 +7703,12 @@ impl<'a> Checker<'a> {
         if matches!(t.ty, Type::Error) || matches!(want, Type::Error) {
             return;
         }
-        let ok = numeric_or_same(want, &t.ty);
+        // 17.2: a C boundary value satisfies a builtin expecting the value
+        // it describes (`uppercase` takes a `C string` as text, `size of` a
+        // `C number` as a number). The underlying kind is what the builtin
+        // actually operates on.
+        let ok = numeric_or_same(want, &t.ty)
+            || (is_c_boundary(&t.ty) && numeric_or_same(want, &c_underlying(&t.ty)));
         if !ok {
             self.diags.push(Diagnostic::error(
                 "E0359",
@@ -7032,6 +7747,22 @@ impl<'a> Checker<'a> {
             // inferred from use) — every concrete value is assignable into
             // it, and the checker unifies per call site.
             (Type::Anything, _) => true,
+            // 17.2: a C integer/decimal boundary accepts the safe numeric
+            // literals and the corresponding safe value (the declaration
+            // says C's type; the call passes the value it describes).
+            (Type::CNumber, Type::Number) | (Type::CNumber, Type::NumericLit) => true,
+            // 17.2: the bridge cuts both ways - a C-typed value is its
+            // underlying value inside Lagom code, so a `C number` argument
+            // can feed a `number` parameter (17.3's exported helper call).
+            (Type::Number, Type::CNumber) => true,
+            (Type::Decimal, Type::CDecimal) => true,
+            (Type::Text, Type::CString) => true,
+            (Type::CDecimal, Type::Decimal)
+            | (Type::CDecimal, Type::Number)
+            | (Type::CDecimal, Type::NumericLit) => true,
+            // 17.2: a `C string` parameter accepts a Lagom text value — the
+            // call marshals it to a NUL-terminated copy for the C call.
+            (Type::CString, Type::Text) => true,
             // 10.5: a subclass IS-A base (single inheritance, copy-redirect
             // dispatch) — a `dog` may be passed where the base declares
             // `animal`. Constructors and field types still demand the exact
@@ -7267,9 +7998,12 @@ fn s_stmt_span(s: &Stmt) -> Span {
         | Stmt::FailWith { span, .. }
         | Stmt::Attempt { span, .. }
         | Stmt::CheckThat { span, .. }
+        | Stmt::TryMany { span, .. }
         | Stmt::Match { span, .. }
         | Stmt::ExprStmt { span, .. }
         | Stmt::StartTask { span, .. }
+        | Stmt::Unsafe { span, .. }
+        | Stmt::Within { span, .. }
         | Stmt::WaitForAllTasks { span } => *span,
         Stmt::Repeat(r) => *repeat_span(r),
     }
@@ -7295,6 +8029,12 @@ fn body_gives_back(block: &ast::Block) -> bool {
 fn stmt_gives_back(s: &ast::Stmt) -> bool {
     match s {
         ast::Stmt::GiveBack { .. } | ast::Stmt::FailWith { .. } => true,
+        // Lexical wrappers: a region or an `unsafe` block returns when its
+        // body does. `unsafe because …` is how an exported function wraps a
+        // call out to C (17.2/17.3), so the wrapper's `gives back` must count.
+        ast::Stmt::Within { body, .. } | ast::Stmt::Unsafe { body, .. } => {
+            body_gives_back(body)
+        }
         // `attempt … if it fails then <block> otherwise <block>` (and the
         // `as name` tail) covers every path when both sides do: the failure
         // path and the success path are exhaustive by construction (13.1),
@@ -7355,9 +8095,74 @@ fn op_word(op: BinOp) -> &'static str {
     }
 }
 
+/// 17.2: the safe type underlying a C boundary type. C's integer is a
+/// number, its double a decimal, and its string a text; operations produce
+/// the ordinary type, while declarations may keep the C spelling.
+fn c_underlying(t: &Type) -> Type {
+    match t {
+        Type::CNumber => Type::Number,
+        Type::CDecimal => Type::Decimal,
+        Type::CString => Type::Text,
+        other => other.clone(),
+    }
+}
+
+fn is_c_boundary(t: &Type) -> bool {
+    matches!(t, Type::CNumber | Type::CDecimal | Type::CString)
+}
+
+/// C symbols the compiler and runtime already own in every library build.
+/// A source-level export may not claim one: a prefix match can silently
+/// override generated code (an export named `rt init once` replaced the
+/// runtime's own init and crashed the host), and the exact names collide with
+/// the entry, init, shim, and string-release symbols.
+fn reserved_c_symbol(symbol: &str) -> Option<&'static str> {
+    match symbol {
+        "lagom_free_string" => {
+            Some("It is the string-release function every generated header declares")
+        }
+        "lagom_main" => Some("It is the generated program entry"),
+        "lagom_library_init" => Some("It is the generated one-time registration body"),
+        _ if symbol.starts_with("lagom_c_export_") => {
+            Some("It is the generated C wrapper name for an export")
+        }
+        _ if symbol.starts_with("rt_") => Some("It is the Lagom runtime's C-function prefix"),
+        _ => None,
+    }
+}
+
+/// C and C++ keywords (the generated header must parse as both). Names
+/// beginning with `_` are reserved to the C implementation, so exported
+/// symbols may not start with one either.
+fn c_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "alignas" | "alignof" | "asm" | "auto" | "bool" | "break" | "case" | "catch"
+            | "char" | "char8_t" | "char16_t" | "char32_t" | "class" | "co_await"
+            | "co_return" | "co_yield" | "concept" | "const" | "constexpr" | "consteval"
+            | "constinit" | "const_cast" | "continue" | "decltype" | "default" | "delete"
+            | "do" | "double" | "dynamic_cast" | "else" | "enum" | "explicit" | "export"
+            | "extern" | "false" | "final" | "float" | "for" | "friend" | "goto" | "if"
+            | "import" | "inline" | "int" | "long" | "module" | "mutable" | "namespace"
+            | "new" | "noexcept" | "nullptr" | "operator" | "override" | "private"
+            | "protected" | "public" | "register" | "reinterpret_cast" | "requires"
+            | "restrict" | "return" | "short" | "signed" | "sizeof" | "static"
+            | "static_assert" | "static_cast" | "struct" | "switch" | "template" | "this"
+            | "thread_local" | "throw" | "true" | "try" | "typedef" | "typeid" | "typename"
+            | "union" | "unsigned" | "using" | "virtual" | "void" | "volatile"
+            | "wchar_t" | "while"
+    )
+}
+
 /// Numeric unification (S-3): number+decimal → decimal; equal types stay;
 /// NumericLit bends either way (R-15).
 fn unify_numeric(a: &Type, b: &Type) -> Option<Type> {
+    // 17.2/17.3: the bridge type is the value it describes inside Lagom, so
+    // `C number` unifies with `number`, `C decimal` with `decimal`, and
+    // `C string` with `text`. Declarations keep the C spelling; operations
+    // and comparisons answer the ordinary type.
+    let (a, b) = (c_underlying(a), c_underlying(b));
+    let (a, b) = (&a, &b);
     match (a, b) {
         (Type::Error, _) | (_, Type::Error) => Some(Type::Error),
         (Type::Number, Type::Number) => Some(Type::Number),
@@ -7384,6 +8189,18 @@ fn unify_numeric(a: &Type, b: &Type) -> Option<Type> {
 fn option_holds(opt: &Type, v: &Type) -> bool {
     match opt {
         Type::Option(inner) => matches!(v, Type::Option(_) | Type::NothingLit) || **inner == *v,
+        _ => false,
+    }
+}
+
+/// 16.2: the constant shapes the M3 pool can embed. Class instances and
+/// closures are deliberately outside it (they carry identity/state).
+fn embeddable(t: &Type) -> bool {
+    match t {
+        Type::Number | Type::NumericLit | Type::Decimal | Type::Text | Type::Boolean => true,
+        Type::List(e) => embeddable(e),
+        Type::Map(k, v) => embeddable(k) && embeddable(v),
+        Type::Pair(a, b) => embeddable(a) && embeddable(b),
         _ => false,
     }
 }

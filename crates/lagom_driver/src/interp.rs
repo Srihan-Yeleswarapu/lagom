@@ -28,8 +28,31 @@ pub fn run_fe(
     stdin: Vec<String>,
     seed: Option<u64>,
 ) -> (lagom_interp::Host, lagom_interp::RunOutcome, lagom_interp::Interp) {
+    run_fe_with_profile(fe, src, stdin, seed, false)
+}
+
+/// The profiled projection: the same one execution as [`run_fe`], with
+/// per-function inclusive timing enabled before the program starts. Only
+/// `lagom profile` uses this; ordinary dev/debug runs pay no clock cost.
+pub fn run_fe_profiled(
+    fe: Frontend,
+    src: &str,
+    stdin: Vec<String>,
+    seed: Option<u64>,
+) -> (lagom_interp::Host, lagom_interp::RunOutcome, lagom_interp::Interp) {
+    run_fe_with_profile(fe, src, stdin, seed, true)
+}
+
+fn run_fe_with_profile(
+    fe: Frontend,
+    src: &str,
+    stdin: Vec<String>,
+    seed: Option<u64>,
+    profile: bool,
+) -> (lagom_interp::Host, lagom_interp::RunOutcome, lagom_interp::Interp) {
     let mut fe = fe;
     let mut it = lagom_interp::Interp::dev(&mut fe.mir);
+    it.set_profile(profile);
     it.host.stdin = stdin;
     if let Some(seed) = seed {
         it.host = lagom_interp::Host::with_seed(it.host.stdin.clone(), seed);
@@ -118,13 +141,17 @@ pub fn needs_input(src: &str) -> bool {
     src.split(|c: char| !c.is_alphanumeric()).any(|w| w == "ask")
 }
 
-/// Per-function call counts from the LOM ring of one dev run — `lagom
-/// profile`'s data (26.5's events, M2's teaching profiler). The counts come
-/// from the run the caller just showed (pass the returned `Interp`), not
-/// from a second execution. `None` when the front end rejects the source.
+/// Per-function call counts from one dev run — `lagom profile`'s data
+/// (26.5's events, M2's teaching profiler). A profiled run supplies its own
+/// exact counters (independent of the bounded ring's eviction); other dev
+/// runs fall back to the ring events. The counts come from the run the caller
+/// just showed (pass the returned `Interp`), not from a second execution.
 pub fn call_counts(
     it: &lagom_interp::Interp,
 ) -> Option<Vec<(String, u64)>> {
+    if it.is_profiled() {
+        return Some(it.function_calls().to_vec());
+    }
     let ring = it.ring()?;
     let mut counts: Vec<(String, u64)> = Vec::new();
     for event in ring.events() {

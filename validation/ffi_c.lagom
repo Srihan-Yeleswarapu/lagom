@@ -1,0 +1,22 @@
+## The C boundary (17.2): foreign declarations, C scalar types, and the
+## `unsafe because` gate. These calls lower natively (direct external calls,
+## with the declared library linked); `lagom run --trace` exercises the same
+## program through the interpreter's dlopen/dlsym bridge.
+
+from the C library "libc"
+    function labs
+        takes a C number called n
+        returns a C number
+
+from the C library "libsqlite3"
+    function sqlite version
+        is called "sqlite3_libversion_number"
+        returns a C number
+
+make n equal to 0 - 42
+
+unsafe because calling libc for the absolute value
+    say labs n
+
+unsafe because reading the SQLite library version
+    say sqlite version

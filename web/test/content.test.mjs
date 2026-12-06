@@ -48,8 +48,25 @@ test("every lesson has the required fields and known block types", () => {
     assert.ok(Number.isInteger(lesson.minutes) && lesson.minutes > 0, `${id}: minutes`);
     assert.ok(Array.isArray(lesson.body) && lesson.body.length > 0, `${id}: body`);
     for (const block of lesson.body) {
-      assert.ok(["p", "example", "exercise"].includes(block.type), `${id}: block type ${block.type}`);
+      assert.ok(
+        ["p", "list", "note", "code", "example", "exercise"].includes(block.type),
+        `${id}: block type ${block.type}`,
+      );
     }
+  }
+  for (const { lessonId, block } of blocksOf("list")) {
+    assert.ok(Array.isArray(block.items) && block.items.length > 0, `${lessonId}: list items`);
+    for (const item of block.items) assert.ok(typeof item === "string" && item, `${lessonId}: list item`);
+  }
+  for (const { lessonId, block } of blocksOf("note")) {
+    assert.ok(typeof block.text === "string" && block.text, `${lessonId}: note text`);
+  }
+  for (const { lessonId, block } of blocksOf("code")) {
+    assert.ok(typeof block.code === "string" && block.code, `${lessonId}: code`);
+    assert.ok(
+      block.language === undefined || ["lagom", "sh", "text"].includes(block.language),
+      `${lessonId}: code language ${block.language}`,
+    );
   }
   for (const { lessonId, block } of blocksOf("example")) {
     assert.ok(INPUT_MODES.includes(block.inputMode), `${lessonId}: example inputMode`);
@@ -115,6 +132,27 @@ test("no example is an exercise's solution word for word, so the lesson above ne
         assert.notEqual(block.code, solution, `${lessonId}: an example is an exercise's exact solution`);
       }
     }
+  }
+});
+
+test("the reference has sections, entries and commands", () => {
+  const reference = JSON.parse(readFileSync(join(contentDir, "reference.json"), "utf8"));
+  assert.ok(reference.title && reference.lead, "reference: title and lead");
+  assert.ok(Array.isArray(reference.sections) && reference.sections.length > 0, "reference: sections");
+  const ids = reference.sections.map((section) => section.id);
+  assert.equal(new Set(ids).size, ids.length, "reference: duplicate section ids");
+  for (const section of reference.sections) {
+    assert.ok(section.id && section.title, `reference: section ${section.id}`);
+    assert.ok(Array.isArray(section.rows) && section.rows.length > 0, `reference: ${section.id} rows`);
+    for (const row of section.rows) {
+      assert.equal(row.length, 2, `reference: ${section.id} row shape`);
+      assert.ok(row[0] && row[1], `reference: ${section.id} row text`);
+    }
+  }
+  assert.ok(Array.isArray(reference.commands) && reference.commands.length > 0, "reference: commands");
+  for (const row of reference.commands) {
+    assert.equal(row.length, 2, "reference: command row shape");
+    assert.ok(row[0] && row[1], "reference: command row text");
   }
 });
 

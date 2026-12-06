@@ -49,6 +49,19 @@ pub struct HirProgram {
     /// through from sema — both backends register them for body-side method
     /// calls on constrained parameters (the 10.6 vtable).
     pub iface_dispatch: Vec<(String, Vec<(String, String)>)>,
+    /// 17.2: foreign functions in declaration order. Calls resolve by the
+    /// display name; the library + C symbol are what the backend needs.
+    pub foreign: Vec<HirForeign>,
+}
+
+/// One C function declaration (17.2) as HIR carries it.
+#[derive(Debug, Clone)]
+pub struct HirForeign {
+    pub name: String,
+    pub symbol: String,
+    pub library: String,
+    pub params: Vec<Type>,
+    pub ret: Type,
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +77,20 @@ pub enum HirItem {
     /// A top-level statement. The driver concatenates these into the program
     /// entry at M0 (§19.1's script model).
     Main(HirStmt),
+    /// 16.2: a compile-time region lowered to a zero-parameter body. It is
+    /// evaluated during compilation and never runs at program start.
+    Comptime(HirComptime),
+}
+
+/// One `at compile time` region (16.2). `exports` names the bindings whose
+/// values are embedded into the program as constants; their runtime slots
+/// are declared by placeholder `Bind`s emitted alongside this item.
+#[derive(Debug, Clone)]
+pub struct HirComptime {
+    pub name: String,
+    pub body: Vec<HirStmt>,
+    pub exports: Vec<(String, Type)>,
+    pub span: Span,
 }
 
 /// A kind (7.12): name + variants in declaration order.
@@ -81,6 +108,9 @@ pub struct HirFunction {
     pub params: Vec<(String, Type, Span)>,
     pub ret: Type,
     pub can_fail: bool,
+    /// 17.3: `export function` — the C-ABI entry point flag carried to the
+    /// native backend (the interpreter runs it like any other function).
+    pub exported: bool,
     /// False = inferred from the body's `gives back` (7.8's optional `returns`).
     pub ret_declared: bool,
     pub body: Vec<HirStmt>,
@@ -174,6 +204,12 @@ pub enum HirStmtKind {
         expr: HirExpr,
         cmp: Option<(BinOp, Box<HirExpr>, Box<HirExpr>)>,
     },
+    /// The sampled bindings a property check reports on failure. Lowered by
+    /// `try many random`; every `Check` inside gets the sampled values.
+    PropertyContext {
+        bindings: Vec<(String, HirExpr)>,
+        body: Vec<HirStmt>,
+    },
     /// An expression evaluated for effect (`say …`, a bare call).
     Effect(HirExpr),
     /// `start a task` (14.2): the task body as a zero-param block lambda
@@ -197,6 +233,20 @@ pub enum HirStmtKind {
         scrutinee: HirExpr,
         arms: Vec<(HirPattern, Vec<HirStmt>)>,
         otherwise: Option<Vec<HirStmt>>,
+    },
+    /// `unsafe [because …]` (18.1): the accountability region. It has no
+    /// runtime representation — MIR emits its body inline — but the node
+    /// survives so a later raw-operation slice can gate operations at the
+    /// region boundary without re-parsing.
+    Unsafe {
+        body: Vec<HirStmt>,
+    },
+    /// `within owning` (9.6): the ownership region. The tier changes
+    /// annotations and runtime cost, never results (9.1), so the runtime node
+    /// is transparent — MIR emits its body inline — while the boundary stays
+    /// in HIR for a later borrow/drop elaboration to hang on.
+    Within {
+        body: Vec<HirStmt>,
     },
 }
 
@@ -431,6 +481,8 @@ pub fn lower(program: CheckedProgram) -> HirProgram {
     };
     let mut items = Vec::new();
     let mut deinits: Vec<(String, String)> = Vec::new();
+    let mut foreign: Vec<HirForeign> = Vec::new();
+    let mut comptime_seq = 0usize;
     for item in program.items {
         match item {
             CheckedItem::Use { module, span } => items.push(HirItem::Use { module, span }),
@@ -459,11 +511,72 @@ pub fn lower(program: CheckedProgram) -> HirProgram {
                 }
             }
             CheckedItem::Test(t) => items.push(HirItem::Test(lx.function(t))),
+            CheckedItem::Foreign { library, functions } => {
+                for f in functions {
+                    foreign.push(HirForeign {
+                        name: f.name,
+                        symbol: f.symbol,
+                        library: library.clone(),
+                        params: f.params,
+                        ret: f.ret,
+                    });
+                }
+            }
+            CheckedItem::Comptime { functions, body, exports, span } => {
+                // The region's functions are ordinary functions.
+                for f in functions {
+                    items.push(HirItem::Function(lx.function(f)));
+                }
+                // One placeholder bind per exported name: the driver replaces
+                // its value with the compile-time constant after evaluation.
+                // The local (and its type) must exist in main's scope either
+                // way, because runtime code reads the name.
+                for (name, ty) in &exports {
+                    let value = placeholder_expr(ty, span);
+                    items.push(HirItem::Main(HirStmt {
+                        kind: HirStmtKind::Bind {
+                            mutable: false,
+                            name: name.clone(),
+                            name_span: span,
+                            value,
+                        },
+                        span,
+                    }));
+                }
+                comptime_seq += 1;
+                items.push(HirItem::Comptime(HirComptime {
+                    name: format!("%comptime {comptime_seq}"),
+                    body: body.into_iter().map(|s| lx.stmt(s)).collect(),
+                    exports,
+                    span,
+                }));
+            }
             CheckedItem::Kind(k) => items.push(HirItem::Kind(HirKind { name: k.name, variants: k.variants })),
             CheckedItem::Stmt(s) => items.push(HirItem::Main(lx.stmt(s))),
         }
     }
-    HirProgram { items, deinits, iface_dispatch: program.iface_dispatch }
+    HirProgram { items, deinits, iface_dispatch: program.iface_dispatch, foreign }
+}
+
+/// 16.2: a default value of `ty`, used to declare the runtime slot of a
+/// compile-time export. The driver replaces the value with the evaluated
+/// constant; the shape and type here only need to be valid MIR.
+fn placeholder_expr(ty: &Type, span: Span) -> HirExpr {
+    let kind = match ty {
+        Type::Number | Type::NumericLit => HirExprKind::Int(0),
+        Type::Decimal => HirExprKind::Float(0.0),
+        Type::Text => HirExprKind::Text(String::new()),
+        Type::Boolean => HirExprKind::Bool(false),
+        Type::List(_) => HirExprKind::List(Vec::new()),
+        Type::Map(_, _) => HirExprKind::Map(Vec::new()),
+        Type::Pair(a, b) => HirExprKind::Pair(
+            Box::new(placeholder_expr(a, span)),
+            Box::new(placeholder_expr(b, span)),
+        ),
+        // sema refuses every other export type (E0409).
+        _ => HirExprKind::Int(0),
+    };
+    HirExpr { kind, ty: ty.clone(), span }
 }
 
 /// Owned side tables from sema; the `Lowerer` borrows them.
@@ -500,6 +613,7 @@ impl<'t> Lowerer<'t> {
             params: f.params.into_iter().map(|p| (p.name, p.ty, p.span)).collect(),
             ret: f.returns.unwrap_or(Type::Number),
             can_fail: f.can_fail,
+            exported: f.exported,
             ret_declared,
             body,
             span: f.span,
@@ -562,6 +676,12 @@ impl<'t> Lowerer<'t> {
                     body: body.into_iter().map(|s| self.stmt(s)).collect(),
                 }
             }
+            CheckedStmtKind::Unsafe { body } => HirStmtKind::Unsafe {
+                body: body.into_iter().map(|s| self.stmt(s)).collect(),
+            },
+            CheckedStmtKind::Within { body } => HirStmtKind::Within {
+                body: body.into_iter().map(|s| self.stmt(s)).collect(),
+            },
             CheckedStmtKind::Stop => HirStmtKind::Stop,
             CheckedStmtKind::Next => HirStmtKind::Next,
             CheckedStmtKind::GiveBack { value } => HirStmtKind::Return {
@@ -622,6 +742,53 @@ impl<'t> Lowerer<'t> {
                     },
                 }
             }
+            CheckedStmtKind::TryMany { times, bindings, body } => {
+                let mut inner = Vec::with_capacity(bindings.len() + 1);
+                let mut context = Vec::with_capacity(bindings.len());
+                for (name, name_span, from, to) in bindings {
+                    let from = self.expr(from);
+                    let to = self.expr(to);
+                    let value = HirExpr {
+                        kind: HirExprKind::Call {
+                            callee: "random".to_string(),
+                            callee_span: name_span,
+                            args: vec![from, to],
+                        },
+                        ty: Type::Number,
+                        span: name_span,
+                    };
+                    inner.push(HirStmt {
+                        kind: HirStmtKind::Bind {
+                            mutable: false,
+                            name: name.clone(),
+                            name_span,
+                            value,
+                        },
+                        span: name_span,
+                    });
+                    context.push((
+                        name.clone(),
+                        HirExpr {
+                            kind: HirExprKind::Local(name.clone()),
+                            ty: Type::Number,
+                            span: name_span,
+                        },
+                    ));
+                }
+                inner.push(HirStmt {
+                    kind: HirStmtKind::PropertyContext {
+                        bindings: context,
+                        body: body.into_iter().map(|s| self.stmt(s)).collect(),
+                    },
+                    span,
+                });
+                HirStmtKind::RepeatCount {
+                    times,
+                    times_span: span,
+                    binding: None,
+                    body: inner,
+                }
+            }
             CheckedStmtKind::Match { scrutinee, arms, otherwise } => {
                 let scrut = self.expr(scrutinee);
                 let out_arms = arms
@@ -674,7 +841,12 @@ impl<'t> Lowerer<'t> {
                             name: None,
                         },
                         ty: Type::Error,
-                        span: lspan,
+                        // The closure VALUE is built at the spawn statement;
+                        // its body's first line belongs to the synthetic
+                        // function, not to the enclosing frame. Keeping lspan
+                        // here made a breakpoint on a task-body line stop in
+                        // the spawner before the task ever ran.
+                        span,
                     },
                     keep_going,
                 }

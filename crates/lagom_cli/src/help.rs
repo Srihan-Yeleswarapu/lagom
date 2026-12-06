@@ -28,6 +28,8 @@ pub fn usage() -> String {
 commands:
   run [file] [--release]    compile and run a Lagom program (default: main.lagom)
   build [file] [-o out]     compile to a native executable
+                            (--target <triple>; --emit-object for an object;
+                             --library for a C-callable shared library + header)
   test [file]               run this file's `test` blocks (on the interpreter)
   check [file]              parse and check; show diagnostics (--json for editors)
   lsp                       the editor language server (stdio JSON-RPC: hover, goto-def, diagnostics)
@@ -38,7 +40,13 @@ commands:
   doc [file] [--check]      render ## doc comments to markdown (verify examples)
   add <package>             record a dependency (path, git+<url>, owner/repo, or version)
   remove <package>          drop a dependency
+  publish [--registry DIR]  publish this package to a local registry (content-addressed)
   profile [file]            run with the teaching profiler (call counts)
+  bench [file]              repeat a program and report its timing distribution
+  fuzz [file]               fuzz stdin inputs and report a failing case
+  bind <header.h>          emit Lagom C declarations from a C header
+  debug [file] [--dap]     run with line breakpoints and stepping (--dap: editor adapter)
+  audit                    check dependencies and pins against advisories
   words                     print the reserved words
   explain <code>            the teaching write-up for an error code
   license                   print the license terms (the Lagom License)

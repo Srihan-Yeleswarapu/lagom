@@ -44,7 +44,7 @@
 
 use std::collections::HashMap;
 
-use cranelift::codegen::ir::types::I64;
+use cranelift::codegen::ir::types::{F64, I64};
 use cranelift::codegen::ir::{
     // TODO: re-enable when GlobalValue is actually used (was imported for a reason).
     // GlobalValue,
@@ -59,7 +59,8 @@ use cranelift_object::ObjectBuilder;
 use cranelift_object::ObjectModule;
 
 use lagom_lir::{
-    BlockId, FormatPart, LirFunction, LirInstr, LirOperand, LirProgram, LirTerm, SlotId, StrId,
+    BlockId, ExportAbi, FormatPart, LirExport, LirFunction, LirInstr, LirOperand, LirProgram,
+    LirTerm, SlotId, StrId,
 };
 
 // ---------------------------------------------------------------------------
@@ -93,7 +94,13 @@ fn verify_flags() -> &'static settings::Flags {
 /// PDB generation is controlled at the link step via the `/DEBUG:NONE` linker
 /// flag on Windows when `no_pdb = true`; the object backend leaves debug-info
 /// flags at their default on all platforms.
-pub fn compile(lir: &LirProgram, source: &str, dev: bool, _no_pdb: bool) -> Result<Vec<u8>, String> {
+pub fn compile(
+    lir: &LirProgram,
+    source: &str,
+    dev: bool,
+    _no_pdb: bool,
+    target: Option<&str>,
+) -> Result<Vec<u8>, String> {
     let mut sb = settings::builder();
     // Position-independent code: the object is linked by the platform linker
     // on every OS (ELF and Mach-O default to PIE, and the runtime rlib rustc
@@ -101,9 +108,33 @@ pub fn compile(lir: &LirProgram, source: &str, dev: bool, _no_pdb: bool) -> Resu
     // symbols are rejected on Linux/macOS without this.
     let _ = sb.set("is_pic", "true");
     let flags = settings::Flags::new(sb);
-    let isa_builder = cranelift_native::builder().map_err(|why| {
-        format!("this machine's architecture is not supported by the Cranelift backend: {why}")
-    })?;
+    let isa_builder = match target {
+        None => cranelift_native::builder().map_err(|why| {
+            format!("this machine's architecture is not supported by the Cranelift backend: {why}")
+        })?,
+        Some(triple) => {
+            let triple: target_lexicon::Triple = triple.parse().map_err(|e| {
+                format!("`{triple}` is not a target triple: {e}")
+            })?;
+            let name = triple.to_string();
+            // cranelift-object 0.122 panics on AArch64 Windows COFF
+            // relocations (Aarch64AdrGotPage21); refuse it as a target
+            // instead of surfacing an internal compiler panic.
+            if matches!(
+                triple.architecture,
+                target_lexicon::Architecture::Aarch64(_)
+            ) && triple.operating_system == target_lexicon::OperatingSystem::Windows
+            {
+                return Err(format!(
+                    "the Cranelift object writer does not support `{name}` yet \
+                     (AArch64 Windows COFF relocations); this target is excluded from the matrix"
+                ));
+            }
+            cranelift::codegen::isa::lookup(triple).map_err(|e| {
+                format!("the Cranelift backend cannot target `{name}`: {e}")
+            })?
+        }
+    };
     let isa = isa_builder
         .finish(flags)
         .map_err(|e| format!("Cranelift ISA setup failed: {e}"))?;
@@ -127,6 +158,7 @@ pub fn compile(lir: &LirProgram, source: &str, dev: bool, _no_pdb: bool) -> Resu
         dev,
         source_len: source.len(),
         fn_ids: HashMap::new(),
+        export_ids: Vec::new(),
         rt,
         strings_blob: None,
         source_blob: None,
@@ -167,10 +199,30 @@ pub fn compile(lir: &LirProgram, source: &str, dev: bool, _no_pdb: bool) -> Resu
         bx.fn_ids.insert(f.name.clone(), id);
     }
 
+    // 17.3: one C-ABI wrapper per export. The wrapper's public name is
+    // supplied later by the library shim (`export_name`), which forwards to
+    // this symbol; keeping the wrapper's own name internal avoids colliding
+    // with the Rust shim's definition.
+    for (i, ex) in lir.exports.iter().enumerate() {
+        let sig = export_signature(call_conv, ex);
+        let symbol = format!("lagom_c_export_{i}");
+        let id = bx
+            .module
+            .declare_function(&symbol, Linkage::Export, &sig)
+            .map_err(|e| e.to_string())?;
+        bx.export_ids.push(id);
+    }
+
     for f in &lir.functions {
         bx.define_function(f)?;
     }
-    bx.define_lagom_main()?;
+    // The one-time registration body must exist before the wrappers: each
+    // export runs it through `rt_init_once` before touching the function.
+    let init_id = bx.define_library_init()?;
+    for (i, ex) in lir.exports.iter().enumerate() {
+        bx.define_export(i, ex, init_id)?;
+    }
+    bx.define_lagom_main(init_id)?;
 
     let product = bx.module.finish();
 
@@ -190,6 +242,24 @@ fn mangle_symbol(name: &str) -> String {
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
         .collect();
     format!("lagom_fn_{safe}")
+}
+
+/// 17.3: the C signature of an exported wrapper. The machine types are C's
+/// own: `int64_t`/`char *` are i64, `double` is f64.
+fn export_machine_type(abi: ExportAbi) -> cranelift::codegen::ir::Type {
+    match abi {
+        ExportAbi::Decimal => F64,
+        ExportAbi::Number | ExportAbi::Text => I64,
+    }
+}
+
+fn export_signature(call_conv: CallConv, ex: &LirExport) -> Signature {
+    let mut sig = Signature::new(call_conv);
+    for p in &ex.params {
+        sig.params.push(AbiParam::new(export_machine_type(*p)));
+    }
+    sig.returns.push(AbiParam::new(export_machine_type(ex.ret)));
+    sig
 }
 
 fn user_signature(call_conv: CallConv, params: usize) -> Signature {
@@ -214,6 +284,11 @@ struct RtFns {
     ask: FuncId,
     clone: FuncId,
     const_text: FuncId,
+    cstring_from_text: FuncId,
+    cstring_free: FuncId,
+    /// 17.3: consume a text result and hand C an owned NUL-terminated copy.
+    export_cstring: FuncId,
+    text_from_cstring: FuncId,
     binop: FuncId,
     unop: FuncId,
     convert: FuncId,
@@ -227,6 +302,7 @@ struct RtFns {
     field_get: FuncId,
     field_set: FuncId,
     index_get: FuncId,
+    map_entry_at: FuncId,
     index_set: FuncId,
     list_new: FuncId,
     list_push: FuncId,
@@ -245,6 +321,7 @@ struct RtFns {
     take_fail: FuncId,
     panic_from_fail: FuncId,
     set_dev: FuncId,
+    init_once: FuncId,
     register_struct: FuncId,
     register_lambda: FuncId,
     register_deinit: FuncId,
@@ -275,6 +352,8 @@ struct RtFns {
     lom_entry: FuncId,
     lom_entry_arg: FuncId,
     lom_entry_end: FuncId,
+    lom_exit: FuncId,
+    lom_unwind: FuncId,
     lom_bind: FuncId,
 }
 
@@ -295,6 +374,11 @@ impl RtFns {
             ask: imp(module, "rt_ask", 4, 1),
             clone: imp(module, "rt_clone", 3, 1),
             const_text: imp(module, "rt_const_text", 3, 1),
+            // 17.2: native C-string marshalling (text is a boxed Rc<String>).
+            cstring_from_text: imp(module, "rt_cstring_from_text", 1, 1),
+            cstring_free: imp(module, "rt_cstring_free", 1, 0),
+            export_cstring: imp(module, "rt_export_cstring", 1, 1),
+            text_from_cstring: imp(module, "rt_text_from_cstring", 2, 1),
             binop: imp(module, "rt_binop", 7, 1),
             unop: imp(module, "rt_unop", 5, 1),
             convert: imp(module, "rt_convert", 4, 1),
@@ -308,6 +392,7 @@ impl RtFns {
             field_get: imp(module, "rt_field_get", 6, 1),
             field_set: imp(module, "rt_field_set", 7, 0),
             index_get: imp(module, "rt_index_get", 6, 1),
+            map_entry_at: imp(module, "rt_map_entry_at", 6, 1),
             index_set: imp(module, "rt_index_set", 7, 1),
             list_new: imp(module, "rt_list_new", 1, 1),
             list_push: imp(module, "rt_list_push", 4, 0),
@@ -326,6 +411,7 @@ impl RtFns {
             take_fail: imp(module, "rt_take_fail", 1, 1),
             panic_from_fail: imp(module, "rt_panic_from_fail", 1, 0),
             set_dev: imp(module, "rt_set_dev", 1, 0),
+            init_once: imp(module, "rt_init_once", 1, 0),
             register_struct: imp(module, "rt_register_struct", 4, 0),
             register_lambda: imp(module, "rt_register_lambda", 3, 0),
             // 10.4: the class→finalizer hook (function address + class name).
@@ -358,6 +444,8 @@ impl RtFns {
             lom_entry: imp(module, "rt_lom_entry", 2, 0),
             lom_entry_arg: imp(module, "rt_lom_entry_arg", 4, 0),
             lom_entry_end: imp(module, "rt_lom_entry_end", 0, 0),
+            lom_exit: imp(module, "rt_lom_exit", 4, 0),
+            lom_unwind: imp(module, "rt_lom_unwind", 0, 0),
             lom_bind: imp(module, "rt_lom_bind", 5, 0),
         }
     }
@@ -374,6 +462,8 @@ struct Backend<'a> {
     dev: bool,
     source_len: usize,
     fn_ids: HashMap<String, FuncId>,
+    /// One wrapper FuncId per `lir.exports` entry, in declaration order.
+    export_ids: Vec<FuncId>,
     rt: RtFns,
     strings_blob: Option<DataId>,
     source_blob: Option<DataId>,
@@ -548,22 +638,141 @@ impl<'a> Backend<'a> {
             })
     }
 
-    /// The program entry the runtime shim calls: init, then the user script.
-    /// A library (no script body) still initializes the runtime and exits 0.
-    fn define_lagom_main(&mut self) -> Result<(), String> {
-        let entry = self.lir.entry.clone();
-        let entry_fn = self.fn_ids.get(&entry).copied();
-        let source_len = self.source_len;
+    /// 17.3: emit the C-ABI wrapper for one `export function`. It runs the
+    /// one-time registration body (a C host never calls `lagom_main`),
+    /// converts C scalars into the internal `(tag, payload)` ABI, calls the
+    /// ordinary Lagom function, and converts the result back. The wrapper is
+    /// the only place the two ABIs meet, so an exported call cannot change
+    /// the semantics of the function's Lagom callers.
+    fn define_export(
+        &mut self,
+        index: usize,
+        ex: &LirExport,
+        init: FuncId,
+    ) -> Result<(), String> {
+        let id = self.export_ids[index];
+        let sig = export_signature(self.call_conv, ex);
+        let symbol = format!("lagom_c_export_{index}");
+        let mut func = Function::with_name_signature(
+            UserFuncName::testcase(Box::leak(symbol.into_boxed_str())),
+            sig,
+        );
+        let mut fbx = FunctionBuilderContext::new();
+        let mut fb = FunctionBuilder::new(&mut func, &mut fbx);
 
-        let mut sig = Signature::new(self.call_conv);
-        sig.returns = vec![AbiParam::new(I64)];
-        let main_id = self
+        let block = fb.create_block();
+        let mut params = Vec::with_capacity(ex.params.len());
+        for abi in &ex.params {
+            params.push(fb.append_block_param(block, export_machine_type(*abi)));
+        }
+        fb.switch_to_block(block);
+
+        // The C host may call any export first, so this is the initialization
+        // point: `rt_init_once` makes the registration body idempotent and
+        // thread-safe across the first calls.
+        let init_ref = self.module.declare_func_in_func(init, fb.func);
+        let init_addr = fb.ins().func_addr(I64, init_ref);
+        self.rt_call(&mut fb, self.rt.init_once, &[init_addr]);
+
+        // Scratch for the internal call's (tag, payload, failed) triple and
+        // for the C-string-to-text conversion, which writes through the same
+        // 16-byte prefix.
+        let out_slot = fb.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            24,
+            3,
+        ));
+        let out = fb.ins().stack_addr(I64, out_slot, 0);
+        let mut args = Vec::with_capacity(1 + ex.params.len() * 2);
+        args.push(out);
+        for (abi, value) in ex.params.iter().zip(params) {
+            match abi {
+                ExportAbi::Number => {
+                    args.push(fb.ins().iconst(I64, 0)); // TAG_NUMBER
+                    args.push(value);
+                }
+                ExportAbi::Decimal => {
+                    args.push(fb.ins().iconst(I64, 1)); // TAG_DECIMAL
+                    args.push(fb.ins().bitcast(I64, MemFlags::new(), value));
+                }
+                ExportAbi::Text => {
+                    let fref = self
+                        .module
+                        .declare_func_in_func(self.rt.text_from_cstring, fb.func);
+                    fb.ins().call(fref, &[out, value]);
+                    args.push(fb.ins().stack_load(I64, out_slot, 0));
+                    args.push(fb.ins().stack_load(I64, out_slot, 8));
+                }
+            }
+        }
+
+        let callee = self
+            .fn_ids
+            .get(&ex.function)
+            .copied()
+            .ok_or_else(|| format!("export `{}` has no compiled function", ex.function))?;
+        let fref = self.module.declare_func_in_func(callee, fb.func);
+        fb.ins().call(fref, &args);
+
+        // Sema refuses `can fail` on exports, so a failed flag here is a
+        // compiler bug; trap rather than return a value that never existed.
+        let failed = fb.ins().stack_load(I64, out_slot, 16);
+        fb.ins().trapnz(failed, TrapCode::unwrap_user(3));
+
+        match ex.ret {
+            ExportAbi::Number => {
+                let value = fb.ins().stack_load(I64, out_slot, 8);
+                fb.ins().return_(&[value]);
+            }
+            ExportAbi::Decimal => {
+                let bits = fb.ins().stack_load(I64, out_slot, 8);
+                let value = fb.ins().bitcast(F64, MemFlags::new(), bits);
+                fb.ins().return_(&[value]);
+            }
+            ExportAbi::Text => {
+                let payload = fb.ins().stack_load(I64, out_slot, 8);
+                let fref = self
+                    .module
+                    .declare_func_in_func(self.rt.export_cstring, fb.func);
+                let call = fb.ins().call(fref, &[payload]);
+                let ptr = fb.inst_results(call)[0];
+                fb.ins().return_(&[ptr]);
+            }
+        }
+
+        fb.seal_all_blocks();
+        fb.finalize();
+        let foi: cranelift::codegen::settings::FlagsOrIsa = verify_flags().into();
+        if let Err(errors) = cranelift::codegen::verify_function(&mut func, foi) {
+            return Err(format!(
+                "Cranelift verifier rejected the export wrapper for `{}`: {}",
+                ex.function,
+                errors.0.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; ")
+            ));
+        }
+        let mut ctx = Context::new();
+        ctx.func = func;
+        self.module
+            .define_function(id, &mut ctx)
+            .map_err(|e| e.to_string())
+    }
+
+    /// 17.3: the one-time registration body shared by `lagom_main` and every
+    /// exported wrapper. It hands the build mode and source to the runtime,
+    /// registers structures, closures, finalizers, and interface tables, and
+    /// is run exactly once per process through `rt_init_once`. Keeping it
+    /// here (rather than inline in `lagom_main`) is what makes a C host that
+    /// never calls `lagom_main` see the same runtime as a Lagom executable.
+    fn define_library_init(&mut self) -> Result<FuncId, String> {
+        let source_len = self.source_len;
+        let sig = Signature::new(self.call_conv);
+        let init_id = self
             .module
-            .declare_function("lagom_main", Linkage::Export, &sig)
+            .declare_function("lagom_library_init", Linkage::Local, &sig)
             .map_err(|e| e.to_string())?;
 
         let mut func =
-            Function::with_name_signature(UserFuncName::testcase("lagom_main"), sig);
+            Function::with_name_signature(UserFuncName::testcase("lagom_library_init"), sig);
         let mut fbx = FunctionBuilderContext::new();
         let mut fb = FunctionBuilder::new(&mut func, &mut fbx);
 
@@ -689,6 +898,44 @@ impl<'a> Backend<'a> {
             let len = fb.ins().iconst(I64, source_len as i64);
             self.rt_call(&mut fb, self.rt.lom_set_source, &[ptr, len]);
         }
+
+        fb.ins().return_(&[]);
+
+        fb.seal_all_blocks();
+        fb.finalize();
+        let mut ctx = Context::new();
+        ctx.func = func;
+        self.module
+            .define_function(init_id, &mut ctx)
+            .map_err(|e| format!("emitting `lagom_library_init`: {e}"))?;
+        Ok(init_id)
+    }
+
+    /// The program entry the runtime shim calls: one-time init, then the user
+    /// script. A library (no script body) still initializes and exits 0.
+    fn define_lagom_main(&mut self, init: FuncId) -> Result<(), String> {
+        let entry = self.lir.entry.clone();
+        let entry_fn = self.fn_ids.get(&entry).copied();
+
+        let mut sig = Signature::new(self.call_conv);
+        sig.returns = vec![AbiParam::new(I64)];
+        let main_id = self
+            .module
+            .declare_function("lagom_main", Linkage::Export, &sig)
+            .map_err(|e| e.to_string())?;
+
+        let mut func =
+            Function::with_name_signature(UserFuncName::testcase("lagom_main"), sig);
+        let mut fbx = FunctionBuilderContext::new();
+        let mut fb = FunctionBuilder::new(&mut func, &mut fbx);
+        let block = fb.create_block();
+        fb.switch_to_block(block);
+
+        // Same owner as the export wrappers; a program with a script and an
+        // export initializes once, whichever entry point runs first.
+        let init_ref = self.module.declare_func_in_func(init, fb.func);
+        let init_addr = fb.ins().func_addr(I64, init_ref);
+        self.rt_call(&mut fb, self.rt.init_once, &[init_addr]);
 
         // Call the entry with no arguments (absent in a library); the return
         // is the failed flag read from the out area (16 bytes in: the
@@ -832,11 +1079,17 @@ impl<'a> Backend<'a> {
             None if propagate_when_no_pad => {
                 // Propagate to the caller: failed = 1, the message rides
                 // the fail slot (13.1; the interpreter's `Exit::Fail`).
+                // The failure was recorded while this frame was active;
+                // unwind before returning so the caller's next failure sees
+                // the caller's chain.
                 let zero = fb.ins().iconst(I64, 0);
                 let out = fb.use_var(st.out_ptr);
                 fb.ins().store(MemFlags::new(), zero, out, 0);
                 fb.ins().store(MemFlags::new(), zero, out, 8);
                 fb.ins().store(MemFlags::new(), one, out, 16);
+                if self.dev {
+                    self.rt_call(fb, self.rt.lom_unwind, &[]);
+                }
                 fb.ins().return_(&[]);
             }
             None => {
@@ -993,6 +1246,90 @@ impl<'a> Backend<'a> {
                 fb.switch_to_block(on_ok);
                 self.store_pair(fb, st, *dest, (t, p));
             }
+            LirInstr::CallForeign {
+                dest,
+                symbol,
+                args,
+                arg_decimals,
+                arg_strings,
+                ret_decimal,
+                ret_string,
+                ..
+            } => {
+                // 17.2: a direct C call. The declared library is linked by the
+                // driver; here the symbol is just an external function whose
+                // Cranelift signature is the C signature (i64/f64).
+                let mut sig = self.module.make_signature();
+                sig.call_conv = self.call_conv;
+                for dec in arg_decimals {
+                    sig.params.push(AbiParam::new(if *dec { F64 } else { I64 }));
+                }
+                sig.returns.push(AbiParam::new(if *ret_decimal { F64 } else { I64 }));
+                let id = self
+                    .module
+                    .declare_function(symbol, Linkage::Import, &sig)
+                    .unwrap_or_else(|e| panic!("declaring C function `{symbol}`: {e}"));
+                let fref = self.module.declare_func_in_func(id, fb.func);
+                let mut call_args = Vec::with_capacity(args.len());
+                let mut string_ptrs = Vec::new();
+                for ((a, dec), is_string) in args.iter().zip(arg_decimals).zip(arg_strings) {
+                    let (tag, payload) = self.operand(fb, st, pad, a);
+                    if *is_string {
+                        // Make a NUL-terminated copy the C call may read; it
+                        // is freed as soon as the call returns.
+                        let fref = self
+                            .module
+                            .declare_func_in_func(self.rt.cstring_from_text, fb.func);
+                        let call = fb.ins().call(fref, &[payload]);
+                        let ptr = fb.inst_results(call)[0];
+                        string_ptrs.push(ptr);
+                        call_args.push(ptr);
+                        continue;
+                    }
+                    call_args.push(if *dec {
+                        // The declared parameter is `C decimal`. A Lagom
+                        // decimal's payload is its f64 bits; a Lagom number
+                        // must be converted numerically (sema allows the
+                        // widening). The runtime tag picks the right one.
+                        let is_decimal = fb.ins().icmp_imm(IntCC::Equal, tag, 1);
+                        let bits = fb.ins().bitcast(F64, MemFlags::new(), payload);
+                        let widened = fb.ins().fcvt_from_sint(F64, payload);
+                        fb.ins().select(is_decimal, bits, widened)
+                    } else {
+                        payload
+                    });
+                }
+                let call = fb.ins().call(fref, &call_args);
+                let result = fb.inst_results(call)[0];
+                if *ret_string {
+                    let out = fb.ins().stack_addr(I64, st.out_slot, 0);
+                    let fref = self
+                        .module
+                        .declare_func_in_func(self.rt.text_from_cstring, fb.func);
+                    fb.ins().call(fref, &[out, result]);
+                    let tag = fb.ins().stack_load(I64, st.out_slot, 0);
+                    let payload = fb.ins().stack_load(I64, st.out_slot, 8);
+                    self.store_pair(fb, st, *dest, (tag, payload));
+                } else {
+                    let (tag, payload) = if *ret_decimal {
+                        let tag = fb.ins().iconst(I64, 1);
+                        let payload = fb.ins().bitcast(I64, MemFlags::new(), result);
+                        (tag, payload)
+                    } else {
+                        let tag = fb.ins().iconst(I64, 0);
+                        (tag, result)
+                    };
+                    self.store_pair(fb, st, *dest, (tag, payload));
+                }
+                // Free the argument copies only after the result is copied:
+                // a C function may legally return a pointer into its input.
+                for ptr in string_ptrs {
+                    let fref = self
+                        .module
+                        .declare_func_in_func(self.rt.cstring_free, fb.func);
+                    fb.ins().call(fref, &[ptr]);
+                }
+            }
             LirInstr::CallIface { dest, iface, method, args, line } => {
                 // 12.3/10.6 vtable dispatch: pack the (tag, payload) pairs into
                 // a stack array (arg 0 is the receiver) and let the runtime
@@ -1083,6 +1420,20 @@ impl<'a> Backend<'a> {
                 let (it, ip) = self.operand(fb, st, pad, index);
                 let line_v = fb.ins().iconst(I64, *line);
                 let (t, p) = self.call_out_status(fb, st, pad, self.rt.index_get, &[bt, bp, it, ip, line_v], Some(*line));
+                self.store_pair(fb, st, *dest, (t, p));
+            }
+            LirInstr::MapEntryAt { dest, map, index, line } => {
+                let (mt, mp) = self.operand(fb, st, pad, map);
+                let (it, ip) = self.operand(fb, st, pad, index);
+                let line_v = fb.ins().iconst(I64, *line);
+                let (t, p) = self.call_out_status(
+                    fb,
+                    st,
+                    pad,
+                    self.rt.map_entry_at,
+                    &[mt, mp, it, ip, line_v],
+                    Some(*line),
+                );
                 self.store_pair(fb, st, *dest, (t, p));
             }
             LirInstr::IndexSet { base, index, value, line } => {
@@ -1457,6 +1808,11 @@ impl<'a> Backend<'a> {
                 }
                 self.rt_call(fb, self.rt.lom_entry_end, &[]);
             }
+            LirInstr::LomExit { function, value } => {
+                let (fptr, flen) = self.declare_ro_i(fb, *function);
+                let (vt, vp) = self.operand(fb, st, pad, value);
+                self.rt_call(fb, self.rt.lom_exit, &[fptr, flen, vt, vp]);
+            }
             LirInstr::LomBind { name, value, site } => {
                 let (nptr, nlen) = self.declare_ro_i(fb, *name);
                 let (vt, vp) = self.operand(fb, st, pad, value);
@@ -1502,12 +1858,17 @@ impl<'a> Backend<'a> {
                 let (mt, mp) = self.operand(fb, st, None, message);
                 self.rt_call(fb, self.rt.set_fail, &[mt, mp]);
                 // Propagate: failed = 1, the message stays in the fail slot.
+                // The failure event was recorded with this frame active;
+                // unwind after it, before the caller resumes.
                 let zero = fb.ins().iconst(I64, 0);
                 let one = fb.ins().iconst(I64, 1);
                 let out = fb.use_var(st.out_ptr);
                 fb.ins().store(MemFlags::new(), zero, out, 0);
                 fb.ins().store(MemFlags::new(), zero, out, 8);
                 fb.ins().store(MemFlags::new(), one, out, 16);
+                if self.dev {
+                    self.rt_call(fb, self.rt.lom_unwind, &[]);
+                }
                 fb.ins().return_(&[]);
                 let _ = line;
             }

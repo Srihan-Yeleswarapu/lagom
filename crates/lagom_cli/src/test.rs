@@ -3,11 +3,25 @@
 
 //! `lagom test` — run the file's `test` blocks on the interpreter.
 
-use super::args::{read_source, render_failure, source_path, CliError, CliResult};
+use std::path::Path;
+
+use super::args::{render_failure, source_path, CliError, CliResult};
+use super::packages;
 
 pub fn cmd_test(rest: &[String]) -> CliResult {
+    let explicit = rest
+        .iter()
+        .any(|a| !a.starts_with('-') && Path::new(a).exists());
+    if !explicit {
+        let ctx = packages::context(Path::new("."));
+        if ctx.is_virtual_workspace() {
+            return Err(packages::workspace_error(&ctx));
+        }
+    }
     let path = source_path(rest)?;
-    let src = read_source(&path)?;
+    // `lagom test` sees the same merged program as `lagom run`/`build`:
+    // a package's dependencies declare functions the tests call.
+    let src = packages::project_source(&path, explicit)?;
     // Fail fast on compile errors before any test runs.
     let fe = lagom_driver::frontend(&src).map_err(|e| render_failure(&path, &src, &e))?;
     let _ = fe;

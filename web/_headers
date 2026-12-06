@@ -1,0 +1,8 @@
+# Cross-origin isolation for the playground. The compiler pauses a program on
+# each `ask` with SharedArrayBuffer, which browsers only expose on a page that is
+# cross-origin isolated. scripts/serve-web.py sends the same two headers locally;
+# Cloudflare Pages reads this file from the build output and applies it to both
+# the pages.dev hostname and any custom domain.
+/*
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp

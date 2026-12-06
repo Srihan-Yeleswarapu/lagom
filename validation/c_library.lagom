@@ -1,0 +1,90 @@
+## 17.3: a Lagom library C can call.
+##
+## Build it with `lagom build validation/c_library.lagom --library`.
+## The output is a shared library plus a generated header; each exported
+## function's words become its C symbol (`lagom add` -> `lagom_add`).
+
+export function lagom add
+    takes a C number called a
+    takes a C number called b
+    returns a C number
+    gives back a plus b
+
+export function lagom answer
+    returns a C number
+    gives back 42
+
+export function lagom scale
+    takes a C decimal called value
+    takes a C decimal called factor
+    returns a C decimal
+    gives back value times factor
+
+export function lagom shout
+    takes a C string called name
+    returns a C string
+    gives back uppercase name
+
+## A C host never calls `lagom_main`, so the first exported call must still
+## run the one-time registration body: field lookup on a structure would
+## panic otherwise.
+structure point
+    has x of type number
+    has y of type number
+
+export function lagom point sum
+    takes a C number called x
+    takes a C number called y
+    returns a C number
+    make p equal to a point with x 1 and y 2
+    make px equal to x of p
+    make py equal to y of p
+    gives back px plus py plus x plus y
+
+## The two halves of the M3 FFI ship compose: a function C calls can itself
+## call out to a declared C library.
+from the C library "libc"
+    function c absolute
+        is called "labs"
+        takes a C number called n
+        returns a C number
+
+export function lagom absolute
+    takes a C number called n
+    returns a C number
+    unsafe because calling libc for the absolute value
+        gives back c absolute n
+
+## Comparison and `size of` see a C scalar as the value it carries.
+export function lagom sign
+    takes a C number called n
+    returns a C number
+    if n is greater than 0
+        gives back 1
+    if n is less than 0
+        gives back 0 - 1
+    gives back 0
+
+export function lagom name length
+    takes a C string called name
+    returns a C number
+    gives back size of name
+
+## Closures work from C too: the same one-time init registers lambda bodies.
+export function lagom add one
+    takes a C number called n
+    returns a C number
+    make step equal to taking x giving back x plus 1
+    gives back step of n
+
+## An exported function is an ordinary Lagom function too: it can call
+## internal helpers, and Lagom code can call it directly.
+export function lagom twice
+    takes a C number called n
+    returns a C number
+    gives back doubled n
+
+function doubled
+    takes a number called n
+    returns a number
+    gives back n times 2

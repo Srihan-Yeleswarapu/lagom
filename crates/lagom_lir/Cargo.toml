@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+lagom_ast.workspace = true
 lagom_mir.workspace = true
 lagom_diagnostics.workspace = true
 

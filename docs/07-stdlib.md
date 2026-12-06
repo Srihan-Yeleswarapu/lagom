@@ -21,8 +21,8 @@
 
 ## Open questions
 
-- Does `http` ship client-only at M2 with the server at M3, or both at M2? (Propose: client M2, server M3 — the server wants the concurrency spec settled first.)
-- `graphics` hooks: SDL-shaped C bindings vs a hand-rolled minimal window/input layer? (Propose: bindings first, native later; decide at M3.)
+- ~~Does `http` ship client-only at M2 with the server at M3, or both at M2?~~ — **Resolved (M2): both.** [validation/http_client.lagom](../validation/http_client.lagom) and [validation/http_server.lagom](../validation/http_server.lagom) exchange a real request/response over the M2 networking surface, in all four backend pairings (doc 10's M2 record).
+- ~~`graphics` hooks: SDL-shaped C bindings vs a hand-rolled minimal window/input layer?~~ — **Resolved (2026-12, M3): SDL-shaped C bindings first.** The FFI and `lagom bind` now exist, so bindings are the small, honest step; they keep the platform surface in an audited wrapper and avoid inventing a window/input API before a classroom needs one. A native layer remains a later option behind the same module names. The `graphics` battery itself stays an M4 item (00 §19.1).
 - Is `csv` in the batteries tier or a package? (Propose: batteries — it is the most-requested classroom format; decide at M1.)
 
 ## Cross-references

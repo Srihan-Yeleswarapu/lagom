@@ -135,7 +135,8 @@ say doubled
         let probe_free = prog.items.iter().all(|i| match i {
             lagom_mir::MirItem::Function(f)
             | lagom_mir::MirItem::Main(f)
-            | lagom_mir::MirItem::Test(f) => f
+            | lagom_mir::MirItem::Test(f)
+            | lagom_mir::MirItem::Comptime(f) => f
                 .blocks
                 .iter()
                 .all(|b| b.instrs.iter().all(|ins| !lagom_mir::is_event(ins))),
@@ -168,9 +169,7 @@ say doubled
             value: "0".to_string(),
             site: SRC.find("doubled").unwrap_or(0),
         });
-        ring.push(LomEvent::Failure {
-            message: "you divided by zero".to_string(),
-        });
+        ring.push(LomEvent::failure("you divided by zero"));
         let report = with_concept_link(
             &failure_report(&ring, "lagom program", SRC),
             "you divided by zero",

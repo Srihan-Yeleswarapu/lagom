@@ -1,7 +1,7 @@
 // The course outline (/). It lists every lesson in order, grouped by topic,
 // with each lesson's state. It also exports and imports local progress, so a
 // learner can move it to another browser.
-import { loadCourse, loadAllLessons, lessonHref } from "./content.js";
+import { loadCourse, loadAllLessons, lessonHref, flattenOutline } from "./content.js";
 import { h } from "./dom.js";
 import { progress } from "./runtime.js";
 import { lessonFlags } from "./status.js";
@@ -23,12 +23,90 @@ async function start() {
   }
 }
 
+// The dark banner at the top of the course, with the three ways in: the first
+// lesson, the free playground, and the reference.
+function hero(course, firstLessonId) {
+  return h(
+    "section",
+    { className: "hero" },
+    h("p", { className: "hero-kicker" }, "Simple syntax, not a simple language"),
+    h("h1", {}, course.title),
+    h(
+      "p",
+      { className: "hero-lead" },
+      "Learn Lagom one short idea at a time. Every lesson has a playground that runs in your browser, and your progress stays on this computer.",
+    ),
+    h(
+      "div",
+      { className: "hero-actions" },
+      h("a", { className: "hero-button", href: lessonHref(firstLessonId) }, "Start learning"),
+      h("a", { className: "hero-button ghost", href: "/practice" }, "Open the playground"),
+      h("a", { className: "hero-button ghost", href: "/reference" }, "Browse the reference"),
+    ),
+  );
+}
+
+// What phase M3 added. The cards link straight into the new topics.
+function newInM3() {
+  const card = (href, title, text) =>
+    h("a", { className: "m3-card", href }, h("h3", {}, title), h("p", {}, text));
+  return h(
+    "section",
+    { className: "m3-strip", "aria-labelledby": "m3-heading" },
+    h("h2", { id: "m3-heading" }, "New in phase M3: reach"),
+    h(
+      "p",
+      {},
+      "Lagom now reaches outside itself: into C libraries, into memory it owns by hand, and into the tools a real project needs.",
+    ),
+    h(
+      "div",
+      { className: "m3-cards" },
+      card(
+        lessonHref("interop.libraries"),
+        "Reaching into C",
+        "Declare C functions, generate bindings from a header, and gate every call with unsafe because.",
+      ),
+      card(
+        lessonHref("expert.owning"),
+        "Expert-level control",
+        "Owning regions, shared fields guarded by a lock, and values computed at compile time.",
+      ),
+      card(
+        lessonHref("tools.property"),
+        "Tools for real programs",
+        "Property tests, fuzzing, the debugger, the profiler, packages and cross-compilation.",
+      ),
+    ),
+  );
+}
+
 function render(course, lessons, refreshSidebar) {
   const list = h("div", { className: "topics" });
   const importStatus = h("p", { className: "meta", role: "status" });
 
+  const order = flattenOutline(course);
+  const total = order.length;
+  const meterFill = h("span", { className: "progress-fill" });
+  const meter = h(
+    "div",
+    {
+      className: "progress-meter",
+      role: "progressbar",
+      "aria-valuemin": "0",
+      "aria-valuemax": String(total),
+      "aria-label": "Lessons completed",
+    },
+    meterFill,
+  );
+  const meterText = h("p", { className: "meta" });
+
   function renderList() {
     list.replaceChildren(...course.topics.map((topic) => topicSection(topic, lessons)));
+    const done = order.filter(({ id }) => statusOf(lessonFlags(progress, lessons[id])) === "completed").length;
+    meterFill.style.width = `${total ? Math.round((done / total) * 100) : 0}%`;
+    meter.setAttribute("aria-valuenow", String(done));
+    meterText.textContent = `${done} of ${total} lessons completed.`;
   }
 
   function exportProgress() {
@@ -66,17 +144,15 @@ function render(course, lessons, refreshSidebar) {
 
   document.title = `${course.title}`;
   main.replaceChildren(
-    h(
-      "header",
-      { className: "page-head" },
-      h("h1", {}, course.title),
-      h("p", { className: "lead" }, "Short lessons that teach Lagom one idea at a time. Each lesson has a playground you can run right there."),
-    ),
+    hero(course, order[0].id),
+    newInM3(),
     list,
     h(
       "section",
       { className: "progress-tools", "aria-labelledby": "progress-heading" },
       h("h2", { id: "progress-heading" }, "Your progress"),
+      meter,
+      meterText,
       progressNote(progress),
       h(
         "div",

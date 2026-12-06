@@ -19,6 +19,11 @@ pub struct CompiledObject {
     pub has_entry: bool,
     /// How many `test` blocks the program declares.
     pub test_count: usize,
+    /// 17.2: system libraries the declared C calls link against, as linker
+    /// names (`sqlite3`, `m`) in stable order. Empty without C calls.
+    pub link_libraries: Vec<String>,
+    /// 17.3: the C-ABI exports, in declaration order.
+    pub exports: Vec<lagom_lir::LirExport>,
 }
 
 /// Compile source all the way to a native object file.
@@ -27,15 +32,59 @@ pub struct CompiledObject {
 /// level. The default for user-facing builds is `true`: do not produce a
 /// `.pdb` unless the caller passes `--pdb`.
 pub fn compile_object(src: &str, dev: bool, no_pdb: bool) -> Result<CompiledObject, FrontendError> {
-    let fe = frontend(src)?;
+    compile_object_target(src, dev, no_pdb, None)
+}
+
+/// Compile to an object for a specific target triple (or the host when
+/// `target` is `None`). This is the cross-target codegen path; linking an
+/// executable still requires a runtime built for that target.
+pub fn compile_object_target(
+    src: &str,
+    dev: bool,
+    no_pdb: bool,
+    target: Option<&str>,
+) -> Result<CompiledObject, FrontendError> {
+    let mut fe = frontend(src)?;
+    // 26.5 / D-32: observability is a build mode, not a flag. The same pass
+    // the interpreter runs is applied here before lowering, so a native dev
+    // build records provenance and failures; release strips every probe and
+    // stays silent (the release-identity invariant doc 08 owns).
+    lagom_mir::instrument(
+        &mut fe.mir,
+        if dev {
+            lagom_mir::LomConfig::DEV
+        } else {
+            lagom_mir::LomConfig::RELEASE
+        },
+    );
+    let link_libraries: Vec<String> = if fe.mir.first_foreign_call().is_some() {
+        let mut libs: Vec<String> = fe
+            .mir
+            .foreign
+            .iter()
+            .map(|f| f.library.strip_prefix("lib").unwrap_or(&f.library).to_string())
+            .collect();
+        libs.sort();
+        libs.dedup();
+        libs
+    } else {
+        Vec::new()
+    };
     // LIR bakes 1-based line numbers into traps from the source text.
     lagom_lir::set_source(src);
     let lir = lagom_lir::lower(&fe.mir, dev);
-    let object = lagom_codegen::compile(&lir, src, dev, no_pdb).map_err(|e| FrontendError::Internal {
-        stage: "codegen",
-        message: e,
-    })?;
-    Ok(CompiledObject { object, has_entry: fe.has_entry, test_count: fe.test_count })
+    let object =
+        lagom_codegen::compile(&lir, src, dev, no_pdb, target).map_err(|e| FrontendError::Internal {
+            stage: "codegen",
+            message: e,
+        })?;
+    Ok(CompiledObject {
+        object,
+        has_entry: fe.has_entry,
+        test_count: fe.test_count,
+        link_libraries,
+        exports: lir.exports.clone(),
+    })
 }
 
 /// The rustc shim that becomes a Lagom binary's `main`: init the runtime,
@@ -119,7 +168,7 @@ fn runtime_rlib() -> Result<(PathBuf, PathBuf), String> {
         Err(e) => {
             if snapshot_available {
                 if let Some((rlib, deps)) = snapshot_rlib() {
-                    if build_runtime_from_source(&rlib).is_ok() {
+                    if build_runtime_from_source(&rlib, None).is_ok() {
                         return Ok((rlib, deps));
                     }
                 }
@@ -127,6 +176,78 @@ fn runtime_rlib() -> Result<(PathBuf, PathBuf), String> {
             Err(e)
         }
     }
+}
+
+/// The runtime for a target triple. The host path keeps the full bundled /
+/// snapshot search order; a cross target builds (or reuses) a runtime under
+/// `target/lagom-rt/<triple>/`, which requires the target's Rust std.
+fn runtime_rlib_target(target: Option<&str>) -> Result<(PathBuf, PathBuf), String> {
+    let Some(triple) = target else {
+        return runtime_rlib();
+    };
+    if let Ok(path) = std::env::var("LAGOM_RT_LIB") {
+        let p = PathBuf::from(path);
+        if !p.exists() {
+            return Err(format!(
+                "LAGOM_RT_LIB points at {}, which does not exist.",
+                p.display()
+            ));
+        }
+        let deps = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+        return Ok((p, deps));
+    }
+    cross_runtime_rlib(triple)
+}
+
+/// Build the runtime for `triple` with cargo. The artifact lives beside the
+/// host's isolated runtime dir, keyed by the triple so two targets never
+/// share an rlib (metadata is target-specific just as it is
+/// rustc-version-specific).
+fn cross_runtime_rlib(triple: &str) -> Result<(PathBuf, PathBuf), String> {
+    let manifest = env!("CARGO_MANIFEST_DIR");
+    let workspace = Path::new(manifest).join("../..");
+    // An installed binary has no source checkout to run cargo in; its
+    // bundled snapshot sources build the target runtime with plain rustc.
+    if !workspace.join("Cargo.toml").is_file() {
+        if let Some((rlib, deps)) = snapshot_rlib_for_target(triple) {
+            if build_runtime_from_source(&rlib, Some(triple)).is_ok() {
+                return Ok((rlib, deps));
+            }
+        }
+    }
+    let target_root = workspace.join("target/lagom-rt");
+    let rt_dir = target_root.join(triple).join(env!("LAGOM_RT_PROFILE"));
+    let rlib = rt_dir.join("liblagom_rt.rlib");
+    let stale = mtime(&rlib)
+        .map(|rm| runtime_sources().iter().any(|s| mtime(s).map(|sm| sm > rm).unwrap_or(true)))
+        .unwrap_or(true);
+    if !rlib.exists() || stale {
+        let mut cmd = Command::new("cargo");
+        cmd.args(["build", "-p", "lagom_rt", "--target", triple]);
+        if env!("LAGOM_RT_PROFILE") == "release" {
+            cmd.arg("--release");
+        }
+        let output = cmd
+            .env("CARGO_TARGET_DIR", &target_root)
+            .current_dir(&workspace)
+            .output()
+            .map_err(|e| format!("could not run cargo to build the runtime for {triple}: {e}"))?;
+        if !output.status.success() {
+            let tail = String::from_utf8_lossy(&output.stderr);
+            let tail: Vec<&str> = tail.lines().rev().take(60).collect();
+            let tail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+            return Err(format!(
+                "the Lagom runtime could not be built for `{triple}` (cargo build -p lagom_rt --target {triple} failed):\n{tail}\n\nInstall the target's Rust standard library (`rustup target add {triple}`) and try again."
+            ));
+        }
+    }
+    if rlib.exists() {
+        return Ok((rlib, rt_dir.join("deps")));
+    }
+    Err(format!(
+        "the Lagom runtime for `{triple}` was not produced at {}.",
+        rlib.display()
+    ))
 }
 
 /// The bundled copies next to the binary, in preference order:
@@ -228,6 +349,23 @@ fn snapshot_rlib() -> Option<(PathBuf, PathBuf)> {
     Some((out_dir.join("liblagom_rt.rlib"), out_dir.clone()))
 }
 
+/// The snapshot runtime for a cross target, keyed under `built/<triple>/` so
+/// it never shadows the host rlib. Used when an installed `lagom` has no
+/// source checkout to run cargo in.
+fn snapshot_rlib_for_target(triple: &str) -> Option<(PathBuf, PathBuf)> {
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let lib_dir = exe_dir.join("lib/lagom");
+    if !lib_dir.join("src").join("lagom_rt").is_dir() {
+        return None;
+    }
+    let out_dir = lib_dir
+        .join("built")
+        .join(triple)
+        .join(env!("LAGOM_RT_PROFILE"));
+    std::fs::create_dir_all(&out_dir).ok()?;
+    Some((out_dir.join("liblagom_rt.rlib"), out_dir.clone()))
+}
+
 /// Compile one snapshot crate into `out_dir`, naming every previously
 /// built chain crate with an explicit `--extern` (2018+ edition resolution
 /// requires it — `-L dependency` alone does not bind names).
@@ -236,8 +374,12 @@ fn compile_snapshot_crate(
     src_dir: &Path,
     out_dir: &Path,
     externs: &[(&str, &Path)],
+    target: Option<&str>,
 ) -> Result<(), ()> {
     let mut cmd = Command::new("rustc");
+    if let Some(triple) = target {
+        cmd.args(["--target", triple]);
+    }
     cmd.arg("--edition")
         .arg("2021")
         .args(["--crate-name", name])
@@ -260,14 +402,18 @@ fn compile_snapshot_crate(
 /// with plain rustc (no cargo), each crate compiled against the previous
 /// ones' outputs. `src_root/<crate>/lib.rs` are the sources; rlibs land in
 /// `out_dir`. Every crate in the runtime tree is dependency-free.
-fn build_snapshot_chain(src_root: &Path, out_dir: &Path) -> Result<(), ()> {
+fn build_snapshot_chain(
+    src_root: &Path,
+    out_dir: &Path,
+    target: Option<&str>,
+) -> Result<(), ()> {
     const CHAIN: [&str; 6] =
         ["lagom_diagnostics", "lagom_ast", "lagom_sema", "lagom_hir", "lagom_mir", "lagom_rt"];
     let mut built: Vec<(&str, PathBuf)> = Vec::new();
     for name in CHAIN {
         let externs: Vec<(&str, &Path)> =
             built.iter().map(|(n, p)| (*n, p.as_path())).collect();
-        compile_snapshot_crate(name, &src_root.join(name), out_dir, &externs)?;
+        compile_snapshot_crate(name, &src_root.join(name), out_dir, &externs, target)?;
         built.push((name, out_dir.join(format!("lib{name}.rlib"))));
     }
     Ok(())
@@ -276,16 +422,19 @@ fn build_snapshot_chain(src_root: &Path, out_dir: &Path) -> Result<(), ()> {
 /// Rebuild the runtime from the package's snapshot sources into the
 /// `built/<profile>/` directory and stamp it so later runs take the normal
 /// bundle path.
-fn build_runtime_from_source(rt_rlib: &Path) -> Result<(), ()> {
-    // `rt_rlib` = lib/lagom/built/<profile>/liblagom_rt.rlib, so the
-    // snapshot sources live two levels up: lib/lagom/src/.
+fn build_runtime_from_source(rt_rlib: &Path, target: Option<&str>) -> Result<(), ()> {
+    // `rt_rlib` lives under lib/lagom/built/...; find the `built` ancestor
+    // so both host (`built/<profile>`) and cross (`built/<triple>/<profile>`)
+    // layouts resolve to lib/lagom/src/.
     let out_dir = rt_rlib.parent().ok_or(())?;
-    let src_root = out_dir
+    let lib_dir = out_dir
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "built"))
+        .ok_or(())?
         .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.join("src").canonicalize().ok())
         .ok_or(())?;
-    build_snapshot_chain(&src_root, out_dir)?;
+    let src_root = lib_dir.join("src").canonicalize().map_err(|_| ())?;
+    build_snapshot_chain(&src_root, out_dir, target)?;
     if let Some(host) = local_rustc() {
         let _ = std::fs::write(out_dir.join(RUSTC_STAMP), host);
     }
@@ -362,7 +511,7 @@ mod tests {
                 .join(format!("../{name}/src/lib.rs"));
             std::fs::copy(&src, dir.join("lib.rs")).unwrap();
         }
-        build_snapshot_chain(&src_root, &out_dir).expect("snapshot chain builds");
+        build_snapshot_chain(&src_root, &out_dir, None).expect("snapshot chain builds");
         assert!(out_dir.join("liblagom_rt.rlib").exists());
 
         // The proof: link the production shim against the snapshot rlibs.
@@ -393,6 +542,52 @@ mod tests {
             "shim links against the snapshot chain: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The installed-package fallback for cross builds: the same snapshot
+    /// chain builds a target-specific runtime with plain rustc.
+    #[test]
+    fn snapshot_chain_builds_a_cross_target_runtime() {
+        let triple = "x86_64-apple-darwin";
+        let installed = Command::new("rustc")
+            .args(["--print", "target-libdir", "--target", triple])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !installed {
+            eprintln!("skipping: {triple} std is not installed");
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "lagom-snapshot-cross-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src_root = base.join("src");
+        let out_dir = base.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        for name in [
+            "lagom_diagnostics",
+            "lagom_ast",
+            "lagom_sema",
+            "lagom_hir",
+            "lagom_mir",
+            "lagom_rt",
+        ] {
+            let dir = src_root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let manifest = env!("CARGO_MANIFEST_DIR");
+            let src = Path::new(manifest).join(format!("../{name}/src/lib.rs"));
+            std::fs::copy(&src, dir.join("lib.rs")).unwrap();
+        }
+        build_snapshot_chain(&src_root, &out_dir, Some(triple)).expect("cross chain builds");
+        let rlib = out_dir.join("liblagom_rt.rlib");
+        assert!(rlib.exists(), "cross runtime rlib missing");
+        let bytes = std::fs::read(&rlib).unwrap();
+        assert!(bytes.starts_with(b"!<arch>\n"), "rlib is not an archive");
         let _ = std::fs::remove_dir_all(&base);
     }
 }
@@ -499,7 +694,26 @@ fn refresh_bundle(workspace: &Path, rt_dir: &Path) {
 
 /// Link a Lagom object into an executable. `build_dir` receives the shim
 /// and the object; the result is the executable path.
-pub fn link(build_dir: &Path, object: &[u8], out: &Path, no_pdb: bool) -> Result<PathBuf, String> {
+pub fn link(
+    build_dir: &Path,
+    object: &[u8],
+    out: &Path,
+    no_pdb: bool,
+    libraries: &[String],
+) -> Result<PathBuf, String> {
+    link_target(build_dir, object, out, no_pdb, libraries, None)
+}
+
+/// Link a Lagom object for a specific target triple (or the host when
+/// `target` is `None`). The shim and runtime are built for that target too.
+pub fn link_target(
+    build_dir: &Path,
+    object: &[u8],
+    out: &Path,
+    no_pdb: bool,
+    libraries: &[String],
+    target: Option<&str>,
+) -> Result<PathBuf, String> {
     std::fs::create_dir_all(build_dir).map_err(|e| format!("build dir: {e}"))?;
     // The `-o` path's parent may not exist yet (`lagom build -o out/x`).
     if let Some(parent) = out.parent() {
@@ -512,8 +726,28 @@ pub fn link(build_dir: &Path, object: &[u8], out: &Path, no_pdb: bool) -> Result
     std::fs::write(&obj_path, object).map_err(|e| format!("object: {e}"))?;
     std::fs::write(&shim_path, SHIM).map_err(|e| format!("shim: {e}"))?;
 
-    let (rt_rlib, deps_dir) = runtime_rlib()?;
-    let output = Command::new("rustc")
+    let (rt_rlib, deps_dir) = runtime_rlib_target(target)?;
+    // 17.2: the declared C libraries as linker inputs. `-l<name>` reaches the
+    // platform linker through rustc, the same toolchain the object links with.
+    let link_args: Vec<String> = libraries
+        .iter()
+        .flat_map(|lib| ["-C".to_string(), format!("link-arg=-l{lib}")])
+        .collect();
+    let mut link = Command::new("rustc");
+    if let Some(triple) = target {
+        link.args(["--target", triple]);
+    }
+    // Cross linkers are environment-provided: a musl target can link with
+    // rust-lld and its bundled crt objects (`LAGOM_TARGET_LINKER=rust-lld`,
+    // `LAGOM_TARGET_LINK_SELF_CONTAINED=1`), while a GNU target names its
+    // cross `cc`. The host path is unchanged when neither is set.
+    if let Ok(linker) = std::env::var("LAGOM_TARGET_LINKER") {
+        link.args(["-C", &format!("linker={linker}")]);
+    }
+    if std::env::var("LAGOM_TARGET_LINK_SELF_CONTAINED").is_ok() {
+        link.args(["-C", "link-self-contained=yes"]);
+    }
+    let output = link
         .arg(&shim_path)
         .args(["--edition", "2021"])
         .args(["-C", "extra-filename="])
@@ -522,6 +756,7 @@ pub fn link(build_dir: &Path, object: &[u8], out: &Path, no_pdb: bool) -> Result
         .args(["-L", &format!("dependency={}", deps_dir.display())])
         .args(["-C", "opt-level=2"])
         .args(["-C", "debuginfo=0"])
+        .args(&link_args)
         .args(if no_pdb && cfg!(windows) {
             ["-C", "link-arg=/DEBUG:NONE"].as_slice()
         } else {
@@ -547,6 +782,334 @@ pub fn link(build_dir: &Path, object: &[u8], out: &Path, no_pdb: bool) -> Result
         ));
     }
     Ok(out.to_path_buf())
+}
+
+/// 17.3: the generated C header for a library's exports.
+pub fn c_header(stem: &str, exports: &[lagom_lir::LirExport]) -> String {
+    let guard: String = format!("LAGOM_{stem}_H")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
+        .collect();
+    let mut out = String::new();
+    out.push_str("/* Generated by `lagom build --library`. Do not edit. */\n");
+    out.push_str(&format!("#ifndef {guard}\n#define {guard}\n\n"));
+    out.push_str("#include <stdint.h>\n\n");
+    out.push_str("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
+    for ex in exports {
+        let params: Vec<String> = ex
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let ty = p.c_type(true);
+                let sep = if ty.ends_with('*') { "" } else { " " };
+                format!("{ty}{sep}p{i}")
+            })
+            .collect();
+        // A strict C prototype: `f()` means "unspecified arguments", which is
+        // not what an exported zero-parameter function promises.
+        let params = if params.is_empty() {
+            "void".to_string()
+        } else {
+            params.join(", ")
+        };
+        let ret = ex.ret.c_type(false);
+        let sep = if ret.ends_with('*') { "" } else { " " };
+        out.push_str(&format!(
+            "{ret}{sep}{symbol}({params});\n",
+            symbol = ex.symbol,
+        ));
+    }
+    out.push_str("\n/* Release a string returned by this library. */\n");
+    out.push_str("void lagom_free_string(char *s);\n");
+    out.push_str("\n#ifdef __cplusplus\n}\n#endif\n\n");
+    out.push_str(&format!("#endif /* {guard} */\n"));
+    out
+}
+
+/// 17.3: the shared-library extension for a host or cross target.
+pub fn library_extension(target: Option<&str>) -> &'static str {
+    let windows = target.map(|t| t.contains("windows"));
+    let apple = target.map(|t| t.contains("apple"));
+    match (windows, apple) {
+        (Some(true), _) => "dll",
+        (_, Some(true)) => "dylib",
+        (None, None) => {
+            if cfg!(windows) {
+                "dll"
+            } else if cfg!(target_os = "macos") {
+                "dylib"
+            } else {
+                "so"
+            }
+        }
+        _ => "so",
+    }
+}
+
+/// The Rust shim that re-exports the object's C wrappers under their public
+/// names and supplies the one owned-string release function. `export_name`
+/// lets the Rust identifiers stay fixed even when a Lagom name is a Rust
+/// keyword; the C symbol is exactly the header's name.
+fn library_shim(exports: &[lagom_lir::LirExport]) -> String {
+    let mut out = String::from("/* Generated by `lagom build --library`. */\n");
+    let rust_ty = |abi: lagom_lir::ExportAbi, param: bool| match abi {
+        lagom_lir::ExportAbi::Number => "i64",
+        lagom_lir::ExportAbi::Decimal => "f64",
+        lagom_lir::ExportAbi::Text if param => "*const std::os::raw::c_char",
+        lagom_lir::ExportAbi::Text => "*mut std::os::raw::c_char",
+    };
+    for (i, ex) in exports.iter().enumerate() {
+        let extern_params: Vec<String> = ex
+            .params
+            .iter()
+            .enumerate()
+            .map(|(n, p)| format!("p{n}: {}", rust_ty(*p, true)))
+            .collect();
+        out.push_str(&format!(
+            "extern \"C\" {{ fn lagom_c_export_{i}({}) -> {}; }}\n",
+            extern_params.join(", "),
+            rust_ty(ex.ret, false)
+        ));
+        let params: Vec<String> = ex
+            .params
+            .iter()
+            .enumerate()
+            .map(|(n, p)| format!("p{n}: {}", rust_ty(*p, true)))
+            .collect();
+        let args: Vec<String> = (0..ex.params.len()).map(|n| format!("p{n}")).collect();
+        out.push_str(&format!(
+            "#[export_name = \"{symbol}\"]\npub extern \"C\" fn __lagom_export_{i}({params}) -> {ret} {{\n    unsafe {{ lagom_c_export_{i}({args}) }}\n}}\n",
+            symbol = ex.symbol,
+            params = params.join(", "),
+            ret = rust_ty(ex.ret, false),
+            args = args.join(", ")
+        ));
+    }
+    // This call also forces rustc to link `lagom_rt`: the program object is a
+    // raw `link-arg`, so without a Rust-side reference the crate would be
+    // dropped as unused and every `rt_*` symbol would stay undefined.
+    out.push_str(
+        "#[no_mangle]\npub unsafe extern \"C\" fn lagom_free_string(s: *mut std::os::raw::c_char) {\n    lagom_rt::rt_cstring_free(s as i64);\n}\n",
+    );
+    out
+}
+
+/// A built library and its generated header.
+pub struct LibraryArtifact {
+    pub library: PathBuf,
+    pub header: PathBuf,
+}
+
+/// Build a C-callable shared library (17.3): the object's exported wrappers
+/// plus the Lagom runtime, packaged with a generated header.
+pub fn build_library(src: &str, out: &Path, dev: bool, no_pdb: bool) -> Result<LibraryArtifact, FrontendError> {
+    build_library_target(src, out, dev, no_pdb, None)
+}
+
+pub fn build_library_target(
+    src: &str,
+    out: &Path,
+    dev: bool,
+    no_pdb: bool,
+    target: Option<&str>,
+) -> Result<LibraryArtifact, FrontendError> {
+    let compiled = compile_object_target(src, dev, no_pdb, target)?;
+    if compiled.exports.is_empty() {
+        return Err(FrontendError::Tool(
+            "this program has no `export function` declaration, so the library would expose nothing.\n\nMark each C entry point with `export function` (17.3), or build an executable."
+                .to_string(),
+        ));
+    }
+    let stem = out
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("lagom_library")
+        .to_string();
+    let header = out.with_extension("h");
+    // Stage the header beside its final path, then publish it only after the
+    // link succeeds: a failed build must not leave a new header describing an
+    // artifact that was never written (or an old library).
+    let temp_header = out.with_extension("h.tmp");
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| FrontendError::Tool(format!("{}: {e}", parent.display())))?;
+        }
+    }
+    std::fs::write(&temp_header, c_header(&stem, &compiled.exports))
+        .map_err(|e| FrontendError::Tool(format!("writing {}: {e}", temp_header.display())))?;
+    let file_name = out
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("lagom_library")
+        .to_string();
+    // Link to a staged path too: a failed rebuild must leave the previous
+    // working artifact at `out` untouched, not half-replace it.
+    let temp_library = out.with_file_name(format!(".{file_name}.tmp"));
+    let dir = NativeBuild::new(&stem)
+        .map_err(|e| FrontendError::Tool(format!("preparing the build: {e}")))?;
+    let object = compiled.object;
+    let libraries = compiled.link_libraries.clone();
+    let shim = library_shim(&compiled.exports);
+    if let Err(e) = link_library(
+        &dir.dir,
+        &object,
+        &shim,
+        &temp_library,
+        &file_name,
+        no_pdb,
+        &libraries,
+        target,
+    ) {
+        remove_staged_artifact(&temp_header);
+        remove_staged_artifact(&temp_library);
+        return Err(FrontendError::Tool(e));
+    }
+    if let Err(e) = replace_file(&temp_library, out) {
+        remove_staged_artifact(&temp_header);
+        remove_staged_artifact(&temp_library);
+        return Err(FrontendError::Tool(format!(
+            "installing the library at {}: {e}",
+            out.display()
+        )));
+    }
+    if let Err(e) = std::fs::rename(&temp_header, &header) {
+        let _ = std::fs::remove_file(&temp_header);
+        let _ = std::fs::remove_file(out);
+        return Err(FrontendError::Tool(format!(
+            "installing the header at {}: {e}",
+            header.display()
+        )));
+    }
+    Ok(LibraryArtifact { library: out.to_path_buf(), header })
+}
+
+fn link_library(
+    build_dir: &Path,
+    object: &[u8],
+    shim: &str,
+    out: &Path,
+    install_name: &str,
+    no_pdb: bool,
+    libraries: &[String],
+    target: Option<&str>,
+) -> Result<(), String> {
+    std::fs::create_dir_all(build_dir).map_err(|e| format!("build dir: {e}"))?;
+    let obj_path = build_dir.join("lagom_program.o");
+    let shim_path = build_dir.join("lagom_library.rs");
+    std::fs::write(&obj_path, object).map_err(|e| format!("object: {e}"))?;
+    std::fs::write(&shim_path, shim).map_err(|e| format!("shim: {e}"))?;
+
+    let (rt_rlib, deps_dir) = runtime_rlib_target(target)?;
+    // 17.2/17.3: a declared C library must reach the shared library's link
+    // line too, so an exported function can call out and be called back.
+    let link_args: Vec<String> = libraries
+        .iter()
+        .flat_map(|lib| ["-C".to_string(), format!("link-arg=-l{lib}")])
+        .collect();
+    let mut cmd = Command::new("rustc");
+    if let Some(triple) = target {
+        cmd.args(["--target", triple]);
+    }
+    if let Ok(linker) = std::env::var("LAGOM_TARGET_LINKER") {
+        cmd.args(["-C", &format!("linker={linker}")]);
+    }
+    if std::env::var("LAGOM_TARGET_LINK_SELF_CONTAINED").is_ok() {
+        cmd.args(["-C", "link-self-contained=yes"]);
+    }
+    let output = cmd
+        .arg(&shim_path)
+        .args(["--edition", "2021"])
+        .args(["--crate-type", "cdylib"])
+        .args(["-C", "extra-filename="])
+        .args(["-C", &format!("link-arg={}", obj_path.display())])
+        .args(["--extern", &format!("lagom_rt={}", rt_rlib.display())])
+        .args(["-L", &format!("dependency={}", deps_dir.display())])
+        .args(["-C", "opt-level=2"])
+        .args(["-C", "debuginfo=0"])
+        .args(&link_args)
+        .args(
+            library_identity(target, install_name)
+                .map(|id| ["-C".to_string(), format!("link-arg={id}")])
+                .unwrap_or_default(),
+        )
+        .args(if no_pdb && cfg!(windows) {
+            ["-C", "link-arg=/DEBUG:NONE"].as_slice()
+        } else {
+            &[][..]
+        })
+        .arg("-o")
+        .arg(out)
+        .output()
+        .map_err(|e| format!("running rustc: {e} - is the Rust toolchain on PATH?"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let tail = String::from_utf8_lossy(&output.stderr);
+    let tail: Vec<&str> = tail.lines().rev().take(60).collect();
+    let tail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+    Err(format!(
+        "packaging the library failed (rustc exited with an error):\n{tail}"
+    ))
+}
+
+/// The identity a shared library records for itself. Without one, macOS
+/// bakes the absolute build path into the dylib, so a copied artifact cannot
+/// be loaded; ELF records a soname for the same reason. Windows resolves a
+/// DLL by file name next to the executable and needs neither.
+fn library_identity(target: Option<&str>, file_name: &str) -> Option<String> {
+    let apple = target
+        .map(|t| t.contains("apple"))
+        .unwrap_or(cfg!(target_os = "macos"));
+    let linux = target
+        .map(|t| t.contains("linux"))
+        .unwrap_or(cfg!(target_os = "linux"));
+    if apple {
+        Some(format!("-Wl,-install_name,@rpath/{file_name}"))
+    } else if linux {
+        Some(format!("-Wl,-soname,{file_name}"))
+    } else {
+        None
+    }
+}
+
+/// Replace `final_path` with `temp` only now that the build succeeded.
+/// Unix `rename` replaces atomically; Windows refuses an existing
+/// destination, so the old file is removed at the last moment.
+fn replace_file(temp: &Path, final_path: &Path) -> std::io::Result<()> {
+    match std::fs::rename(temp, final_path) {
+        Ok(()) => Ok(()),
+        Err(_) if cfg!(windows) && final_path.exists() => {
+            std::fs::remove_file(final_path)?;
+            std::fs::rename(temp, final_path)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Remove a staged output and any sidecars rustc wrote beside it (codegen
+/// units share the staged name as a prefix). A failed build must not leave
+/// hidden litter next to the previous good artifact.
+fn remove_staged_artifact(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    let (Some(dir), Some(name)) = (
+        path.parent(),
+        path.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(name))
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// A prepared native build: the object plus a scratch directory to link in.
@@ -597,8 +1160,21 @@ impl Drop for NativeBuild {
 /// level. The default for user-facing builds is `true`: `lagom build` does
 /// not create a `.pdb` unless the user passes `--pdb`.
 pub fn build_native(src: &str, out: &Path, dev: bool, no_pdb: bool) -> Result<PathBuf, FrontendError> {
-    let compiled = compile_object(src, dev, no_pdb)?;
+    build_native_target(src, out, dev, no_pdb, None)
+}
+
+/// Build a native executable for a target triple. The target's runtime and
+/// standard library must be installed; the executable is not run here.
+pub fn build_native_target(
+    src: &str,
+    out: &Path,
+    dev: bool,
+    no_pdb: bool,
+    target: Option<&str>,
+) -> Result<PathBuf, FrontendError> {
+    let compiled = compile_object_target(src, dev, no_pdb, target)?;
     let object = compiled.object;
+    let libraries = compiled.link_libraries.clone();
     let label = out
         .file_stem()
         .and_then(|s| s.to_str())
@@ -606,5 +1182,6 @@ pub fn build_native(src: &str, out: &Path, dev: bool, no_pdb: bool) -> Result<Pa
         .to_string();
     let dir = NativeBuild::new(&label)
         .map_err(|e| FrontendError::Tool(format!("preparing the build: {e}")))?;
-    link(&dir.dir, &object, out, no_pdb).map_err(FrontendError::Tool)
+    link_target(&dir.dir, &object, out, no_pdb, &libraries, target)
+        .map_err(FrontendError::Tool)
 }

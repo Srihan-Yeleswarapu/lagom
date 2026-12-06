@@ -1,0 +1,50 @@
+{
+  "id": "tools.targets",
+  "title": "Build for another computer",
+  "objective": "Pass --target to lagom build, learn which platforms M3 can emit, and know what still has to run on the target machine.",
+  "minutes": 7,
+  "body": [
+    {
+      "type": "p",
+      "text": "By default, lagom build produces an executable for the computer you are on. --target names another platform, and the compiler generates code for it when that target's Rust standard library is installed."
+    },
+    {
+      "type": "code",
+      "title": "Building for ARM64 Linux",
+      "language": "sh",
+      "code": "lagom build main.lagom --target aarch64-unknown-linux-musl -o hello-arm\n"
+    },
+    {
+      "type": "p",
+      "text": "M3 emits object code for six targets: x86_64 and aarch64 Linux ELF, x86_64 and aarch64 macOS Mach-O, and x86_64 Windows COFF. aarch64 Windows is refused cleanly, because the object writer cannot emit its relocations. A refusal that names the limit is better than a build that produces something unusable."
+    },
+    {
+      "type": "p",
+      "text": "A fully static Linux link needs the right linker and no host libraries leaking in. Set the two environment variables below, then build."
+    },
+    {
+      "type": "code",
+      "title": "A self-contained static link",
+      "language": "sh",
+      "code": "LAGOM_TARGET_LINKER=rust-lld \\\nLAGOM_TARGET_LINK_SELF_CONTAINED=1 \\\nlagom build main.lagom --target x86_64-unknown-linux-musl -o hello-static\n"
+    },
+    {
+      "type": "p",
+      "text": "When you only need the compiled object — to hand to another linker, or to inspect — --emit-object writes that instead of an executable."
+    },
+    {
+      "type": "code",
+      "title": "Keeping the object",
+      "language": "sh",
+      "code": "lagom build main.lagom --target aarch64-unknown-linux-musl --emit-object\n"
+    },
+    {
+      "type": "p",
+      "text": "Cross-compiling proves that code was generated and linked. It does not prove the binary runs on the target. That last step needs the target machine, an emulator, or a virtual machine — run the program there before calling the build finished."
+    },
+    {
+      "type": "note",
+      "text": "The release workflow repeats an ARM64 Linux build-and-run under QEMU on every push, so the cross-execution proof is reproducible without a local virtual machine. A linked Intel macOS binary is header-checked, but is not launched on an Apple Silicon host: that would make macOS offer to install Rosetta."
+    }
+  ]
+}

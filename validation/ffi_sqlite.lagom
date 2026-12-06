@@ -1,0 +1,30 @@
+## The libsqlite3 FFI validation project (17.2, M3's first gate): SQLite's
+## identity and its SQL completeness check, through real C strings in both
+## directions. Both backends run it: native builds link libsqlite3 and marshal
+## text through temporary NUL-terminated copies, while `lagom run --trace`
+## uses the interpreter's dlopen/dlsym bridge.
+
+from the C library "libsqlite3"
+    function sqlite version
+        is called "sqlite3_libversion_number"
+        returns a C number
+
+    function sqlite source
+        is called "sqlite3_sourceid"
+        returns a C string
+
+    function sqlite complete
+        is called "sqlite3_complete"
+        takes a C string called statement
+        returns a C number
+
+unsafe because reading the SQLite library identity
+    say sqlite version
+    say sqlite source
+
+make statement equal to "select 1;"
+make incomplete equal to "select 1"
+
+unsafe because asking SQLite whether a statement is complete
+    say sqlite complete statement
+    say sqlite complete incomplete

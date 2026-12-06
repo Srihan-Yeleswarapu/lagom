@@ -53,6 +53,21 @@
       "lessons": ["tasks.start", "tasks.channels"]
     },
     {
+      "id": "expert",
+      "title": "Expert-level control",
+      "lessons": ["expert.owning", "expert.shared", "expert.comptime"]
+    },
+    {
+      "id": "interop",
+      "title": "Reaching into C",
+      "lessons": ["interop.libraries", "interop.unsafe"]
+    },
+    {
+      "id": "tools",
+      "title": "Tools for real programs",
+      "lessons": ["tools.property", "tools.debug", "tools.profile", "tools.packages", "tools.targets"]
+    },
+    {
       "id": "practice",
       "title": "Practice programs",
       "lessons": ["practice.totals", "practice.larger", "practice.months", "practice.scores", "practice.wallet", "practice.names", "practice.sizes", "practice.biggest", "practice.grade", "practice.two-wallets", "practice.greet-all"]

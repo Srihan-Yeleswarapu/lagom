@@ -34,7 +34,7 @@ pub fn source_path(rest: &[String]) -> Result<PathBuf, CliError> {
     let mut args = rest.iter();
     let mut path = None;
     while let Some(a) = args.next() {
-        if a == "-o" {
+        if a == "-o" || a == "--target" {
             let _ = args.next();
         } else if !a.starts_with('-') {
             path = Some(PathBuf::from(a));

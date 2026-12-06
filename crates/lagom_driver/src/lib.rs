@@ -14,6 +14,7 @@
 //! This file is the public face: it re-exports the surface the CLI and the
 //! tests use, so the module split is internal structure, not API churn.
 
+mod comptime;
 mod interp;
 mod native;
 mod pipeline;
@@ -24,8 +25,12 @@ pub use pipeline::{
 };
 pub use lagom_diagnostics::Verbosity;
 pub use interp::{
-    call_counts, needs_input, run_fe, run_full, run_interpreted, run_tests_interpreted, run_traced,
-    run_traced_fe,
+    call_counts, needs_input, run_fe, run_fe_profiled, run_full, run_interpreted,
+    run_tests_interpreted, run_traced, run_traced_fe,
 };
-pub use native::{build_native, compile_object, link, CompiledObject, NativeBuild};
+pub use native::{
+    build_library, build_library_target, build_native, build_native_target, c_header,
+    compile_object, compile_object_target, library_extension, link, link_target, CompiledObject,
+    LibraryArtifact, NativeBuild,
+};
 pub use repl::{Session, StepOutcome};

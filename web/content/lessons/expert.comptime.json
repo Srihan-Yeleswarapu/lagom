@@ -1,0 +1,40 @@
+{
+  "id": "expert.comptime",
+  "title": "Compute at compile time",
+  "objective": "Move work that never changes into an at compile time region, so the compiler computes it once and the runtime reads the result.",
+  "minutes": 6,
+  "body": [
+    {
+      "type": "p",
+      "text": "Some values never change while a program runs: a table of constants, a limit derived from other constants, a lookup built from fixed text. An at compile time region asks the compiler to do that work while the program is being built."
+    },
+    {
+      "type": "code",
+      "title": "A value computed during the build",
+      "language": "lagom",
+      "code": "at compile time\n    function triple\n        takes a number called n\n        returns a number\n        gives back n * 3\n\n    make limit equal to triple 14\n    make table equal to a list of 1, 2, 3\n\nsay limit\nsay table at 1\n"
+    },
+    {
+      "type": "p",
+      "text": "The region runs ordinary Lagom: functions, calls, lists and maps. The difference is when. The compiler evaluates the region, and the finished values are embedded in the program. The runtime reads 42 and 2; it does not call triple or build the list again."
+    },
+    {
+      "type": "p",
+      "text": "Keep the region honest. A value there must depend only on things the compiler can know: literals and other compile-time values. Reading a file, asking the user a question, or reading the clock belongs in the running program, not in the build."
+    },
+    {
+      "type": "code",
+      "title": "The run reads only the finished values",
+      "language": "sh",
+      "code": "lagom run constants.lagom\n"
+    },
+    {
+      "type": "p",
+      "text": "This is value-level compile-time work. Reflecting over a type's fields is type-level work, a later tier, and Lagom keeps the two separate on purpose: the value-level tier is small enough to explain completely, and it covers the cases real programs hit most often."
+    },
+    {
+      "type": "note",
+      "text": "Compile-time work is not a way to make a slow program fast. It removes startup work for values that are genuinely constant. A loop over user input still runs at runtime."
+    }
+  ]
+}

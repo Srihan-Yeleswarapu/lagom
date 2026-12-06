@@ -1,0 +1,35 @@
+# The actor pattern (doc 06, M3) — a library pattern, not a stdlib module.
+#
+# An actor is a task that owns its state and receives requests on a typed
+# channel. Here two actors are independent: each task owns its own changing
+# total, reads one request from its own inbox, and replies on its own outbox.
+# The enclosing task region is the join, and the main program only sees the
+# values through the reply channels.
+#
+# Channels are the inbox and outbox; the task body is the actor's lifetime.
+# crates/lagom_driver/tests/actor_pattern.rs runs this on both backends.
+
+make first requests equal to a channel of number
+make first replies equal to a channel of text
+make second requests equal to a channel of number
+make second replies equal to a channel of text
+
+start a task
+    make changing total equal to 0
+    make first request equal to receive from first requests
+    set total to total plus first request
+    send total to first replies
+
+start a task
+    make changing subtotal equal to 0
+    make second request equal to receive from second requests
+    set subtotal to subtotal plus second request
+    send subtotal to second replies
+
+make two equal to 2
+make three equal to 3
+send two to first requests
+send three to second requests
+wait for all tasks
+say receive from first replies
+say receive from second replies
