@@ -100,12 +100,17 @@ fn git_capture_out(dir: &Path, args: &[&str]) -> String {
 
 /// The full gate: publish → add (clone + pin) → run (vendored merge) →
 /// fresh checkout refetches → run replays the pin.
+///
+/// The fixture URL is spelled with forward slashes: it goes into TOML strings
+/// (`Lagom.toml`, `Lagom.lock`), where a Windows backslash would be read as
+/// an escape. git accepts both spellings on every platform; the CLI's own
+/// writer escapes whatever it records.
 #[test]
 fn package_published_end_to_end() {
     let root = tmpbase("e2e");
     let lib = root.join("cards");
     fs::create_dir_all(&lib).expect("lib dir");
-    let url = publish_library(&lib);
+    let url = publish_library(&lib).replace('\\', "/");
 
     let consumer = root.join("player");
     fs::create_dir_all(&consumer).expect("consumer dir");
@@ -159,7 +164,8 @@ fn repins_on_readd_and_reproduces_an_older_pin() {
     let root = tmpbase("repin");
     let lib = root.join("cards");
     fs::create_dir_all(&lib).expect("lib dir");
-    let url = publish_library(&lib);
+    // Forward slashes: the hand-written lock below must stay valid TOML.
+    let url = publish_library(&lib).replace('\\', "/");
     let first_pin = git_capture_out(&lib, &["rev-parse", "HEAD"]);
 
     let consumer = root.join("player");
