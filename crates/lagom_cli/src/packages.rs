@@ -1353,14 +1353,15 @@ mod tests {
         let dir = tmpdir("shorthand");
         let sampled = dir.join("owner").join("repo");
         std::fs::create_dir_all(&sampled).unwrap();
+        // Paths are spelled with forward slashes here: `github_shorthand`
+        // splits on '/', so a Windows `C:\…` string would not even parse as
+        // a name (and the test would be checking nothing).
+        let slashed = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/");
         // A real local directory named `owner/repo` is a path dependency.
-        assert_eq!(
-            github_shorthand(sampled.to_str().unwrap().split_once('/').unwrap().1),
-            None
-        );
+        assert_eq!(github_shorthand(&slashed(&sampled)), None);
         // A real local directory anywhere in the string stays a path check.
         assert_eq!(
-            github_shorthand(sampled.parent().unwrap().join("repo").to_str().unwrap()),
+            github_shorthand(&slashed(&sampled.parent().unwrap().join("repo"))),
             None
         );
         // A name-shaped string names the GitHub package.

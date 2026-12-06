@@ -54,15 +54,6 @@ jobs:
       - name: Build the lagom CLI (release)
         run: cargo build --release -p lagom_cli
 
-      - name: Build the runtime rlib for bundling
-        # The rlib is rustc-version-specific (E0514 under any other rustc),
-        # so the staged runtime also carries its stamp and the snapshot
-        # sources — a user whose rustc differs gets a one-time rebuild from
-        # the sources (see install-test below for the proof).
-        run: cargo build --release -p lagom_rt
-        env:
-          CARGO_TARGET_DIR: target/lagom-rt
-
       - name: Smoke-test the CLI
         shell: bash
         # GITHUB_PATH does not apply within the writing step itself, so the
@@ -74,6 +65,14 @@ jobs:
           "$LAGOM" version
           "$LAGOM" check validation/smoke.lagom
           "$LAGOM" fmt validation/smoke.lagom
+          # Linking one program does double duty: it proves the compiler's
+          # native path, and it is what stages the runtime under
+          # target/lagom-rt/release/ (the rlib plus the dependency rlibs the
+          # package below ships). The rlib is rustc-version-specific (E0514
+          # under any other rustc), so the staged runtime also carries its
+          # stamp and the snapshot sources — a user whose rustc differs gets
+          # a one-time rebuild from the sources (install-test proves it).
+          "$LAGOM" build validation/smoke.lagom -o "$RUNNER_TEMP/smoke-linked"
           # Attribution invariants: the binary carries the provenance and
           # the copyright line, and the license travels inside it.
           "$LAGOM" version | grep -q "Copyright (c) 2026 Srihan Yeleswarapu"
@@ -178,16 +177,36 @@ jobs:
         with:
           targets: aarch64-unknown-linux-musl
 
-      - name: Install QEMU user-mode
-        run: sudo apt-get update && sudo apt-get install -y qemu-user-static
+      - name: Enable ARM64 emulation
+        # Ubuntu's runner image no longer ships a `qemu-user-static` package
+        # (`apt-get install` exits 100: "no installation candidate"), so the
+        # binfmt handlers come from the same action multi-arch Docker builds
+        # use. It also gives us transparent execution of the ARM64 binaries.
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Build the host CLI (release)
+        # The host binary is what stages the ARM64 runtime below; the packaged
+        # binary is the cross build in the next step.
+        run: cargo build --release -p lagom_cli
 
       - name: Build the lagom CLI (release)
         run: cargo build --release -p lagom_cli --target aarch64-unknown-linux-musl
 
-      - name: Build the runtime rlib for bundling
+      - name: Build the runtime for the ARM64 package
+        # Linking one cross-target program is what stages the ARM64 runtime
+        # (target/lagom-rt/aarch64-unknown-linux-musl/release/: the rlib and
+        # the dependency rlibs the package ships), so the packaged bundle is
+        # exactly what `lagom build --target` produces — and this step fails
+        # before packaging if that cross link does not work.
         env:
-          CARGO_TARGET_DIR: target/lagom-rt
-        run: cargo build --release -p lagom_rt --target aarch64-unknown-linux-musl
+          LAGOM_TARGET_LINKER: rust-lld
+          LAGOM_TARGET_LINK_SELF_CONTAINED: "1"
+        run: |
+          printf 'say "arm64 stage"\n' > /tmp/arm-stage.lagom
+          ./target/release/lagom build /tmp/arm-stage.lagom \
+            --target aarch64-unknown-linux-musl -o /tmp/arm-stage
 
       - name: Stage the artifact
         shell: bash
@@ -219,9 +238,21 @@ jobs:
           test -f clean/lib/lagom/liblagom_rt.rlib
           test -f clean/lib/lagom/src/lagom_rt/lib.rs
           file clean/lagom | grep -q 'ARM aarch64'
-          qemu-aarch64-static clean/lagom version | grep -q '^lagom '
+          # `qemu-aarch64-static` when the image has it; otherwise the binfmt
+          # handlers above execute the ARM64 binary directly.
+          run_arm() {
+            if command -v qemu-aarch64-static >/dev/null 2>&1; then
+              qemu-aarch64-static "$@"
+            else
+              "$@"
+            fi
+          }
+          # Capture rather than pipe: `grep -q` exits on the first match and
+          # the closed pipe makes the ARM64 binary panic on write.
+          arm_version="$(run_arm clean/lagom version)"
+          echo "$arm_version" | grep -q '^lagom '
           printf 'say "arm64 hello"\n' > /tmp/arm.lagom
-          qemu-aarch64-static clean/lagom run --trace /tmp/arm.lagom | grep 'arm64 hello'
+          run_arm clean/lagom run --trace /tmp/arm.lagom | grep 'arm64 hello'
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -270,8 +301,12 @@ jobs:
         with:
           targets: aarch64-unknown-linux-musl
 
-      - name: Install QEMU user-mode
-        run: sudo apt-get update && sudo apt-get install -y qemu-user-static
+      - name: Enable ARM64 emulation
+        # See the ARM64 package job: `qemu-user-static` is gone from the
+        # runner image, so binfmt handlers come from the QEMU action.
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
 
       - name: Build the compiler
         run: cargo build --release -p lagom_cli
@@ -285,7 +320,11 @@ jobs:
           ./target/release/lagom build /tmp/cross.lagom \
             --target aarch64-unknown-linux-musl -o /tmp/cross-linux
           file /tmp/cross-linux
-          output="$(qemu-aarch64-static /tmp/cross-linux)"
+          if command -v qemu-aarch64-static >/dev/null 2>&1; then
+            output="$(qemu-aarch64-static /tmp/cross-linux)"
+          else
+            output="$(/tmp/cross-linux)"
+          fi
           echo "$output"
           test "$output" = "cross hello"
 
@@ -484,12 +523,11 @@ jobs:
           "$HOME/.lagom/lagom" new hello
           cd hello
           echo you | "$HOME/.lagom/lagom" run --trace | grep "Hello, you!"
-          if command -v rustc >/dev/null 2>&1; then
-            # Native path: the snapshot rebuild makes any rustc work.
-            echo you | "$HOME/.lagom/lagom" run | grep "Hello, you!"
-          else
-            echo "no rustc on this runner — the native-run check is covered by install-test"
-          fi
+          # No native run here: this job proves the *installer*, and the binary
+          # it installs is the latest published release, which can be older
+          # than this tree (its baked source path also exists on the runner,
+          # because the repo is checked out at exactly that path). The freshly
+          # built package's native path is install-test's job on every OS.
 
       - name: Uninstall via the script (how older installs are removed)
         # `lagom uninstall` against the *published* binary is deliberately

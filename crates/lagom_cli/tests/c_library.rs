@@ -8,7 +8,9 @@
 //! the machine has no C compiler.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -49,11 +51,13 @@ fn library_ext() -> &'static str {
     }
 }
 
+#[cfg(unix)]
 fn cc() -> Option<&'static str> {
     let out = Command::new("cc").arg("--version").output().ok()?;
     out.status.success().then_some("cc")
 }
 
+#[cfg(unix)]
 fn validation(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../validation")
@@ -62,6 +66,13 @@ fn validation(name: &str) -> PathBuf {
 
 /// The whole ship: build the shared library, read the generated header, link
 /// a real C harness against it, and check the values it hands back.
+///
+/// POSIX-only: the harness reaches the library the POSIX way — `-ldemo`
+/// (which resolves `libdemo.so`/`.dylib`), `-Wl,-rpath` for the relocated
+/// copy, and an extensionless executable. Windows resolves a DLL by the
+/// executable's directory and links against an import library, which is a
+/// separate story; the library *build* itself is covered above on Windows.
+#[cfg(unix)]
 #[test]
 fn a_c_program_calls_exported_lagom_functions() {
     let Some(cc) = cc() else {
@@ -221,6 +232,7 @@ fn exported_functions_are_ordinary_lagom_functions() {
 
 /// Can this machine link `-lsqlite3`? A probe keeps the test honest: a real
 /// build failure is never mistaken for a missing system library.
+#[cfg(unix)]
 fn has_sqlite(cc: &str, dir: &Path) -> bool {
     let probe = dir.join("sqlite_probe.c");
     let exe = dir.join("sqlite_probe");
@@ -245,6 +257,8 @@ fn has_sqlite(cc: &str, dir: &Path) -> bool {
 /// The two halves of the M3 FFI ship compose: an exported function calls out
 /// to a declared C library, so the shared library's link line must carry the
 /// program's `-l` inputs. Without that, the symbol is undefined at build time.
+/// POSIX-only, for the same harness-linking reason as the test above.
+#[cfg(unix)]
 #[test]
 fn an_export_can_call_a_declared_c_library() {
     let Some(cc) = cc() else {

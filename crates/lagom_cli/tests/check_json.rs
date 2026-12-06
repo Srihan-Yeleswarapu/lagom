@@ -42,7 +42,9 @@ fn a_clean_program_documents_ok() {
     // consumers never have to demultiplex the channels.
     assert!(stdout.contains(r#""ok": true"#), "{stdout}");
     assert!(stdout.contains(r#""diagnostics": []"#), "{stdout}");
-    assert!(stdout.contains(&format!(r#""path": "{}""#, path.display())));
+    // JSON escapes backslashes, so a Windows path appears doubled.
+    let shown = path.display().to_string().replace('\\', "\\\\");
+    assert!(stdout.contains(&format!(r#""path": "{shown}""#)), "{stdout}");
     assert!(
         stderr.trim().is_empty(),
         "a clean check must not write to stderr: {stderr}"
