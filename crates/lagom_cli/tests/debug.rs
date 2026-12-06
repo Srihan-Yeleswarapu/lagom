@@ -22,12 +22,21 @@ fn debug(args: &[&str], input: &str) -> (i32, String) {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn lagom debug");
-    child
+    // A program that never stops finishes before the whole script is read,
+    // and the debugger closes stdin when it exits: EPIPE here is the run
+    // ending, not a broken test. The assertions are about what it printed.
+    if let Err(e) = child
         .stdin
         .take()
         .expect("stdin")
         .write_all(input.as_bytes())
-        .expect("write commands");
+    {
+        assert_eq!(
+            e.kind(),
+            std::io::ErrorKind::BrokenPipe,
+            "write commands: {e}"
+        );
+    }
     let out = child.wait_with_output().expect("wait");
     (
         out.status.code().unwrap_or(-1),

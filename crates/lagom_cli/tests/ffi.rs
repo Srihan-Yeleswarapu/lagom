@@ -212,6 +212,9 @@ unsafe because reading the SQLite source id
 /// libsqlite3, exercising C strings in both directions (a returned source id
 /// and two statement texts) plus SQLite's own completeness verdict. Not every
 /// machine installs the library; the test reports the skip by name.
+/// POSIX-only: `run` links natively, and a declared `libsqlite3` reaches
+/// Windows' linker as `-lsqlite3`, which it does not understand.
+#[cfg(unix)]
 #[test]
 fn sqlite_string_calls_validate_against_libsqlite3() {
     let src = fs::read_to_string(
@@ -238,6 +241,8 @@ fn sqlite_string_calls_validate_against_libsqlite3() {
 
 /// The gate's real library: SQLite's version number through libsqlite3. Not
 /// every machine installs it; the test reports the skip by name.
+/// POSIX-only, for the same linker-naming reason as the scalar test.
+#[cfg(unix)]
 #[test]
 fn sqlite_reports_its_version_through_libsqlite3() {
     let src = r#"from the C library "libsqlite3"
