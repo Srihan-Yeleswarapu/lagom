@@ -599,6 +599,10 @@ jobs:
     permissions:
       contents: write
       id-token: write
+      # actions/attest-build-provenance writes the attestation through the
+      # token; declaring `contents`/`id-token` alone sets every other scope to
+      # none, so the API answers "Resource not accessible by integration".
+      attestations: write
     steps:
       - uses: actions/checkout@v4
 
