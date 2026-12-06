@@ -1165,6 +1165,12 @@ fn link_library(
     if std::env::var("LAGOM_TARGET_LINK_SELF_CONTAINED").is_ok() {
         cmd.args(["-C", "link-self-contained=yes"]);
     }
+    // Empty on Windows (a DLL records no identity). It must be a `Vec`, not
+    // `unwrap_or_default()` on the array: that yields `["", ""]`, and rustc
+    // reads an empty argument as a second input filename.
+    let identity: Vec<String> = library_identity(target, install_name)
+        .map(|id| vec!["-C".to_string(), format!("link-arg={id}")])
+        .unwrap_or_default();
     let output = cmd
         .arg(&shim_path)
         .args(["--edition", "2021"])
@@ -1176,11 +1182,7 @@ fn link_library(
         .args(["-C", "opt-level=2"])
         .args(["-C", "debuginfo=0"])
         .args(&link_args)
-        .args(
-            library_identity(target, install_name)
-                .map(|id| ["-C".to_string(), format!("link-arg={id}")])
-                .unwrap_or_default(),
-        )
+        .args(&identity)
         .args(if no_pdb && cfg!(windows) {
             ["-C", "link-arg=/DEBUG:NONE"].as_slice()
         } else {
