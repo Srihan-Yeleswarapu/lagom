@@ -2,7 +2,8 @@ name: release
 
 # Build the `lagom` CLI release artifacts: full matrix on every push to
 # main, tags, and manual dispatch. On a `v*` tag the publish job attaches
-# the three validated packages, sha256 checksums, and install.sh (the macOS/Linux one-file installer) to a GitHub Release
+# the validated packages, sha256 checksums, and both one-file installers
+# (install.sh for macOS/Linux, install.ps1 for Windows) to a GitHub Release
 # (doc 09's tooling story).
 #
 # install-test then plays the user: nothing but the downloaded package (no
@@ -155,6 +156,80 @@ jobs:
           path: |
             ${{ matrix.artifact }}
             ${{ matrix.artifact }}.sha256
+          if-no-files-found: error
+
+  build-linux-arm64:
+    name: ubuntu-latest (aarch64 Linux)
+    # Linux on ARM64 — Raspberry Pi 4/5, Graviton, Ampere — gets a native
+    # static binary: cross-built here with rust-lld (self-contained musl),
+    # then *executed* under QEMU before it is allowed onto a release page.
+    # Same proof the cross-execution job gives a cross-compiled program; a
+    # wrong-arch package can never reach a user as "Exec format error".
+    runs-on: ubuntu-latest
+    env:
+      LAGOM_BUILD_COMMIT: ${{ github.sha }}
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C link-self-contained=yes
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust with the ARM64 musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - name: Install QEMU user-mode
+        run: sudo apt-get update && sudo apt-get install -y qemu-user-static
+
+      - name: Build the lagom CLI (release)
+        run: cargo build --release -p lagom_cli --target aarch64-unknown-linux-musl
+
+      - name: Build the runtime rlib for bundling
+        env:
+          CARGO_TARGET_DIR: target/lagom-rt
+        run: cargo build --release -p lagom_rt --target aarch64-unknown-linux-musl
+
+      - name: Stage the artifact
+        shell: bash
+        run: |
+          mkdir -p stage/lib/lagom/deps
+          cp target/aarch64-unknown-linux-musl/release/lagom stage/
+          cp target/lagom-rt/aarch64-unknown-linux-musl/release/liblagom_rt.rlib stage/lib/lagom/
+          cp target/lagom-rt/aarch64-unknown-linux-musl/release/deps/*.rlib stage/lib/lagom/deps/
+          rustc --version | tr -d '\r\n' > stage/lib/lagom/rustc.txt
+          for c in lagom_diagnostics lagom_ast lagom_sema lagom_hir lagom_mir lagom_rt; do
+            mkdir -p stage/lib/lagom/src/$c
+            cp crates/$c/src/lib.rs stage/lib/lagom/src/$c/lib.rs
+          done
+          cp LICENSE.md stage/
+          tar czf lagom-Linux-arm64.tar.gz -C stage .
+
+      - name: Checksum the package (sha256)
+        shell: bash
+        run: sha256sum lagom-Linux-arm64.tar.gz > lagom-Linux-arm64.tar.gz.sha256
+
+      - name: Validate the staged artifact (run it under QEMU)
+        shell: bash
+        run: |
+          mkdir clean
+          tar xzf lagom-Linux-arm64.tar.gz -C clean
+          # Packaging invariants: the rustc stamp and the snapshot sources
+          # must ship, or the fast path silently degrades to a rebuild.
+          test -f clean/lib/lagom/rustc.txt
+          test -f clean/lib/lagom/liblagom_rt.rlib
+          test -f clean/lib/lagom/src/lagom_rt/lib.rs
+          file clean/lagom | grep -q 'ARM aarch64'
+          qemu-aarch64-static clean/lagom version | grep -q '^lagom '
+          printf 'say "arm64 hello"\n' > /tmp/arm.lagom
+          qemu-aarch64-static clean/lagom run --trace /tmp/arm.lagom | grep 'arm64 hello'
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lagom-ubuntu-latest-arm64
+          path: |
+            lagom-Linux-arm64.tar.gz
+            lagom-Linux-arm64.tar.gz.sha256
           if-no-files-found: error
 
   test:
@@ -480,7 +555,7 @@ jobs:
     # has executed the release page's instructions end to end on every
     # supported OS — so what lands on the page is proven to work exactly as
     # printed.
-    needs: [build, install-test, installer-test]
+    needs: [build, build-linux-arm64, install-test, installer-test]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -498,7 +573,8 @@ jobs:
       - name: Checksum the packages
         run: |
           cd dist
-          sha256sum lagom-Windows.zip lagom-Linux.tar.gz lagom-macOS.tar.gz lagom-macOS-x64.tar.gz > sha256sums.txt
+          sha256sum lagom-Windows.zip lagom-Linux.tar.gz lagom-Linux-arm64.tar.gz \
+            lagom-macOS.tar.gz lagom-macOS-x64.tar.gz > sha256sums.txt
           cat sha256sums.txt
 
       - name: Sign the packages (build provenance attestation)
@@ -512,6 +588,7 @@ jobs:
           subject-path: |
             dist/lagom-Windows.zip
             dist/lagom-Linux.tar.gz
+            dist/lagom-Linux-arm64.tar.gz
             dist/lagom-macOS.tar.gz
             dist/lagom-macOS-x64.tar.gz
 
@@ -522,17 +599,24 @@ jobs:
           sed 's/__VERSION__/'"$GITHUB_REF_NAME"'/g' \
             .github/release-notes-template.md > release-notes.md
 
-      - name: Verify install.sh is intact in the checkout
-        # install.sh itself ships as a release asset (the macOS/Linux
-        # one-file installer), so a corrupted or CRLF-mangled copy would
-        # poison every future install. Check the invariants before upload.
+      - name: Verify the installers are intact in the checkout
+        # install.sh and install.ps1 ship as release assets (the one-file
+        # installers), so a corrupted or CRLF-mangled copy would poison every
+        # future install. Check the invariants before upload.
         shell: bash
         run: |
           test -f install.sh
+          test -f install.ps1
           test -f LICENSE.md
           grep -q "Copyright (c) 2026 Srihan Yeleswarapu" LICENSE.md
           ! grep -q $'\r' install.sh
+          ! grep -q $'\r' install.ps1
           test "$(git check-attr eol -- install.sh | sed 's/.*eol: //')" = "lf"
+          test "$(git check-attr eol -- install.ps1 | sed 's/.*eol: //')" = "lf"
+          # Every asset the one-liners point at must be in this release, or
+          # the printed install command 404s for everyone who reads the page.
+          grep -q "releases/latest/download/install.sh" install.sh
+          grep -q "releases/latest/download/install.ps1" install.ps1
           sh -n install.sh
 
       - name: Create the GitHub Release
@@ -541,11 +625,71 @@ jobs:
         run: |
           # Explicit assets: the per-OS *.sha256 files stay out of the page
           # (the combined sha256sums.txt is the one checksum file users see).
-          gh release create "$GITHUB_REF_NAME" install.sh LICENSE.md \
-            dist/lagom-Windows.zip dist/lagom-Linux.tar.gz dist/lagom-macOS.tar.gz dist/lagom-macOS-x64.tar.gz dist/sha256sums.txt \
+          gh release create "$GITHUB_REF_NAME" install.sh install.ps1 LICENSE.md \
+            dist/lagom-Windows.zip dist/lagom-Linux.tar.gz dist/lagom-Linux-arm64.tar.gz \
+            dist/lagom-macOS.tar.gz dist/lagom-macOS-x64.tar.gz dist/sha256sums.txt \
             --repo "$GITHUB_REPOSITORY" \
             --title "Lagom $GITHUB_REF_NAME" \
             --notes-file release-notes.md \
             || gh release upload "$GITHUB_REF_NAME" \
-              dist/lagom-Windows.zip dist/lagom-Linux.tar.gz dist/lagom-macOS.tar.gz dist/lagom-macOS-x64.tar.gz dist/sha256sums.txt \
-              install.sh LICENSE.md --clobber --repo "$GITHUB_REPOSITORY"
+              dist/lagom-Windows.zip dist/lagom-Linux.tar.gz dist/lagom-Linux-arm64.tar.gz \
+              dist/lagom-macOS.tar.gz dist/lagom-macOS-x64.tar.gz dist/sha256sums.txt \
+              install.sh install.ps1 LICENSE.md --clobber --repo "$GITHUB_REPOSITORY"
+
+  installer-test-windows:
+    name: install.ps1 (windows-latest)
+    # The Windows one-liner, played exactly as the README prints it: no
+    # checkout, no Rust toolchain, nothing but the release page. Then the
+    # day-one flow, the user-PATH edit (no admin, no `setx`), and -Uninstall
+    # putting everything back. Runs after publish so the URL it downloads is
+    # the release this tag just created.
+    needs: publish
+    runs-on: windows-latest
+    steps:
+      - name: The one line from the release page (the whole Windows install)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          irm "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/install.ps1" | iex
+          & "$HOME\.lagom\lagom.exe" version
+
+      - name: The user PATH holds the folder exactly once
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $raw = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment').GetValue(
+            'Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+          $want = "$HOME\.lagom"
+          $found = @($raw -split ';' | Where-Object { $_.TrimEnd('\') -ieq $want })
+          if ($found.Count -ne 1) { throw "expected $want once on the user PATH, found $($found.Count) in: $raw" }
+          Write-Host "user PATH: $raw"
+
+      - name: Day one (new → run), toolchain-free on the interpreter
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lagom = "$HOME\.lagom\lagom.exe"
+          $scratch = Join-Path $env:RUNNER_TEMP 'day-one'
+          New-Item -ItemType Directory -Path $scratch -Force | Out-Null
+          Push-Location $scratch
+          try {
+            & $lagom new hello
+            Set-Location hello
+            $out = ('you' | & $lagom run --trace 2>&1 | Out-String)
+            if ($out -notmatch 'Hello, you!') { throw "day-one greeting missing:`n$out" }
+          } finally { Pop-Location }
+
+      - name: Uninstall (folder + PATH entry, both gone)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $script = Join-Path $env:RUNNER_TEMP 'install.ps1'
+          irm "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/install.ps1" -OutFile $script
+          Unblock-File -LiteralPath $script
+          & $script -Uninstall
+          if (Test-Path "$HOME\.lagom") { throw 'the install folder survived -Uninstall' }
+          $raw = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment').GetValue(
+            'Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+          $left = @($raw -split ';' | Where-Object { $_ -match 'lagom' })
+          if ($left.Count -ne 0) { throw "the user PATH still mentions lagom: $raw" }
+          Write-Host 'install.ps1: install → run → uninstall verified end to end'

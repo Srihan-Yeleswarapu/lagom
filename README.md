@@ -62,24 +62,41 @@ Docs 01–10 are phase stubs by design: they scope what each specification must 
 
 ## Installing
 
-Install from the [**latest release**](https://github.com/Srihan-Yeleswarapu/lagom/releases/latest): Windows grabs the zip below; macOS and Linux grab one file — **`install.sh`** — from the same page's **Assets** and run it. The release page gives you the exact steps for each OS — verify, unpack, run the day-one flow, and (optionally) add it to PATH. Everything is built and machine-verified by CI before the release publishes.
+**One line.** The installer picks the package for your OS and chip, verifies its checksum, unpacks it to `~/.lagom`, and puts `lagom` on your PATH — no Rust, no clone, no account.
+
+macOS / Linux, in a Terminal:
+
+```sh
+curl -fsSL https://github.com/Srihan-Yeleswarapu/lagom/releases/latest/download/install.sh | sh
+```
+
+Windows 10/11, in PowerShell:
+
+```powershell
+irm https://github.com/Srihan-Yeleswarapu/lagom/releases/latest/download/install.ps1 | iex
+```
+
+Then **open a new terminal** and try:
+
+```
+lagom new hello
+cd hello
+lagom run
+```
+
+Flags on either installer: `--version vX.Y.Z` (`-Version` on Windows) pins a release, `--dir`/`-Dir` picks another folder, and `--uninstall`/`-Uninstall` removes it again. On macOS/Linux, you can also download **`install.sh`** from the [latest release](https://github.com/Srihan-Yeleswarapu/lagom/releases/latest)'s **Assets** and run `sh install.sh` if you would rather read it first.
 
 | File | For |
 |---|---|
-| `lagom-Windows.zip` | Windows 10/11 (x64) |
-| `lagom-Linux.tar.gz` | Linux (x64) |
+| `lagom-Windows.zip` | Windows 10/11 (x64; ARM64 Windows runs it under x64 emulation) |
+| `lagom-Linux.tar.gz` | Linux (x64) — static binary |
+| `lagom-Linux-arm64.tar.gz` | Linux on ARM64 (Raspberry Pi 4/5, Graviton, Ampere) — static binary |
 | `lagom-macOS.tar.gz` | macOS (Apple Silicon) |
 | `lagom-macOS-x64.tar.gz` | macOS (Intel) |
 
-On macOS and Linux, this is the whole install:
+Unpacking a package by hand works too: keep `lagom` next to its `lib` folder, anywhere you like. The release page spells out the manual steps (and the uninstall) for each OS.
 
-1. On the release page, scroll down to the **Assets** file list (just below the release notes) and click **`install.sh`** — it downloads to your **Downloads** folder.
-2. Open the **Terminal** app: on macOS press **⌘ + Space**, type `Terminal`, press Enter (on Linux: **Ctrl + Alt + T**).
-3. Type `sh ` (with a space after it), **don't press Enter yet**, then drag `install.sh` from Downloads into the Terminal window — its path appears by itself — and press Enter.
-4. You should see `==> sha256 OK`, then `==> installed to ~/.lagom (lagom …)`.
-5. Close Terminal, open it again, and try `lagom version`.
-
-No clone, no Rust, no account needed — the script picks the right package for your CPU, verifies its checksum, installs to `~/.lagom`, and adds one PATH line to your shell config, idempotently. `sh install.sh --uninstall` reverses it; `sh install.sh --version vX.Y.Z` pins a release; `--dir` chooses another folder.
+**Requirements:** none for `check`, `fmt`, `play`, `test`, and `run --trace` — the interpreter needs no toolchain. The first native `lagom run`/`lagom build` rebuilds the bundled runtime once from the snapshot sources shipped in the package, which needs any Rust toolchain; after that one-time rebuild, none.
 
 ### From source (any OS)
 
@@ -128,8 +145,9 @@ Everything works from any directory on a single `.lagom` file — no project man
 
 | Installed how | Uninstall with |
 |---|---|
-| `sh install.sh` (macOS/Linux) | `sh install.sh --uninstall` — or `lagom uninstall --rc --yes` |
-| the release zip (any OS) | `lagom uninstall --yes` (add `--rc` on macOS/Linux to clean the PATH line); on Windows the running exe cannot delete itself, so the command removes everything else and names that one file to delete afterwards |
+| `install.sh` (macOS/Linux) | `sh install.sh --uninstall` — or `lagom uninstall --rc --yes` |
+| `install.ps1` (Windows) | `.\install.ps1 -Uninstall` — or `lagom uninstall --yes` |
+| a hand-unpacked package (any OS) | `lagom uninstall --yes` (add `--rc` on macOS/Linux to clean the PATH line); on Windows the running exe cannot delete itself, so the command removes everything else and names that one file to delete afterwards |
 | `cargo install --path crates/lagom_cli` | `cargo uninstall lagom` |
 
 Both uninstall paths are safe: they refuse folders holding `Cargo.toml` (source checkouts) and cargo build caches, and they touch nothing outside the install folder and the shell rc files. Open a new terminal afterwards.
@@ -173,7 +191,20 @@ Files: `crates/lagom_web` (the wasm-bindgen API), `web/src/` (the tutorial, play
 
 ## Status
 
-**M2: intelligence and tooling (current).** Everything from M1, plus:
+**M3: reach (current).** Everything from M2, plus:
+
+- **C FFI, both directions (17.3):** `from the C library "libc"` declares and calls a C function — validated against real libsqlite3 ([validation/ffi_sqlite.lagom](validation/ffi_sqlite.lagom)) — while `export function` plus `lagom build --library` write a shared library (`.so`/`.dylib`/`.dll`) and a generated header that C and C++ can include, with `lagom_free_string` for returned strings ([validation/c_library.lagom](validation/c_library.lagom)). A real C harness links and calls the built library, including an exported function that calls back into libc. Honest boundary: C bridge types only (`C number`, `C decimal`, `C string`), no C callbacks, no panic barrier, not thread-safe, and `export structure` waits for M4's layout controls.
+- **`lagom bind <header.h>`:** generates the `from the C library` declarations from a C header, so binding a library starts from its own declarations (needs clang). The output is a reviewed starting point, not a binding generator with layout guarantees.
+- **Owning regions (9.6):** `takes an owned buffer`, `borrowed` parameters, and `within owning` regions — a move is checked, borrows never outlive their region, and the R-7 rule (borrow-returning APIs are inexpressible) is enforced rather than warned about. No NLL, and the escape-analysis checker stays the M4 INVESTIGATE item.
+- **`shared` fields + `guard` (14.4):** a field declared `has shared count of type number guarded by a lock` is reachable only through its own methods, where the guard is held for the whole method body. The M3 gate's server ([validation/concurrent_server.lagom](validation/concurrent_server.lagom)) accepts two simultaneous clients and tallies them through one. Structured tasks remain non-preemptive, so this proves the shared-state semantics, not parallel request handling.
+- **`at compile time` (D-33):** a region is evaluated while the program is being built; scalars, lists, maps, and pairs are embedded as constants and the runtime only reads them ([validation/comptime.lagom](validation/comptime.lagom)). Values only — type-level comptime and reflection are the M4 investigation (D-43).
+- **Property testing and fuzzing:** `try many random n from 1 to 100` inside `test`, with the counterexample named when a trial fails ([validation/property.lagom](validation/property.lagom)); `lagom fuzz` feeds generated stdin cases (deterministic seed, one-case replay) and reports the first that fails or hangs. Black-box sampling, not coverage-guided.
+- **`lagom audit` and `unsafe because`:** audit checks a local advisory feed, git pins, and undeclared `unsafe` in dependency packs (the same check `lagom add` warns with); a bare `unsafe` block is refused (E0400/E0401), so every one carries the reason it exists.
+- **Cross-compilation matrix:** `lagom build --target` emits and links for x86_64/aarch64 Linux ELF, x86_64/aarch64 macOS Mach-O, and x86_64 Windows COFF — aarch64 Windows is refused with the reason. Cross-built aarch64 and x86_64 musl executables were built and run at the M3 gate, and releases ship a native ARM64 Linux package whose binary is executed under QEMU in CI before upload.
+- **LOM provenance in native dev builds:** a natively built dev binary carries the same failure report and step timeline as the interpreter, including function exits, task lifecycle events, and grouped failure propagation; release builds stay silent.
+- **Workspaces and a local registry:** a root `[workspace] members` manifest shares one `Lagom.lock` and one `.lagom/`; `lagom publish` writes content-addressed packs and `lagom add <name> <version>` verifies the hash before pinning it in the lock. The hosted index, authentication, 2FA, and signed publishes remain operational work before any public registry launch — the local transport is what ships.
+
+**M2 (the baseline): intelligence and tooling.** Everything from M1, plus:
 
 - **Type aliases (8.4):** `a type called score is a number` — transparent names, order-free, with cycle detection; listed with `lagom words --types`.
 - **Causal diagnostics:** every fix comes with why it solves the problem (`This fixes it because …`), provenance labels quote where a bad value was made, and ambiguous intent says so instead of guessing. Intentionally-broken programs are regression-tested to reject misleading fixes.
