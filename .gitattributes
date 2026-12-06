@@ -2,3 +2,8 @@
 # macOS/Linux, and install.sh ships as a release asset (uploaded straight
 # from a checkout on any OS).
 *.sh text eol=lf
+
+# install.ps1 ships as a release asset too, uploaded straight from a checkout
+# on any OS. PowerShell reads LF in both 5.1 and 7, so pinning LF keeps the
+# published asset byte-identical no matter which runner uploads it.
+*.ps1 text eol=lf
