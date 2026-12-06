@@ -247,7 +247,10 @@ jobs:
               "$@"
             fi
           }
-          run_arm clean/lagom version | grep -q '^lagom '
+          # Capture rather than pipe: `grep -q` exits on the first match and
+          # the closed pipe makes the ARM64 binary panic on write.
+          arm_version="$(run_arm clean/lagom version)"
+          echo "$arm_version" | grep -q '^lagom '
           printf 'say "arm64 hello"\n' > /tmp/arm.lagom
           run_arm clean/lagom run --trace /tmp/arm.lagom | grep 'arm64 hello'
 
@@ -520,12 +523,11 @@ jobs:
           "$HOME/.lagom/lagom" new hello
           cd hello
           echo you | "$HOME/.lagom/lagom" run --trace | grep "Hello, you!"
-          if command -v rustc >/dev/null 2>&1; then
-            # Native path: the snapshot rebuild makes any rustc work.
-            echo you | "$HOME/.lagom/lagom" run | grep "Hello, you!"
-          else
-            echo "no rustc on this runner — the native-run check is covered by install-test"
-          fi
+          # No native run here: this job proves the *installer*, and the binary
+          # it installs is the latest published release, which can be older
+          # than this tree (its baked source path also exists on the runner,
+          # because the repo is checked out at exactly that path). The freshly
+          # built package's native path is install-test's job on every OS.
 
       - name: Uninstall via the script (how older installs are removed)
         # `lagom uninstall` against the *published* binary is deliberately

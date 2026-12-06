@@ -118,12 +118,27 @@ fn aarch64_windows_is_refused_cleanly() {
 }
 
 /// A target's standard library decides whether a cross executable can be
-/// linked; skip honestly when it is not installed.
+/// linked; skip honestly when it is not installed. `rustc --print
+/// target-libdir` succeeds and prints a path even for a target whose std was
+/// never installed, so the directory's `libstd` rlib is the real check.
 fn target_std_installed(triple: &str) -> bool {
-    Command::new("rustc")
+    let Ok(out) = Command::new("rustc")
         .args(["--print", "target-libdir", "--target", triple])
         .output()
-        .map(|o| o.status.success())
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let libdir = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    std::fs::read_dir(libdir)
+        .map(|entries| {
+            entries.flatten().any(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with("libstd-") && name.ends_with(".rlib")
+            })
+        })
         .unwrap_or(false)
 }
 
@@ -132,6 +147,12 @@ fn target_std_installed(triple: &str) -> bool {
 /// this machine has no Rosetta.
 #[test]
 fn darwin_cross_executable_links() {
+    // Linking a Mach-O needs Apple's linker, which only a macOS host has;
+    // having the target's std installed (for `cargo check`) is not enough.
+    if !cfg!(target_os = "macos") {
+        eprintln!("skipping: cross-linking Darwin needs a macOS host");
+        return;
+    }
     if !target_std_installed("x86_64-apple-darwin") {
         eprintln!("skipping: x86_64-apple-darwin std is not installed");
         return;

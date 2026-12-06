@@ -561,10 +561,24 @@ mod tests {
     #[test]
     fn snapshot_chain_builds_a_cross_target_runtime() {
         let triple = "x86_64-apple-darwin";
+        // `--print target-libdir` succeeds even when the target's std was
+        // never installed, so look for the std rlib itself.
         let installed = Command::new("rustc")
             .args(["--print", "target-libdir", "--target", triple])
             .output()
-            .map(|o| o.status.success())
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .map(|libdir| {
+                std::fs::read_dir(libdir)
+                    .map(|entries| {
+                        entries.flatten().any(|e| {
+                            let name = e.file_name().to_string_lossy().into_owned();
+                            name.starts_with("libstd-") && name.ends_with(".rlib")
+                        })
+                    })
+                    .unwrap_or(false)
+            })
             .unwrap_or(false);
         if !installed {
             eprintln!("skipping: {triple} std is not installed");
