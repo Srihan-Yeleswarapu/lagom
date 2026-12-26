@@ -26,7 +26,7 @@ lagom run
 
 Every package below is built and machine-verified by CI before this page publishes: each one is smoke-tested from a clean unpack, the installers are played end to end as a user would (download → sha256 → unpack → day one → uninstall) on each supported OS, and the ARM64 Linux package is executed under QEMU before upload.
 
-**New in __VERSION__ (M3 — reach):** calling C and being called from C, `lagom bind`, owning regions, `shared`/`guard`, `at compile time`, a debugger with an editor adapter, property testing, fuzzing, `lagom audit`, `lagom bench`, and a cross-compilation matrix. Details below.
+**New in __VERSION__ (M2 + M3 — intelligence, tooling, and reach):** everything from the completed M2 milestone — classes, inheritance, interfaces, constrained generics, `does iterable` walks, real sockets and HTTP, a language server (hover, go-to-definition, rename, find-references), a VS Code extension, and differential backend testing — plus all of M3: calling C and being called from C, `lagom bind`, owning regions, `shared`/`guard`, `at compile time`, a debugger with an editor adapter, property testing, fuzzing, `lagom audit`, `lagom bench`, and a cross-compilation matrix. Details below.
 
 ---
 
@@ -101,11 +101,13 @@ Every line should say **OK**. For the installers, that check is already part of 
 - Tasks & channels: `start a task` / `wait for all tasks`, `a channel of number`, `send 5 to c`, `receive from c`, `keep going`
 - Classes, inheritance, interfaces (`does`), constrained generics (`takes anything that does comparable`), `does iterable` walks; real sockets and HTTP (`open listener at 8080`) (M2)
 - Causal diagnostics: every fix explains *why* it works; `lagom explain <code>` has a teaching page for every error code
+- **M2 tooling:** `lagom play` (the REPL), `lagom doc` with checked `>>>` examples, `lagom lsp` + the VS Code extension, `lagom profile`, and packages (`lagom add` / `remove` / `publish`, git pins, lockfiles, workspaces)
 - **C FFI, both directions (M3):** `from the C library "libc"` calls out to C; `export function` + `lagom build --library` produce a `.so`/`.dylib`/`.dll` plus a generated C header; `lagom bind <header.h>` generates the declarations from a header
 - **Owning regions (M3):** `takes an owned buffer`, `borrowed` parameters, `within owning` regions, moves checked, no escaping borrows
 - **`shared` + `guard` (M3):** `has shared count of type number guarded by a lock`, touched only through its own methods
 - **Comptime (M3):** `at compile time` — scalars, lists, maps and pairs computed during the build and embedded as constants
 - **Property testing & fuzzing (M3):** `try many random n from 1 to 100` inside `test`; `lagom fuzz` for generated stdin cases
+- **Debugger, audit & bench (M3):** `lagom debug` (terminal breakpoints, stepping, locals) and `lagom debug --dap` (editor adapter with per-step `what changed` summaries); `lagom audit` (advisories, git pins, unsafe dependencies); `lagom bench` (repeatable local timing)
 - Commands: `lagom run | build | test | check | fmt | new | explain | words | play | doc | add | remove | publish | profile | bench | fuzz | bind | debug | audit | lsp | license | uninstall`
 
 ## Troubleshooting

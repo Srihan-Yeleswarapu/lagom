@@ -131,7 +131,9 @@ jobs:
         run: |
           mkdir clean
           if [ "$RUNNER_OS" = "Windows" ]; then
-            unzip -q "${{ matrix.artifact }}" -d clean
+            # GitHub's windows image no longer guarantees Info-ZIP `unzip`
+            # in Git Bash; Expand-Archive (PowerShell) is always present.
+            pwsh -NoProfile -Command "Expand-Archive -LiteralPath '${{ matrix.artifact }}' -DestinationPath clean -Force"
           else
             tar xzf "${{ matrix.artifact }}" -C clean
           fi
@@ -364,7 +366,10 @@ jobs:
         run: |
           mkdir -p "$HOME/lagom"
           if [ "$RUNNER_OS" = "Windows" ]; then
-            unzip -q "${{ matrix.artifact }}" -d "$HOME/lagom"
+            # Same reason as the build job's Validate step: use PowerShell's
+            # Expand-Archive, with a Windows path for the destination.
+            DEST="$(cygpath -w "$HOME/lagom")"
+            pwsh -NoProfile -Command "Expand-Archive -LiteralPath '${{ matrix.artifact }}' -DestinationPath '$DEST' -Force"
           else
             tar xzf "${{ matrix.artifact }}" -C "$HOME/lagom"
           fi
