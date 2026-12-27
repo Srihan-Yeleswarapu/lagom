@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createEngine, MAX_ANSWER_BYTES } from "../src/engine.js";
 
-// A stand-in for the compiler worker. Tests drive it by calling reply().
+// A stand-in for the compiler worker.
+// Tests drive it by calling reply().
 class FakeWorker {
   static created = [];
   constructor() {
@@ -26,8 +27,8 @@ function setup() {
   return createEngine({ createWorker: () => new FakeWorker() });
 }
 
-// Run a test with the page reported as cross-origin isolated, as it is when served
-// by scripts/serve-web.py. The previous value is restored afterwards.
+// Run a test with the page reported as cross-origin isolated, as it is when served by scripts/serve-web.py.
+// The previous value is restored afterwards.
 async function isolated(fn) {
   const had = Object.prototype.hasOwnProperty.call(globalThis, "crossOriginIsolated");
   const previous = globalThis.crossOriginIsolated;

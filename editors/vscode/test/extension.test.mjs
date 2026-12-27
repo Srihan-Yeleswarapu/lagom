@@ -1,10 +1,4 @@
-// The VS Code extension's validation: the manifest's every referenced file
-// exists; every grammar regex compiles; the grammar's phrase sets are
-// byte-equal to the web tokenizer's lists (one source of truth for the
-// frozen phrases — the extension test regenerates from
-// web/src/lagom-lexical.js and the tmLanguage must match exactly); and
-// `lagom check --json` — the binary the extension drives — really produces
-// the JSON document the test parses on both program outcomes.
+// The VS Code extension's validation: every file the manifest references exists; every grammar regex compiles; the grammar's phrase sets are byte-equal to the web tokenizer's lists (one source of truth for the frozen phrases: the extension test regenerates from web/src/lagom-lexical.js and the tmLanguage must match exactly); and `lagom check --json`, the binary the extension drives, really produces the JSON document the test parses on both program outcomes.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -82,8 +76,7 @@ test("the grammar's phrase sets equal the web tokenizer's lists", async () => {
     await import(path.join(repo, "web", "src", "lagom-lexical.js"));
   const grammar = readJson("syntaxes/lagom.tmLanguage.json");
 
-  // The M2 surface must reach editors: the network built-ins and the
-  // tasks-and-channels ops are in the shared builtin list.
+  // The M2 surface must reach editors: the network built-ins and the tasks-and-channels ops are in the shared builtin list.
   for (const word of [
     "send",
     "receive",
@@ -98,11 +91,8 @@ test("the grammar's phrase sets equal the web tokenizer's lists", async () => {
     assert.ok(BUILTIN_WORDS.includes(word), `builtin list carries ${word}`);
   }
 
-  // Byte-equality: the same transformation over the same list must produce
-  // the same regex the grammar file carries — a copy that drifts loses.
-  // The web tokenizer sorts the PHRASES by length first, then escapes and
-  // spaces each one (the mapped-word sort below would tie-break
-  // differently); mirror it exactly.
+  // Byte-equality: the same transformation over the same list must produce the same regex the grammar file carries; a copy that drifts loses.
+  // The web tokenizer sorts the PHRASES by length first, then escapes and spaces each one (the mapped-word sort below would tie-break differently); mirror it exactly.
   const expect = (list) => `(?:${alternation(list)})(?!\\w)`;
   function alternation(phrases) {
     return [...phrases]
@@ -147,8 +137,7 @@ test("the completions carry the student layer's words", async () => {
   assert.deepEqual(setOf(completions.builtins), setOf(BUILTIN_WORDS), "builtins parity");
   assert.deepEqual(setOf(completions.types), setOf(TYPE_PHRASES), "type phrases parity");
   assert.deepEqual(setOf(completions.keywords), setOf(KEYWORD_PHRASES), "keyword phrases parity");
-  // The layer rule: the student surface cannot say `unsafe`, so no
-  // completion may ever suggest it.
+  // The layer rule: the student surface cannot say `unsafe`, so no completion may ever suggest it.
   for (const list of [completions.builtins, completions.types, completions.keywords]) {
     assert.ok(!list.some((w) => w.includes("unsafe")), "no unsafe completion");
   }
@@ -172,7 +161,7 @@ test("`lagom check --json` produces the document the extension parses", (t) => {
   try {
     statSync(binary);
   } catch {
-    // `assert.skip` does not exist — node:test's context-owned skip does.
+    // `assert.skip` does not exist; node:test's context-owned skip does.
     t.skip("build the release CLI first (cargo build --release -p lagom_cli)");
     return;
   }

@@ -4,7 +4,7 @@ name: license-guard
 # from a source file, deletes LICENSE.md, or removes attribution from
 # install.sh — so nobody (including a future contributor) can quietly
 # detach the Author's name from the project through this repository
-# (LICENSE.md §2 forbids removing the notices; this enforces it
+# (Apache-2.0 §4 requires keeping the notices; this enforces it
 # mechanically). Binary-level attribution is asserted separately by
 # release.yml's smoke-test step on every push to main.
 
@@ -76,9 +76,9 @@ jobs:
           HEAD="${{ github.event.pull_request.head.sha }}"
           if git diff "$BASE" "$HEAD" -- crates install.sh LICENSE.md \
              | grep -q '^-// Copyright (c) 2026 Srihan Yeleswarapu'; then
-            echo "::error::this change removes a copyright line — forbidden by LICENSE.md §2"
+            echo "::error::this change removes a copyright line — Apache-2.0 §4 requires keeping it"
             exit 1
           fi
           if git diff "$BASE" "$HEAD" --stat -- LICENSE.md | grep -q .; then
-            echo "note: LICENSE.md changed in this PR — review that the copyright and §2 remain intact"
+            echo "note: LICENSE.md changed in this PR — review that the copyright and license notices remain intact"
           fi

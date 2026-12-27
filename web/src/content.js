@@ -1,12 +1,9 @@
-// Course content: the outline (content/course.json) and one JSON file per lesson
-// (content/lessons/<id>.json). The browser fetches these as static files, so
-// the site needs no server. JSON was chosen over Markdown or MDX because the
-// lessons hold structured blocks (examples with expected output, exercises
-// with checks) that a plain Markdown file cannot express cleanly, and because
-// JSON needs no build step.
+// Course content: the outline (content/course.json) and one JSON file per lesson (content/lessons/<id>.json).
+// The browser fetches these as static files, so the site needs no server.
+// JSON was chosen over Markdown or MDX because the lessons hold structured blocks (examples with expected output, exercises with checks) that a plain Markdown file cannot express cleanly, and because JSON needs no build step.
 //
-// The outline helpers are pure, so the Node tests can run them. The loaders
-// use absolute paths, because lesson URLs (/lesson/<id>) sit one level deep.
+// The outline helpers are pure, so the Node tests can run them.
+// The loaders use absolute paths, because lesson URLs (/lesson/<id>) sit one level deep.
 const CONTENT = "/content";
 
 // Every lesson in outline order, with the topic it belongs to.

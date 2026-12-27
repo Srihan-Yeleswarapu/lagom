@@ -1,13 +1,11 @@
-// Lagom's lexical shape, as a line-by-line tokenizer. The rules mirror
-// crates/lagom_lexer: `#` starts a comment, `##` a doc comment; strings are
-// "..." with `{expr}` interpolation; keyword phrases are matched longest first.
+// Lagom's lexical shape, as a line-by-line tokenizer.
+// The rules mirror crates/lagom_lexer: `#` starts a comment, `##` a doc comment; strings are "..." with `{expr}` interpolation; keyword phrases are matched longest first.
 //
-// This file has no DOM or CodeMirror imports, so the node tests can drive it
-// with a small fake stream. lagom-language.js wraps it for CodeMirror.
+// This file has no DOM or CodeMirror imports, so the node tests can drive it with a small fake stream. lagom-language.js wraps it for CodeMirror.
 //
-// Highlighting is a v1 tokenizer, not a grammar. It colours keywords exactly as
-// the lexer sees them, so ordinary words such as `set` or `with` get the keyword
-// colour too. Names of variables and functions are not coloured separately.
+// Highlighting is a v1 tokenizer, not a grammar.
+// It colours keywords exactly as the lexer sees them, so ordinary words such as `set` or `with` get the keyword colour too.
+// Names of variables and functions are not coloured separately.
 
 export const TYPE_PHRASES = [
   "number",
@@ -25,9 +23,8 @@ export const LITERAL_WORDS = ["true", "false", "nothing"];
 export const BUILTIN_WORDS = [
   "say",
   "ask",
-  // Tasks & channels (14.2) and M2's network built-ins — `lagom words`
-  // lists them, so the highlighter colours them the way the compiler sees
-  // them: callable built-ins, not reserved words.
+  // Tasks & channels (14.2) and M2's network built-ins.
+  // `lagom words` lists them, so the highlighter colours them the way the compiler sees them: callable built-ins, not reserved words.
   "send",
   "receive",
   "open listener",
@@ -139,10 +136,9 @@ function escapeRegExp(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-// Longest phrase first, so `is not equal to` wins over `is`. Words inside a
-// phrase may be separated by spaces or tabs. Exported so the VS Code
-// extension's test can regenerate the grammar's phrase sets from this one
-// source of truth (editors/vscode/test).
+// Longest phrase first, so `is not equal to` wins over `is`.
+// Words inside a phrase may be separated by spaces or tabs.
+// Exported so the VS Code extension's test can regenerate the grammar's phrase sets from this one source of truth (editors/vscode/test).
 export function alternation(phrases) {
   return [...phrases]
     .sort((a, b) => b.length - a.length)
@@ -168,9 +164,8 @@ export function copyState(state) {
   return { inString: state.inString };
 }
 
-// Token names: "doc", "comment", "string", "interp", "number", "typeName",
-// "atom", "keyword", "builtin", or null for plain text. The names are
-// deliberately close to the CodeMirror tag names used in lagom-language.js.
+// Token names: "doc", "comment", "string", "interp", "number", "typeName", "atom", "keyword", "builtin", or null for plain text.
+// The names are close to the CodeMirror tag names used in lagom-language.js.
 export function token(stream, state) {
   if (stream.sol()) state.inString = false;
 
@@ -180,8 +175,7 @@ export function token(stream, state) {
       state.inString = false;
       return "string";
     }
-    // Always consume something so the stream makes progress, even on a lone
-    // backslash at the end of a line.
+    // Always consume something so the stream makes progress, even on a lone backslash at the end of a line.
     if (!stream.match(STRING_TEXT_RE)) stream.next();
     return "string";
   }
@@ -200,8 +194,8 @@ export function token(stream, state) {
   }
   if (stream.eatSpace()) return null;
 
-  // Keywords start only at a word boundary. An identifier is consumed whole
-  // below, so `answer` never matches the keyword `a` in its middle.
+  // Keywords start only at a word boundary.
+  // An identifier is consumed whole below, so `answer` never matches the keyword `a` in its middle.
   const previous = stream.pos > 0 ? stream.string.charAt(stream.pos - 1) : "";
   const atWordStart = !/\w/.test(previous);
   if (atWordStart) {

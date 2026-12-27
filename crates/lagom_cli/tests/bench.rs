@@ -1,8 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom bench` (00 §26.3, doc 09 §6): warmup + samples timing for the
-//! native whole-process and interpreter evaluator paths.
+//! `lagom bench` (00 §26.3, doc 09 §6): warmup + samples timing for the native whole-process and interpreter evaluator paths.
 
 use std::fs;
 use std::path::PathBuf;

@@ -4,8 +4,7 @@
 # Output: web/pkg/lagom_web.js and lagom_web_bg.wasm (ES module, --target web).
 # Requirements:
 #   - rustup target add wasm32-unknown-unknown
-#   - cargo install wasm-bindgen-cli --version 0.2.129   (must match the
-#     wasm-bindgen version pinned in crates/lagom_web/Cargo.toml)
+#   - cargo install wasm-bindgen-cli --version 0.2.129   (must match the wasm-bindgen version pinned in crates/lagom_web/Cargo.toml)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

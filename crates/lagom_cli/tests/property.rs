@@ -1,9 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! Property-based testing (26.3): `try many random … check that …` runs on
-//! `lagom test`, samples every binding per trial, and reports the sampled
-//! counterexample on failure.
+//! Property-based testing (26.3): `try many random … check that …` runs on `lagom test`, samples every binding per trial, and reports the sampled counterexample on failure.
 
 use std::fs;
 use std::path::PathBuf;

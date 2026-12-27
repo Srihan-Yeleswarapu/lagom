@@ -1,10 +1,8 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! Diagnostics tests (26.2, the differentiator): the five-part student
-//! diagnostic — what, where (line + quoted source), why, fix, concept — and
-//! the expert mode. Every diagnostic the compiler emits must render
-//! source-aware: never a crash, never an unexplained failure.
+//! Diagnostics tests (26.2, the differentiator): the five-part student diagnostic (what, where with line and quoted source, why, fix, concept) and the expert mode.
+//! Every diagnostic the compiler emits must render source-aware: no crashes, no unexplained failures.
 
 use lagom_diagnostics::{render_expert, render_student, Diagnostic, SourceFile, Span, Verbosity};
 
@@ -12,9 +10,7 @@ fn rendered(src: &str, d: &Diagnostic) -> String {
     render_student(&SourceFile::new("prog.lagom", src), d)
 }
 
-// ---------------------------------------------------------------------------
 // The five-part test (33.1.4): what / where / why / fix / concept
-// ---------------------------------------------------------------------------
 
 #[test]
 fn student_render_names_what_where_why_fix_concept() {
@@ -82,9 +78,7 @@ fn line_col_is_one_based() {
     assert_eq!(f.line_col(8), (2, 3));
 }
 
-// ---------------------------------------------------------------------------
 // End-to-end through the front end: real diagnostics, never a crash
-// ---------------------------------------------------------------------------
 
 fn first_diagnostic(src: &str) -> Diagnostic {
     let (program, diags) = lagom_parser::parse(src);
@@ -101,8 +95,8 @@ fn first_diagnostic(src: &str) -> Diagnostic {
 
 #[test]
 fn parse_errors_carry_codes_spans_and_source() {
-    // E0203: expected end of line — the R-4 divergence case is a *diagnostic*,
-    // never a silent misparse (7.9).
+    // E0203: expected end of line.
+    // The R-4 divergence case is a diagnostic, not a silent misparse (7.9).
     let d = first_diagnostic("say 1 then stop now");
     assert_eq!(d.code, "E0203");
     let out = rendered("say 1 then stop now", &d);
@@ -116,9 +110,9 @@ fn sema_errors_carry_codes_and_teaching_text() {
     let d = first_diagnostic("say mystery");
     assert_eq!(d.code, "E0344");
     assert!(d.message.contains("mystery"), "{}", d.message);
-    // Unhandled can-fail call (E0302): names the fix shapes. (E0333 is the
-    // missing-`gives back` rule; the unhandled-failure rule has always been
-    // E0302 — see sema's `unhandled_can_fail_call_is_compile_error`.)
+    // Unhandled can-fail call (E0302): names the fix shapes.
+    // (E0333 is the missing-`gives back` rule; the unhandled-failure rule has always been E0302.
+    // See sema's `unhandled_can_fail_call_is_compile_error`.)
     let d = first_diagnostic(
         "function f\n    takes number called n\n    returns a number\n    can fail\n    fail with \"no\"\n\nmake x equal to f 1",
     );
@@ -136,8 +130,7 @@ fn sema_errors_carry_codes_and_teaching_text() {
 
 #[test]
 fn every_diagnostic_renders_without_panicking() {
-    // A battery of invalid programs: the compiler must answer each with a
-    // rendered diagnostic (the 33.1.4 contract), not a crash.
+    // A battery of invalid programs: the compiler must answer each with a rendered diagnostic (the 33.1.4 contract), not a crash.
     let bad = [
         "say 1 then stop now",
         "make equal to 3",
@@ -168,8 +161,7 @@ fn every_diagnostic_renders_without_panicking() {
 
 #[test]
 fn renderer_survives_multibyte_characters() {
-    // The em-dash regression from the campaign: caret math must count
-    // characters, not bytes, or the renderer panics on non-ASCII source.
+    // The em-dash regression from the campaign: caret math must count characters, not bytes, or the renderer panics on non-ASCII source.
     let src = "say \"café — the dash — here\"\nmake x equal to mystery\n";
     let d = Diagnostic::error("E0344", "unknown name", Span::new(44, 51));
     let out = rendered(src, &d); // must not panic
@@ -178,9 +170,8 @@ fn renderer_survives_multibyte_characters() {
 
 #[test]
 fn verbosity_modes_render_the_same_diagnostic_three_ways() {
-    // docs/14 G-23: the three §26.2 modes are selectable, and the shapes are
-    // distinct — student carries the fix/concept footers, normal drops them,
-    // expert is the terse code-first one-liner.
+    // docs/14 G-23: the three §26.2 modes are selectable, and the shapes are distinct.
+    // Student carries the fix/concept footers, normal drops them, expert is the terse code-first one-liner.
     let src = "make x equal to mystery\n";
     let (program, parse_diags) = lagom_parser::parse(src);
     assert!(parse_diags.is_empty());

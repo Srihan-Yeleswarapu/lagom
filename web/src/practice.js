@@ -1,6 +1,7 @@
-// The practice page (/practice). It is the same playground the lessons use, on
-// its own: free editing, Run, and interactive ask. There are no answers to
-// check here, so the Check button stays out. The draft is kept in this browser.
+// The practice page (/practice).
+// It is the same playground the lessons use, on its own: free editing, Run, and interactive ask.
+// There are no answers to check here, so the Check button stays out.
+// The draft is kept in this browser.
 import { h } from "./dom.js";
 import { engine, progress } from "./runtime.js";
 import { createPlayground } from "./playground.js";

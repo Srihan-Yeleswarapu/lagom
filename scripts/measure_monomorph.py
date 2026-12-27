@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """Measure the monomorphization-policy datum (doc 08 §5, M2 decision).
 
-The compiler implements the *shared* arm of the policy today: one compiled
+The compiler implements the shared arm of the policy today: one compiled
 body per generic function (`takes anything ...`), executed over the runtime's
-tagged value representation — nothing is cloned per instantiation yet. This
-script measures what that means in practice, on the **native backend** (the
+tagged value representation. Nothing is cloned per instantiation yet. This
+script measures what that means in practice, on the native backend (the
 backend the user runs; the interpreter dispatches through the same tagged
 values either way):
 
-A. Per-call flow-through cost — a hot loop calling a generic identity
+A. Per-call flow-through cost: a hot loop calling a generic identity
    (`takes anything`) versus a hand-specialized one (`takes number`).
    Release builds; wall clock, best of several runs.
 
-B. Instantiation churn — N generic functions (each called once) versus the
+B. Instantiation churn: N generic functions (each called once) versus the
    same program shape with N typed functions: compile wall time and binary
    size as N grows. The shared arm predicts flat growth; specialization
    would grow linearly with per-instantiation clones.
@@ -102,7 +102,7 @@ def src_pass(shape, loop, k=1, extra_depth=1):
 
 def src_churn(shape, n):
     """N tiny functions, one call each (both shapes: only the param type
-    differs) — the compile-time/binary-size dimension."""
+    differs): the compile-time and binary-size dimension."""
     t = "anything" if shape == "generic" else "number"
     lines = []
     for i in range(1, n + 1):
@@ -132,12 +132,9 @@ def main():
         per_call = wall / (args.loop * args.depth) * 1e9
         print(f"   {shape:<10} {wall:8.3f}   {per_call:8.1f} ns/call")
 
-    # The churn sweep stops at 240 deliberately. On the M2 dev machine,
-    # linking a Lagom object with >= 254 top-level functions crashes Apple's
-    # ld (Trace/BPT trap; reproduced in dev and release; Apple clang 21,
-    # darwin27.2), while the Lagom objects themselves grow linearly and
-    # cleanly through the boundary (verified at N = 250..258 by object size
-    # and symbol counts). See doc 08 §"The M2 decision" for the record.
+    # The churn sweep stops at 240 on purpose.
+    # On the M2 dev machine, linking a Lagom object with >= 254 top-level functions crashes Apple's ld (Trace/BPT trap; reproduced in dev and release; Apple clang 21, darwin27.2), while the Lagom objects themselves grow linearly and cleanly through the boundary (verified at N = 250..258 by object size and symbol counts).
+    # See doc 08 §"The M2 decision" for the record.
     print(f"\nB: instantiation churn, best of {args.runs} builds")
     print("   N    shape     compile s   binary KiB")
     for n in (16, 64, 240):

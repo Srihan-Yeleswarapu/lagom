@@ -1,21 +1,19 @@
 // Builds the transcript the output panel shows for a run.
 //
-// The compiler's `output` array holds every `say` line and every `ask` prompt,
-// in order, but never the learner's answers. Each ask also reports the joined
-// output that came before its prompt. That lets each answer be placed after its
-// own prompt, even when a `say` line contains a newline.
+// The compiler's `output` array holds every `say` line and every `ask` prompt, in order, but never the learner's answers.
+// Each ask also reports the joined output that came before its prompt.
+// That lets each answer be placed after its own prompt, even when a `say` line contains a newline.
 //
 // Input:
 //   output: string[]                 lines the program produced so far
 //   asks:   [{ prompt, transcript, answer }]
 //           transcript: joined output before this prompt ("" when none)
-//           answer:     string (the learner's reply), null (end of input),
-//                       or undefined (still waiting)
+//           answer:     string (the learner's reply), null (end of input), or undefined (still waiting)
 //
 // Output entries, in order:
 //   { kind: "say" | "prompt" | "answer" | "end", text }
-// "end" is the note shown when input ended. A prompt is also shown while it
-// waits, even before the compiler has returned output.
+// "end" is the note shown when input ended.
+// A prompt is also shown while it waits, even before the compiler has returned output.
 export function buildTranscript(output, asks = []) {
   const entries = [];
   let pos = 0;

@@ -1,15 +1,11 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom bind` (17.2): read a C header and emit Lagom `from the C library`
-//! declarations.
+//! `lagom bind` (17.2): read a C header and emit Lagom `from the C library` declarations.
 //!
-//! Clang parses the header (`-Xclang -ast-dump=json`), so the tool sees the
-//! real declarations rather than guessing from text. Only signatures the FFI
-//! can represent are emitted: C numbers, C decimals (`double`), and C strings
-//! (`char *`). Void returns, pointers other than `char *`, `float`, structs,
-//! and arrays are skipped and counted; the emitted file is ordinary Lagom and
-//! can be checked with `lagom check`.
+//! Clang parses the header (`-Xclang -ast-dump=json`), so the tool sees the real declarations rather than guessing from text.
+//! Only signatures the FFI can represent are emitted: C numbers, C decimals (`double`), and C strings (`char *`).
+//! Void returns, pointers other than `char *`, `float`, structs, and arrays are skipped and counted; the emitted file is ordinary Lagom and can be checked with `lagom check`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -198,8 +194,7 @@ fn collect_typedefs(node: &Value, out: &mut HashMap<String, String>) {
     }
 }
 
-/// Walk in source order, tracking the current file the way clang prints it
-/// (only the first declaration in a file carries `loc.file`).
+/// Walk in source order, tracking the current file the way clang prints it (only the first declaration in a file carries `loc.file`).
 fn collect_functions(
     node: &Value,
     target: &str,
@@ -248,15 +243,13 @@ fn bind_one(
         skipped.push((name.to_string(), "function-pointer signature".to_string()));
         return;
     }
-    // The return type ends at the parameter list; `const char *(…)` has no
-    // space before its `(`, so split on the first parenthesis, not on " (".
+    // The return type ends at the parameter list; `const char *(…)` has no space before its `(`, so split on the first parenthesis, not on " (".
     let Some(paren) = qual.find('(') else {
         skipped.push((name.to_string(), format!("unrecognized signature `{qual}`")));
         return;
     };
     let ret_text = qual[..paren].trim();
-    // The FFI has no void return: a C function that returns nothing cannot be
-    // declared (`returns` is required and names a value).
+    // The FFI has no void return: a C function that returns nothing cannot be declared (`returns` is required and names a value).
     if normalize(ret_text) == "void" {
         skipped.push((name.to_string(), "void return".to_string()));
         return;
@@ -464,4 +457,256 @@ pub fn cmd_bind(rest: &[String]) -> CliResult {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn normalize_strips_qualifiers_and_collapses_whitespace() {
+        assert_eq!(normalize("const char *"), "char *");
+        assert_eq!(normalize("  const   long   long   int "), "long long int");
+        assert_eq!(normalize("(const char *)"), "char *");
+        assert_eq!(normalize("volatile unsigned int"), "unsigned int");
+        assert_eq!(normalize("_Nullable int __restrict"), "int");
+        assert_eq!(normalize("_"), "_");
+        assert_eq!(normalize("pointer"), "pointer");
+    }
+
+    #[test]
+    fn is_int_name_recognizes_all_integer_aliases() {
+        for name in [
+            "int", "signed", "signed int", "short", "short int", "signed short",
+            "long", "long int", "long long", "long long int", "unsigned",
+            "unsigned int", "unsigned short", "unsigned long", "unsigned long long",
+            "size_t", "ssize_t", "intptr_t", "uintptr_t", "int8_t", "int16_t", "int32_t",
+            "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "bool", "_Bool", "BOOL",
+        ] {
+            assert!(is_int_name(name), "{name} should be an int alias");
+        }
+        for name in ["double", "float", "char", "char *", "void", "long double", "size", ""] {
+            assert!(!is_int_name(name), "{name:?} should not be an int alias");
+        }
+    }
+
+    #[test]
+    fn map_type_maps_scalars_and_refuses_unrepresentable_shapes() {
+        let typedefs = HashMap::new();
+        assert_eq!(map_type("int", &typedefs), Ok(CType::Number));
+        assert_eq!(map_type("const long long", &typedefs), Ok(CType::Number));
+        assert_eq!(map_type("size_t", &typedefs), Ok(CType::Number));
+        assert_eq!(map_type("double", &typedefs), Ok(CType::Decimal));
+        assert_eq!(map_type("const char *", &typedefs), Ok(CType::Text));
+        assert_eq!(map_type("char*", &typedefs), Ok(CType::Text));
+        assert_eq!(map_type("char * const", &typedefs), Ok(CType::Text));
+        assert!(map_type("float", &typedefs).unwrap_err().contains("32-bit"));
+        assert!(map_type("char **", &typedefs).unwrap_err().contains("pointer type"));
+        assert!(map_type("int *", &typedefs).unwrap_err().contains("pointer type"));
+        assert!(map_type("int [4]", &typedefs).unwrap_err().contains("array type"));
+        assert!(map_type("struct point", &typedefs).unwrap_err().contains("no Lagom C form"));
+        assert!(map_type("void", &typedefs).unwrap_err().contains("no Lagom C form"));
+    }
+
+    #[test]
+    fn map_type_follows_typedef_chains_and_stops_on_cycles_or_self_names() {
+        let mut typedefs = HashMap::new();
+        typedefs.insert("myint".to_string(), "long long".to_string());
+        typedefs.insert("alias".to_string(), "myint".to_string());
+        typedefs.insert("mytext".to_string(), "const char *".to_string());
+        assert_eq!(map_type("alias", &typedefs), Ok(CType::Number));
+        assert_eq!(map_type("mytext", &typedefs), Ok(CType::Text));
+        typedefs.insert("loop".to_string(), "loop".to_string());
+        assert!(map_type("loop", &typedefs).is_err());
+        typedefs.insert("ping".to_string(), "pong".to_string());
+        typedefs.insert("pong".to_string(), "ping".to_string());
+        assert!(map_type("ping", &typedefs).is_err());
+    }
+
+    #[test]
+    fn ctype_lagom_spellings() {
+        assert_eq!(CType::Number.lagom(), "a C number");
+        assert_eq!(CType::Decimal.lagom(), "a C decimal");
+        assert_eq!(CType::Text.lagom(), "a C string");
+    }
+
+    #[test]
+    fn param_name_sanitizes_into_lowercase_words() {
+        assert_eq!(param_name("count", 0), "count");
+        assert_eq!(param_name("MaxSize", 0), "maxsize");
+        assert_eq!(param_name("value_2", 0), "value_2");
+        assert_eq!(param_name("with space", 0), "with_space");
+        assert_eq!(param_name("2fast", 0), "argument_2fast");
+        assert_eq!(param_name("", 0), "argument_1");
+        assert_eq!(param_name("", 4), "argument_5");
+        assert_eq!(param_name("-", 2), "_");
+        assert_eq!(param_name("Ünicode", 0), "_nicode");
+    }
+
+    #[test]
+    fn valid_symbol_requires_lowercase_identifier_shape() {
+        assert!(valid_symbol("abs"));
+        assert!(valid_symbol("_x1"));
+        assert!(valid_symbol("sqlite3_open"));
+        assert!(!valid_symbol(""));
+        assert!(!valid_symbol("Abs"));
+        assert!(!valid_symbol("2x"));
+        assert!(!valid_symbol("a-b"));
+        assert!(!valid_symbol("a b"));
+    }
+
+    #[test]
+    fn text_kind_loc_file_read_json_fields_safely() {
+        let node = json!({"kind": "FunctionDecl", "name": "foo", "loc": {"file": "/tmp/a.h"}});
+        assert_eq!(text(&node, "name"), Some("foo"));
+        assert_eq!(text(&node, "missing"), None);
+        assert_eq!(kind(&node), "FunctionDecl");
+        assert_eq!(loc_file(&node), Some("/tmp/a.h"));
+        assert_eq!(kind(&json!({})), "");
+        assert_eq!(loc_file(&json!({})), None);
+    }
+
+    #[test]
+    fn collect_typedefs_walks_nested_nodes_and_prefers_desugared_type() {
+        let ast = json!({
+            "kind": "TranslationUnitDecl",
+            "inner": [
+                {"kind": "TypedefDecl", "name": "myint", "type": {"qualType": "long long"}},
+                {"kind": "TypedefDecl", "name": "mytext", "type": {"qualType": "char *", "desugaredQualType": "const char *"}},
+                {"kind": "NamespaceDecl", "inner": [
+                    {"kind": "TypedefDecl", "name": "nested", "type": {"qualType": "int"}}
+                ]}
+            ]
+        });
+        let mut map = HashMap::new();
+        collect_typedefs(&ast, &mut map);
+        assert_eq!(map.get("myint").map(String::as_str), Some("long long"));
+        assert_eq!(map.get("mytext").map(String::as_str), Some("const char *"));
+        assert_eq!(map.get("nested").map(String::as_str), Some("int"));
+    }
+
+    #[test]
+    fn bind_one_collects_supported_signatures_and_params() {
+        let node = json!({
+            "kind": "FunctionDecl",
+            "name": "add_twice",
+            "type": {"qualType": "long long (const char *, double)"},
+            "inner": [
+                {"kind": "ParmVarDecl", "name": "label", "type": {"qualType": "const char *"}},
+                {"kind": "ParmVarDecl", "type": {"qualType": "double", "desugaredQualType": "double"}},
+                {"kind": "OtherDecl"}
+            ]
+        });
+        let typedefs = HashMap::new();
+        let mut fns = Vec::new();
+        let mut skipped = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        bind_one(&node, "add_twice", &typedefs, &mut fns, &mut skipped, &mut seen);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(fns.len(), 1);
+        assert_eq!(fns[0].symbol, "add_twice");
+        assert_eq!(fns[0].ret, CType::Number);
+        assert_eq!(fns[0].params, vec![("label".to_string(), CType::Text), ("argument_2".to_string(), CType::Decimal)]);
+        // A repeated declaration is skipped silently.
+        bind_one(&node, "add_twice", &typedefs, &mut fns, &mut skipped, &mut seen);
+        assert_eq!(fns.len(), 1);
+        assert!(skipped.is_empty());
+    }
+
+    #[test]
+    fn bind_one_skips_void_bad_symbols_and_unmappable_signatures_with_reasons() {
+        let typedefs = HashMap::new();
+        let cases = [
+            ("BadName", json!({"kind":"FunctionDecl", "type":{"qualType":"int (int)"}}), "name is not a Lagom word"),
+            ("no_type", json!({"kind":"FunctionDecl"}), "no type information"),
+            ("fp", json!({"kind":"FunctionDecl", "type":{"qualType":"int (*(int))"}}), "function-pointer"),
+            ("no_paren", json!({"kind":"FunctionDecl", "type":{"qualType":"int"}}), "unrecognized signature"),
+            ("void_fn", json!({"kind":"FunctionDecl", "type":{"qualType":"void (int)"}}), "void return"),
+            ("float_fn", json!({"kind":"FunctionDecl", "type":{"qualType":"float (int)"}}), "32-bit"),
+            ("ptr_fn", json!({"kind":"FunctionDecl", "type":{"qualType":"int * (int)"}}), "pointer type"),
+            (
+                "bad_param",
+                json!({"kind":"FunctionDecl", "type":{"qualType":"int (float)"}, "inner":[{"kind":"ParmVarDecl", "type":{"qualType":"float"}}]}),
+                "32-bit",
+            ),
+        ];
+        for (name, node, why) in cases {
+            let mut fns = Vec::new();
+            let mut skipped = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            bind_one(&node, name, &typedefs, &mut fns, &mut skipped, &mut seen);
+            assert!(fns.is_empty(), "{name} should be skipped");
+            assert_eq!(skipped.len(), 1, "{name}: {skipped:?}");
+            assert_eq!(skipped[0].0, name);
+            assert!(skipped[0].1.contains(why), "{name}: {:?}", skipped[0].1);
+        }
+    }
+
+    #[test]
+    fn collect_functions_tracks_the_current_file_and_ignores_declarations_from_others() {
+        let ast = json!({
+            "kind": "TranslationUnitDecl",
+            "inner": [
+                {"kind": "FunctionDecl", "name": "other_one", "loc": {"file": "/tmp/other.h"}, "type": {"qualType": "int (int)"}},
+                {"kind": "FunctionDecl", "name": "target_one", "loc": {"file": "/tmp/target.h"}, "type": {"qualType": "int (int)"}, "inner": [{"kind":"ParmVarDecl", "name":"x", "type":{"qualType":"int"}}]},
+                {"kind": "FunctionDecl", "name": "target_two", "type": {"qualType": "double ()"}}
+            ]
+        });
+        let typedefs = HashMap::new();
+        let mut current = None;
+        let mut fns = Vec::new();
+        let mut skipped = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        collect_functions(&ast, "/tmp/target.h", &typedefs, &mut current, &mut fns, &mut skipped, &mut seen);
+        assert_eq!(current.as_deref(), Some("/tmp/target.h"));
+        let names: Vec<&str> = fns.iter().map(|f| f.symbol.as_str()).collect();
+        assert_eq!(names, vec!["target_one", "target_two"]);
+        assert_eq!(fns[1].params.len(), 0);
+    }
+
+    #[test]
+    fn render_emits_lagom_declarations_with_library_and_header_name() {
+        let fns = vec![
+            CFn { symbol: "c_abs".into(), params: vec![("n".into(), CType::Number)], ret: CType::Number },
+            CFn { symbol: "c_name".into(), params: vec![], ret: CType::Text },
+        ];
+        let out = render(Path::new("/tmp/libc.h"), "libc", &fns);
+        assert!(out.starts_with("# Generated by `lagom bind` from libc.h"), "{out}");
+        assert!(out.contains("from the C library \"libc\"\n"), "{out}");
+        assert!(out.contains("    function c_abs\n        is called \"c_abs\"\n        takes a C number called n\n        returns a C number\n"), "{out}");
+        assert!(out.contains("    function c_name\n        is called \"c_name\"\n        returns a C string\n"), "{out}");
+        let out = render(Path::new("/tmp/libc.h"), "libc", &[]);
+        assert!(!out.contains("function c_abs"));
+    }
+
+    #[test]
+    fn cmd_bind_argument_errors_are_clean() {
+        assert!(cmd_bind(&["--help".to_string()]).is_ok());
+        assert!(cmd_bind(&["-h".to_string()]).is_ok());
+        match cmd_bind(&["--library".to_string()]) {
+            Err(CliError::Message(m)) => assert!(m.contains("needs a value"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        match cmd_bind(&["-o".to_string()]) {
+            Err(CliError::Message(m)) => assert!(m.contains("needs a value"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        match cmd_bind(&["--unknown".to_string()]) {
+            Err(CliError::Message(m)) => assert!(m.contains("unknown bind flag"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        match cmd_bind(&["a.h".to_string(), "b.h".to_string()]) {
+            Err(CliError::Message(m)) => assert!(m.contains("takes one header"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        match cmd_bind(&["definitely_missing_header_12345.h".to_string()]) {
+            Err(CliError::Message(m)) => assert!(m.contains("no such header"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        match cmd_bind(&[]) {
+            Err(CliError::Message(m)) => assert!(m.contains("needs a C header"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    }
 }

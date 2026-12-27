@@ -1,5 +1,5 @@
-// Loads the real compiler wasm (web/pkg) into Node for tests. The check/run
-// JSON returned here is the same JSON the browser worker receives.
+// Loads the real compiler wasm (web/pkg) into Node for tests.
+// The check/run JSON returned here is the same JSON the browser worker receives.
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";

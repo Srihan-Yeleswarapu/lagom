@@ -1,25 +1,18 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The M2 validation gate (docs/10-roadmap.md): "a small HTTP client+server
-//! project passes validation". `validation/http_server.lagom` and
-//! `validation/http_client.lagom` run as real processes and runs, and every
-//! backend pairing must complete the same HTTP/1.1 exchange:
+//! The M2 validation gate (docs/10-roadmap.md): "a small HTTP client+server project passes validation".
+//! `validation/http_server.lagom` and `validation/http_client.lagom` run as real processes and runs, and every backend pairing must complete the same HTTP/1.1 exchange:
 //!
 //! - native server with native client,
 //! - native server with interpreted client,
 //! - interpreted server with native client,
 //! - interpreted server with interpreted client.
 //!
-//! The interpreter and the native runtime keep separate net registries with
-//! mirrored shapes and messages (`lagom_interp::net_op` ↔
-//! `lagom_rt::rt_net_op`); these pairings assert the observable contract at
-//! both ends.
+//! The interpreter and the native runtime keep separate net registries with mirrored shapes and messages (`lagom_interp::net_op` ↔ `lagom_rt::rt_net_op`); these pairings assert the observable contract at both ends.
 //!
-//! Coordination: the server serves exactly two connections, so two client
-//! runs close its serve loop. A client that runs before the server binds
-//! reports the honest connect failure and the harness retries it (bounded)
-//! — readiness races are absorbed there, never by the programs.
+//! Coordination: the server serves exactly two connections, so two client runs close its serve loop.
+//! A client that runs before the server binds reports the connect failure and the harness retries it (bounded), so readiness races are absorbed there, never by the programs.
 
 use std::io::BufRead;
 use std::process::{Command, Stdio};
@@ -38,8 +31,8 @@ fn read_case(name: &str) -> String {
     std::fs::read_to_string(dir.join(format!("{name}.lagom"))).expect("validation source")
 }
 
-/// Build a native executable from Lagom source (the differential suite's
-/// path). Returns the executable path.
+/// Build a native executable from Lagom source (the differential suite's path).
+/// Returns the executable path.
 fn build_native_named(name: &str, src: &str, dev: bool) -> std::path::PathBuf {
     let suffix = if cfg!(windows) { ".exe" } else { "" };
     let n = SEQ.fetch_add(1, Ordering::SeqCst);
@@ -71,8 +64,8 @@ fn run_native_client(exe: &std::path::Path) -> String {
     )
 }
 
-/// The interpreted client run, in-process — the same backend
-/// `lagom run --trace` drives. Returns the program's output lines.
+/// The interpreted client run, in-process: the same backend `lagom run --trace` drives.
+/// Returns the program's output lines.
 fn run_interp_client(src: &str) -> Vec<String> {
     let (host, outcome) = lagom_driver::run_interpreted(src, Vec::new(), None);
     assert!(
@@ -102,16 +95,16 @@ fn assert_response(client_lines: &[String]) {
 
 const SUCCESS_MARK: &str = "served 2 connections";
 
-/// One pairing. `port_patch` rewrites the validation sources' port so
-/// parallel tests never bind the same one.
+/// One pairing.
+/// `port_patch` rewrites the validation sources' port so parallel tests never bind the same one.
 fn pairing(server_native: bool, client_native: bool, port: u16) {
     let port = port.to_string();
     let server_src = read_case("http_server").replace("8093", &port);
     let client_src = read_case("http_client").replace("8093", &port);
 
-    // The server side. Native: a child process (compile → link → bind →
-    // accept). Interpreted: a thread owns the interpreter; the run's output
-    // and outcome land on a channel when it completes.
+    // The server side.
+    // Native: a child process (compile → link → bind → accept).
+    // Interpreted: a thread owns the interpreter; the run's output and outcome land on a channel when it completes.
     enum ServerSide {
         Native(std::process::Child),
         Interpreted(mpsc::Receiver<(Vec<String>, lagom_interp::RunOutcome)>),

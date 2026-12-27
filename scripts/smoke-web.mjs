@@ -1,5 +1,4 @@
-// Smoke test for the browser build: loads web/pkg/lagom_web_bg.wasm in Node and
-// runs real Lagom programs through the exported check/run API.
+// Smoke test for the browser build: loads web/pkg/lagom_web_bg.wasm in Node and runs real Lagom programs through the exported check/run API.
 // Usage: node scripts/smoke-web.mjs   (after scripts/build-web.sh)
 import { readFileSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

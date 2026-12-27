@@ -1,8 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom audit` (20.1/28.4): advisory matching over project dependencies and
-//! the pin check for git sources.
+//! `lagom audit` (20.1/28.4): advisory matching over project dependencies and the pin check for git sources.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -174,8 +173,7 @@ fn undeclared_unsafe_in_a_dependency_fails() {
     assert!(text.contains("contains unsafe = true"), "{text}");
 }
 
-/// A registry pack is a real dependency too: its sources are scanned for
-/// undeclared `unsafe`, not skipped because it is not a path dependency.
+/// A registry pack is a real dependency too: its sources are scanned for undeclared `unsafe`, not skipped because it is not a path dependency.
 #[test]
 fn undeclared_unsafe_in_a_registry_pack_fails() {
     let dir = project("registryunsafe");

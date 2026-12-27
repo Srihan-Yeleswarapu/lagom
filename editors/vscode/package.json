@@ -3,7 +3,7 @@
   "displayName": "Lagom",
   "description": "Syntax highlighting, snippets, and the compiler's teaching diagnostics for the Lagom language (word-based syntax, statically typed).",
   "version": "0.2.0",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "private": true,
   "publisher": "lagom-lang",
   "engines": {

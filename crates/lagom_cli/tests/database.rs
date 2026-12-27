@@ -1,13 +1,10 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The M4 database feasibility spike: `validation/database.lagom` loads a
-//! tab-separated store, applies a script, and writes the store back. The
-//! test runs it through both backends and checks the persisted bytes.
+//! The M4 database feasibility spike: `validation/database.lagom` loads a tab-separated store, applies a script, and writes the store back.
+//! The test runs it through both backends and checks the persisted bytes.
 //!
-//! This also pins map iteration: before the `MapEntryAt` instruction,
-//! `for each` over a map read the loop counter as a key and produced
-//! `nothing`, so the list command crashed on its pair destructure.
+//! This also pins map iteration: before the `MapEntryAt` instruction, `for each` over a map read the loop counter as a key and produced `nothing`, so the list command crashed on its pair destructure.
 
 use std::fs;
 use std::path::PathBuf;

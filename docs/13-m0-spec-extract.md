@@ -1,6 +1,6 @@
 # Phase 13 — M0 Normative Extract (spec → compiler)
 
-*Status: complete. This is the bridge document between the frozen architecture (docs 00–12) and the Rust implementation. It states exactly what M0 implements, derived from [§7.15 of 00](00-architecture.md#715-formal-grammar-sketch) and [§33.1](00-architecture.md#331-m0--the-language-exists-and-is-real-the-gate-to-everything-else), and it records the four small spec gaps found while extracting, with their smallest resolutions (per the critical rule: no silent redesign).*
+Status: complete. This is the bridge document between the frozen architecture (docs 00–12) and the Rust implementation. It states exactly what M0 implements, derived from [§7.15 of 00](00-architecture.md#715-formal-grammar-sketch) and [§33.1](00-architecture.md#331-m0--the-language-exists-and-is-real-the-gate-to-everything-else), and it records the four small spec gaps found while extracting, with their smallest resolutions (per the critical rule: no silent redesign).
 
 ## 1. M0 statement grammar (from the frozen §7.15, M0 subset)
 
@@ -71,25 +71,25 @@ structlit   = "a" usertype { "with" name additive } ;   (* `a player with name "
 | S-4 | `and`/`or` short-circuit and are strictly `boolean`-typed (the open question in doc 03 is resolved for M0 as proposed: strictly boolean) | doc 03 open q |
 | S-5 | Equality: structural for values, recursive through containers; no classes at M0 so identity case is deferred | D-30 |
 | S-6 | `can fail` calls must be handled: `attempt … if it fails then … otherwise …` (binds `problem`/`result`), `attempt … as name …`, or `attempt … and pass the problem on` (statement-only). Unhandled `can fail` call = compile error | 13.1 |
-| S-7 | Text↔number: `number from text` / `decimal from text` (`can fail`), `text from number`; `random from 1 to N` (kernel `random` module, `can fail` only in that its args must be sane — actually pure student API returning number) — both in the implicit `standard`/`math`/`random` modules | D-39, 33.1 |
+| S-7 | Text↔number: `number from text` / `decimal from text` (`can fail`), `text from number`; `random from 1 to N` (kernel `random` module; `can fail` only in that its args must be sane, and actually a pure student API returning a number), both in the implicit `standard`/`math`/`random` modules | D-39, 33.1 |
 | S-8 | Value semantics: list/map/struct assignment copies (lists/maps copy-on-write internally; observable behavior = copy) | 9.2 |
 | S-9 | `say` prints numbers without decimal point (integral), decimals shortest-roundtrip, text raw, boolean `true`/`false`, lists `[a, b, c]`, maps `{k: v}`, struct fields; interpolation `{expr}` formats identically | 7.7, 8.2, D-34 printing |
 | S-10 | Failure value at student level is a `text` message. Unhandled failure at runtime: print the LOM failure report (dev builds) and exit non-zero | 13.1, D-32 |
 | S-11 | Modules: one file = one module; `use math for square root, floor` imports names into scope; the implicit `standard` module is always in scope | 7.13, 19.1 |
-| S-12 | Tests: `test "name" …` blocks + `check that <comparison>` — run by `lagom test` on the interpreter; failing check = failed test | 5.1, 26.3 |
+| S-12 | Tests: `test "name" …` blocks + `check that <comparison>`, run by `lagom test` on the interpreter; failing check = failed test | 5.1, 26.3 |
 | S-13 | Options at M0: `first of list` returns `T?`; `say` prints value or `nothing` (D-34); `is nothing`/`is something` comparisons legal; full pattern forms are M1 | 7.6, 8.5, 5.1 |
-| S-14 | Greedy resolution applies the 7.0.3 rule to *callees and reads* (implementation clarification): a multi-word callee splits at a known-function prefix (`say square root of 16` → `say(square root(16))`); a non-function callee with exactly one prepositional argument is a *read* (`name of p` = field read, `things at 2` = index read) — flowing reads and calls are one grammar, resolved by what is in scope. | 7.0.3, 7.9, 7.11 |
+| S-14 | Greedy resolution applies the 7.0.3 rule to callees and reads (implementation clarification): a multi-word callee splits at a known-function prefix (`say square root of 16` → `say(square root(16))`); a non-function callee with exactly one prepositional argument is a read (`name of p` = field read, `things at 2` = index read); flowing reads and calls are one grammar, resolved by what is in scope. | 7.0.3, 7.9, 7.11 |
 
 ## 4. Spec gaps found during extraction (documented, smallest resolutions)
 
-Per the critical rule, these are the *only* places where implementation extraction hit text that did not fully determine behavior. Each is recorded here and in `docs/14-m0-contradictions.md`; none required changing the frozen grammar.
+Per the critical rule, these are the only places where implementation extraction hit text that did not fully determine behavior. Each is recorded here and in `docs/14-m0-contradictions.md`; none required changing the frozen grammar.
 
 | # | Gap | Smallest resolution | Affects |
 |---|---|---|---|
 | G-1 | §7.15 `foreach = "for each" pattern "in" expr` allows tuple/struct patterns, but M0 has no destructuring; the grammar's `pattern` also covers `match` (M1). The `repeat for each word, position in words` index variant (7.5) needs a concrete M0 form. | M0 implements `pattern` = single name (plain) and the two-name index form `repeat for each word, position in words` as its own statement production. Full patterns arrive with `match` (M1). | lexer/parser/sema |
 | G-2 | `say` of a `decimal` format is explicitly deferred ("exact fractional-text formatting … spec at M1", doc 03). The calculator project needs a number now. | M0 formats decimals shortest-roundtrip (Rust `{}` for f64); integral values print without the `.0` only for `number`; a decimal integral value prints as written by shortest-roundtrip (e.g. `2.5`, `5` is `number` so prints `5`). Documented as provisional until doc 03 freezes. | runtime/format |
-| G-3 | The grammar's `count = number "times" ["using" name]` reads a literal `number` token; `repeat n times using i` (count from a variable) is not derivable, yet the guessing-game stress program uses a variable round count. | The literal is what is normative at M0; variable counts are expressible with `repeat while` + a mutable counter (spec-faithful). The implementation *also* accepts a comparison-level head (`repeat n times using i`) behind an error message pointing at the `while` form — no silent grammar extension, the frozen grammar remains the parse. Wait — that is a silent extension. **Resolution: implement the frozen form only.** Variable counts use `repeat while`. | parser |
-| G-4 | `check that <comparison>` — the comparison must be boolean-typed; the failing check's runtime message needs a rendered form of the operands. | Render `check that` failures as `check failed: <rendered comparison> (left = …, right = …)` with source span. | tests runtime |
+| G-3 | The grammar's `count = number "times" ["using" name]` reads a literal `number` token; `repeat n times using i` (count from a variable) is not derivable, yet the guessing-game stress program uses a variable round count. | The literal is what is normative at M0; variable counts are expressible with `repeat while` + a mutable counter (spec-faithful). The implementation also accepts a comparison-level head (`repeat n times using i`) behind an error message pointing at the `while` form. But that is a silent extension. Resolution: implement the frozen form only. Variable counts use `repeat while`. | parser |
+| G-4 | `check that <comparison>`: the comparison must be boolean-typed; the failing check's runtime message needs a rendered form of the operands. | Render `check that` failures as `check failed: <rendered comparison> (left = …, right = …)` with source span. | tests runtime |
 
 ## 5. Crate map (from doc 08 §9, M0 subset)
 
@@ -98,7 +98,7 @@ Per the critical rule, these are the *only* places where implementation extracti
 | `lagom_diagnostics` | Span, Diagnostic, codes, student/normal/expert rendering | 21.4, 26.2 |
 | `lagom_lexer` | UTF-8 scan, indentation scanner, continuation rule, phrase-tokens | 7.0, 7.15 |
 | `lagom_ast` | Arena AST, lossless trivia, spans on every node | 21.1 |
-| `lagom_parser` | Recursive descent, one bounded backtrack (`takes` filler — M1), error recovery | 21.1 |
+| `lagom_parser` | Recursive descent, one bounded backtrack (`takes` filler, M1), error recovery | 21.1 |
 | `lagom_sema` | Greedy multi-word names (7.0.3), local type inference (D-11), capability check, handling check | 8.1, 13.1 |
 | `lagom_hir` | Desugaring: clauses→sigs, interpolation→format, word ops→ops; spans retained (HIR span contract, doc 08 §2) | 22.1 |
 | `lagom_mir` | Typed, straight-line-with-branches form; drop elaboration | 22.2 |
@@ -112,4 +112,4 @@ Per the critical rule, these are the *only* places where implementation extracti
 
 ## 6. M0 validation set
 
-The four validation programs (33.1) live in `validation/`: calculator, guessing game, quiz, text adventure — each must `lagom run` and each is exercised by the integration tests. The LOM acceptance test seeds a failure in the guessing game and asserts the report names the failing value's origin.
+The four validation programs (33.1) live in `validation/`: calculator, guessing game, quiz, text adventure. Each must `lagom run`, and each is exercised by the integration tests. The LOM acceptance test seeds a failure in the guessing game and asserts the report names the failing value's origin.

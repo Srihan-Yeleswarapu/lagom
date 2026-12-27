@@ -1,10 +1,8 @@
-// The one CodeMirror entry point. esbuild bundles this file into
-// web/vendor/editor.bundle.js, so the site needs no CDN or node_modules at
-// runtime.
+// The one CodeMirror entry point. esbuild bundles this file into web/vendor/editor.bundle.js, so the site needs no CDN or node_modules at runtime.
 //
-// The editor knows nothing about Lagom's compiler. It takes plain
-// { from, to, severity, message } ranges as UTF-16 offsets. The diagnostics
-// adapter in diagnostics.js produces those ranges.
+// The editor knows nothing about Lagom's compiler.
+// It takes plain { from, to, severity, message } ranges as UTF-16 offsets.
+// The diagnostics adapter in diagnostics.js produces those ranges.
 import { Annotation, EditorState } from "@codemirror/state";
 import {
   EditorView,
@@ -19,8 +17,7 @@ import { lintGutter, setDiagnostics } from "@codemirror/lint";
 import { tags } from "@lezer/highlight";
 import { lagomLanguage } from "./lagom-language.js";
 
-// Marks edits made by the page itself (setText), so they do not count as the
-// learner typing. onChange is not called for them.
+// Marks edits made by the page itself (setText), so they do not count as the learner typing. onChange is not called for them.
 const external = Annotation.define();
 
 const highlightStyle = HighlightStyle.define([
@@ -43,8 +40,7 @@ const highlightStyle = HighlightStyle.define([
 //   onChange    called with the new text after each edit
 //   onRun       called on Mod-Enter (Ctrl+Enter, or Cmd+Enter on a Mac)
 //
-// Tab moves focus out of the editor rather than inserting a tab, so keyboard
-// users are never trapped.
+// Tab moves focus out of the editor rather than inserting a tab, so keyboard users are never trapped.
 export function createEditor({ parent, doc, editable, label, onChange, onRun }) {
   const runKeymap = keymap.of([
     {
@@ -87,8 +83,8 @@ export function createEditor({ parent, doc, editable, label, onChange, onRun }) 
 
   return {
     getText: () => view.state.doc.toString(),
-    // Replace the whole text. Does not call onChange, so programmatic resets
-    // do not count as edits.
+    // Replace the whole text.
+    // Does not call onChange, so programmatic resets do not count as edits.
     setText(text) {
       view.dispatch({
         changes: { from: 0, to: view.state.doc.length, insert: text },

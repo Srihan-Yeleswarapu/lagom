@@ -1,14 +1,10 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom fuzz` (26.3): feed generated stdin to a program and report the first
-//! case that fails or hangs, with a deterministic seed and a one-case replay.
+//! `lagom fuzz` (26.3): feed generated stdin to a program and report the first case that fails or hangs, with a deterministic seed and a one-case replay.
 //!
-//! Each case runs in its own `lagom run --trace` process so a hang can be
-//! killed; the parent never blocks inside an infinite loop. Inputs are drawn
-//! from a fixed corpus plus random text, and every case's input depends only
-//! on `(seed, case index, max-lines)`, so `--only <n>` with the same flags
-//! reproduces a reported case exactly.
+//! Each case runs in its own `lagom run --trace` process so a hang can be killed; the parent never blocks inside an infinite loop.
+//! Inputs are drawn from a fixed corpus plus random text, and every case's input depends only on `(seed, case index, max-lines)`, so `--only <n>` with the same flags reproduces a reported case exactly.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -22,8 +18,7 @@ const DEFAULT_RUNS: u64 = 100;
 const DEFAULT_TIMEOUT_MS: u64 = 1_000;
 const DEFAULT_MAX_LINES: usize = 6;
 
-/// The fixed edge-value corpus: numbers at the boundaries, empty and blank
-/// lines, text, punctuation, and a numeric-looking decimal.
+/// The fixed edge-value corpus: numbers at the boundaries, empty and blank lines, text, punctuation, and a numeric-looking decimal.
 const TOKENS: &[&str] = &[
     "0",
     "1",
@@ -109,8 +104,8 @@ struct CaseResult {
     elapsed: Duration,
 }
 
-/// Run one generated case in a child `lagom run --trace`, killing it after
-/// `timeout`. Its stdout is discarded: fuzzing cares about failure, not output.
+/// Run one generated case in a child `lagom run --trace`, killing it after `timeout`.
+/// Its stdout is discarded: fuzzing cares about failure, not output.
 fn run_case(exe: &Path, path: &Path, lines: &[String], timeout: Duration) -> std::io::Result<CaseResult> {
     let mut child = Command::new(exe)
         .args(["run", "--trace"])
@@ -125,9 +120,8 @@ fn run_case(exe: &Path, path: &Path, lines: &[String], timeout: Duration) -> std
             let _ = writeln!(stdin, "{line}");
         }
     }
-    // Drain stderr while the child runs. Reading only after exit can fill
-    // the pipe on a large failure report and turn a completed run into a
-    // false timeout.
+    // Drain stderr while the child runs.
+    // Reading only after exit can fill the pipe on a large failure report and turn a completed run into a false timeout.
     let mut stderr_pipe = child
         .stderr
         .take()
@@ -163,8 +157,8 @@ fn run_case(exe: &Path, path: &Path, lines: &[String], timeout: Duration) -> std
     }
 }
 
-/// Quote a path for the replay command so spaces and quotes survive a
-/// copy into a shell. Safe paths stay bare for readability.
+/// Quote a path for the replay command so spaces and quotes survive a copy into a shell.
+/// Safe paths stay bare for readability.
 fn shell_quote(path: &Path) -> String {
     let text = path.display().to_string();
     if !text.is_empty()
@@ -333,4 +327,172 @@ pub fn cmd_fuzz(rest: &[String]) -> CliResult {
         if (if only.is_some() { 1 } else { runs }) == 1 { "" } else { "s" }
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_program(tag: &str, src: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "lagom_fuzz_cov_{tag}_{}_{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("prog.lagom");
+        std::fs::write(&p, src).unwrap();
+        p
+    }
+
+    #[test]
+    fn rng_zero_seed_gets_a_nonzero_state_and_is_deterministic() {
+        let a = Rng::new(0).0;
+        assert_ne!(a, 0);
+        assert_eq!(a, 0x9E37_79B9_7F4A_7C15);
+        let mut first = Rng::new(42);
+        let mut second = Rng::new(42);
+        for _ in 0..20 {
+            assert_eq!(first.next(), second.next());
+        }
+        let mut other = Rng::new(43);
+        let mut base = Rng::new(42);
+        assert_ne!(base.next(), other.next());
+    }
+
+    #[test]
+    fn rng_below_stays_in_range_with_a_single_value_range() {
+        let mut rng = Rng::new(123);
+        assert_eq!(rng.below(0), 0);
+        for _ in 0..100 {
+            assert_eq!(rng.below(1), 0);
+        }
+        for _ in 0..200 {
+            let v = rng.below(7);
+            assert!(v < 7, "{v} out of range");
+        }
+    }
+
+    #[test]
+    fn input_for_is_deterministic_and_case_seed_dependent() {
+        assert_eq!(input_for(7, 3, 6), input_for(7, 3, 6));
+        let a = input_for(7, 0, 6);
+        let b = input_for(7, 1, 6);
+        let c = input_for(8, 0, 6);
+        assert!(a != b || input_for(7, 2, 6) != input_for(7, 0, 6));
+        assert!(a != c || input_for(8, 1, 6) != input_for(7, 1, 6));
+    }
+
+    #[test]
+    fn input_for_respects_max_lines() {
+        for case in 0..20 {
+            let lines = input_for(11, case, 0);
+            assert_eq!(lines.len(), 0, "max_lines 0 yields an empty input");
+            let lines = input_for(11, case, 3);
+            assert!(lines.len() <= 3, "case {case}: {lines:?}");
+        }
+    }
+
+    #[test]
+    fn input_for_draws_from_the_corpus_and_random_text() {
+        let mut saw_corpus = false;
+        let mut saw_multi = false;
+        for case in 0..80 {
+            for line in input_for(99, case, 6) {
+                if TOKENS.contains(&line.as_str()) {
+                    saw_corpus = true;
+                }
+                if line.contains(' ') {
+                    saw_multi = true;
+                }
+            }
+        }
+        assert!(saw_corpus, "the corpus should be sampled");
+        assert!(saw_multi, "multi-word lines should be generated");
+    }
+
+    #[test]
+    fn random_text_is_deterministic_and_bounded() {
+        let mut rng = Rng::new(5);
+        let mut other = Rng::new(5);
+        for _ in 0..30 {
+            let text = random_text(&mut rng);
+            assert_eq!(text, random_text(&mut other));
+            assert!(!text.is_empty() && text.len() <= 16, "{text:?}");
+            assert!(
+                text.chars().all(|c| c.is_ascii_alphanumeric() || " _-+*/.,!?\"'".contains(c)),
+                "unexpected char in {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_quote_leaves_safe_paths_bare_and_quotes_the_rest() {
+        assert_eq!(shell_quote(Path::new("prog.lagom")), "prog.lagom");
+        assert_eq!(shell_quote(Path::new("/tmp/a-b/c_d.lagom")), "/tmp/a-b/c_d.lagom");
+        assert_eq!(shell_quote(Path::new("my prog.lagom")), "'my prog.lagom'");
+        assert_eq!(shell_quote(Path::new("it's.lagom")), "'it'\\''s.lagom'");
+        assert_eq!(shell_quote(Path::new("")), "''");
+        assert_eq!(shell_quote(Path::new("a;rm")), "'a;rm'");
+    }
+
+    #[test]
+    fn flag_value_reads_or_reports_the_missing_argument() {
+        let args: Vec<String> = ["--seed", "9"].iter().map(|s| s.to_string()).collect();
+        let mut i = 0;
+        assert_eq!(flag_value(&args, &mut i, "--seed").unwrap(), "9");
+        assert_eq!(i, 1);
+        let mut i = 0;
+        match flag_value(&[], &mut i, "--runs") {
+            Err(CliError::Message(m)) => assert!(m.contains("`--runs` needs a value"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn cmd_fuzz_help_and_argument_errors_are_clean() {
+        assert!(cmd_fuzz(&["--help".to_string()]).is_ok());
+        assert!(cmd_fuzz(&["-h".to_string()]).is_ok());
+        match cmd_fuzz(&["--bogus".to_string()]) {
+            Err(CliError::Message(m)) => assert!(m.contains("unknown fuzz flag"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        for flag in ["--seed", "--runs", "--only", "--timeout-ms", "--max-lines"] {
+            match cmd_fuzz(&[flag.to_string()]) {
+                Err(CliError::Message(m)) => assert!(m.contains("needs a value"), "{flag}: {m}"),
+                other => panic!("{flag}: {other:?}"),
+            }
+            match cmd_fuzz(&[flag.to_string(), "nope".to_string()]) {
+                Err(CliError::Message(m)) => assert!(m.contains("whole number") || m.contains("case number"), "{flag}: {m}"),
+                other => panic!("{flag}: {other:?}"),
+            }
+        }
+        match cmd_fuzz(&["--runs".to_string(), "0".to_string()]) {
+            Err(CliError::Message(m)) => assert!(m.contains("--runs 0"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        match cmd_fuzz(&["missing.lagom".to_string()]) {
+            Err(CliError::Message(m)) => assert!(m.contains("no such file"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn cmd_fuzz_rejects_broken_programs_before_running_cases() {
+        let p = temp_program("broken", "say missing name\n");
+        let path = p.to_str().unwrap().to_string();
+        match cmd_fuzz(&[path, "--runs".to_string(), "1".to_string()]) {
+            Err(CliError::Compile(text)) => assert!(text.contains("I do not know"), "{text}"),
+            other => panic!("expected a rendered compile error, got {other:?}"),
+        }
+        match cmd_fuzz(&["a.lagom".to_string(), "b.lagom".to_string()]) {
+            Err(CliError::Message(m)) => assert!(m.contains("takes one file"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
 }

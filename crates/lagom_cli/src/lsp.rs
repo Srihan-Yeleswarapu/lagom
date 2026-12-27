@@ -1,28 +1,16 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom lsp` — the language server for editors (00 §26.4, doc 09 §4, M2).
+//! `lagom lsp`: the language server for editors (00 §26.4, doc 09 §4, M2).
 //!
-//! A stdio JSON-RPC process speaking the LSP subset the teaching story
-//! needs: full-text sync → `publishDiagnostics` (the compiler's teaching
-//! diagnostics, unaltered, plus the fix line editors can show in the
-//! tooltip), `hover` (the inferred type of the name under the cursor,
-//! straight from sema's span-keyed side table), and `definition`
-//! (7.0.3's headline case: a multi-word run jumps to its `make`/`takes`
-//! binding through the `resolved_uses` side table, with a call→callee
-//! fallback for call sites).
+//! A stdio JSON-RPC process that speaks the LSP subset the teaching story needs: full-text sync → `publishDiagnostics` (the compiler's teaching diagnostics, unaltered, plus the fix line editors can show in the tooltip), `hover` (the inferred type of the name under the cursor, straight from sema's span-keyed side table), and `definition` (7.0.3's headline case: a multi-word run jumps to its `make`/`takes` binding through the `resolved_uses` side table, with a call→callee fallback for call sites).
 //!
-//! Positions: LSP speaks 0-based lines and UTF-16 columns; the compiler
-//! maps spans as 1-based lines and character columns (`SourceFile::
-//! line_col`). Both conversions live here, at the protocol edge — nothing
-//! else in the workspace learns LSP units. On the BMP (what a student is
-//! in practice typing) the two agree; the conversions handle astral-plane
-//! text correctly anyway.
+//! Positions: LSP uses 0-based lines and UTF-16 columns; the compiler maps spans as 1-based lines and character columns (`SourceFile::line_col`).
+//! Both conversions live here, at the protocol edge, so nothing else in the workspace has to know LSP units.
+//! They agree on the BMP (what a student types in practice); the conversions handle astral-plane text correctly anyway.
 //!
-//! Errors: one unparseable message is logged to stderr and the loop
-//! continues — an editor session must not die on a bad write. An unknown
-//! request is answered with the -32601 method-not-found error, never
-//! silence (silence hangs the editor waiting for its reply).
+//! Errors: one unparseable message is logged to stderr and the loop continues, because an editor session must not die on a bad write.
+//! An unknown request gets the -32601 method-not-found error instead of silence (silence hangs the editor waiting for its reply).
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
@@ -30,7 +18,7 @@ use std::io::{BufRead, Write};
 use lagom_diagnostics::{Diagnostic, Severity, Span};
 use serde_json::{json, Value};
 
-/// The checked program of a clean document — the hover/definition data.
+/// The checked program of a clean document: the hover/definition data.
 type Checked = lagom_sema::CheckedProgram;
 
 pub fn cmd_lsp(_rest: &[String]) -> super::args::CliResult {
@@ -81,10 +69,9 @@ pub fn run() -> super::args::CliResult {
                 }
             }
             "textDocument/didChange" => {
-                // Incremental sync (change: 2): the changes apply in order —
-                // a range edit replaces its span, a range-less change is a
-                // full-document replace. One reanalysis at the end of the
-                // batch, never per keystroke.
+                // Incremental sync (change: 2): the changes apply in order.
+                // A range edit replaces its span and a range-less change is a full-document replace.
+                // One reanalysis at the end of the batch, not per keystroke.
                 let uri = params
                     .get("textDocument")
                     .and_then(|d| d.get("uri"))
@@ -121,8 +108,8 @@ pub fn run() -> super::args::CliResult {
                 let result = server.with_position_and_new_name(&params, |server, uri, src, position, new_name| {
                     server.rename(uri, src, &position, &new_name)
                 });
-                // A rename the server cannot stand behind answers an error,
-                // never silence — silence reads as a hang in the editor.
+                // A rename the server cannot stand behind answers an error.
+                // Silence would read as a hang in the editor.
                 match result {
                     Some(Ok(changes)) => respond(id, Some(changes), None),
                     Some(Err(reason)) => respond(
@@ -148,8 +135,7 @@ pub fn run() -> super::args::CliResult {
                 respond(id, Some(result.unwrap_or(Value::Null)), None);
             }
             other => {
-                // Unknown *requests* must be answered; unknown notifications
-                // drop silently.
+                // Unknown requests must be answered; unknown notifications drop silently.
                 if id.is_some() {
                     respond(
                         id,
@@ -166,9 +152,7 @@ pub fn run() -> super::args::CliResult {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
 // Server state
-// ---------------------------------------------------------------------------
 
 struct Server {
     /// uri → source text of every open document.
@@ -190,10 +174,8 @@ impl Server {
         self.refresh(uri);
     }
 
-    /// Apply a didChange batch: every content change in order, then one
-    /// reanalysis. A ranged edit splices its replacement into the byte
-    /// span the range points at; a range-less edit replaces the whole
-    /// document (both are legal in incremental mode).
+    /// Apply a didChange batch: every content change in order, then one reanalysis.
+    /// A ranged edit splices its replacement into the byte span the range points at; a range-less edit replaces the whole document (both are legal in incremental mode).
     fn apply_changes(&mut self, uri: &str, changes: &[Value]) {
         let mut text = self
             .docs
@@ -256,16 +238,13 @@ impl Server {
         Some(f(self, uri, src, position))
     }
 
-    /// Rename additionally carries `newName`, validated by the server —
-    /// the honest bar: whatever lands must re-parse as the same kind of
-    /// name run (words separated by single spaces, no punctuation).
+    /// Rename also carries `newName`, validated by the server: whatever lands must re-parse as the same kind of name run (words separated by single spaces, no punctuation).
     fn with_position_and_new_name<R>(
         &self,
         params: &Value,
         f: impl FnOnce(&Self, &str, &str, Position, &str) -> R,
     ) -> Option<R> {
-        // `newName` is looked up before the closure so the inner one stays
-        // an honest R-returning callback.
+        // `newName` is looked up before the closure so the closure keeps returning `R` directly.
         let new_name = params.get("newName").and_then(Value::as_str)?;
         self.with_position(params, |server, uri, src, position| {
             f(server, uri, src, position, new_name)
@@ -277,9 +256,7 @@ impl Server {
             return Value::Null; // hover on a broken program has no types to show
         };
         let offset = offset_at(src, position);
-        // The narrowest typed span containing the offset is the token the
-        // student is pointing at; an outer span would describe the whole
-        // expression the name sits inside.
+        // The narrowest typed span containing the offset is the token the student is pointing at; an outer span would describe the whole expression the name sits inside.
         let mut best: Option<(Span, &lagom_sema::Type)> = None;
         for (span, ty) in &checked.node_types {
             if span.start <= offset && offset < span.end {
@@ -295,8 +272,7 @@ impl Server {
         match best {
             None => Value::Null,
             Some((span, ty)) => {
-                // The name run's span may include the separator space after
-                // it; the hover reads better on the trimmed form.
+                // The name run's span may include the separator space after it; the hover reads better on the trimmed form.
                 let label = safe_slice(src, span.start, span.end).trim().to_string();
                 json!({
                     "contents": {
@@ -319,9 +295,8 @@ impl Server {
             .unwrap_or(Value::Null)
     }
 
-    /// The entity under the cursor: the shared shape behind definition,
-    /// rename, and find-references — they must agree on the target, or
-    /// hover says one thing and rename changes another.
+    /// The entity under the cursor: the shared shape behind definition, rename, and find-references.
+    /// They must agree on the target, or hover says one thing and rename changes another.
     fn find_target(
         &self,
         uri: &str,
@@ -330,11 +305,7 @@ impl Server {
         offset: usize,
     ) -> Option<Target> {
         let _ = uri;
-        // 0. The cursor sits on a *declaration* (the `make`/`takes` binding,
-        //    a function header): the decl spans are the resolved_uses
-        //    values, so the overlay check comes first — references/rename
-        //    started from the declaration must find the same entity a use
-        //    click finds.
+        // 0. The cursor sits on a declaration (the `make`/`takes` binding, a function header): the decl spans are the resolved_uses values, so the overlay check comes first. References and rename started from the declaration must find the same entity a use click finds.
         let decl_hits: Vec<&Span> = checked
             .resolved_uses
             .values()
@@ -344,8 +315,7 @@ impl Server {
             return Some(Target::Use(**decl));
         }
 
-        // 1. A use the checker resolved to a binding or a function value:
-        //    the honest edge (the whole-run case, single- or multi-word).
+        // 1. A use the checker resolved to a binding or a function value: the direct resolved_uses entry (the whole-run case, single- or multi-word).
         if let Some(decl) = smallest_containing(&checked.resolved_uses, offset)
             .and_then(|use_span| checked.resolved_uses.get(use_span))
         {
@@ -353,8 +323,7 @@ impl Server {
         }
 
 
-        // 2. A call: the callee-name text names a checked function (LOM's
-        //    provenance anchor spans cover the call's name run).
+        // 2. A call: the callee-name text names a checked function (LOM's provenance anchor spans cover the call's name run).
         let callee_hit = checked
             .callee_spans
             .values()
@@ -369,10 +338,7 @@ impl Server {
             }
         }
 
-        // 3. Bare word under the cursor matching a callable's name (first-
-        //    class function references, header clicks). Single words only:
-        //    multi-word runs belong to edges 1 and 2, and guessing run
-        //    boundaries here would risk the wrong jump.
+        // 3. Bare word under the cursor matching a callable's name (first-class function references, header clicks). Single words only: multi-word runs belong to edges 1 and 2, and guessing run boundaries here would risk the wrong jump.
         if let Some(word) = word_at(src, offset) {
             if let Some(decl) = decl_span_of(checked, &word) {
                 return Some(Target::Callable { decl });
@@ -384,18 +350,15 @@ impl Server {
     /// The spans in this document that name the entity `target` names.
     fn spans_of_target(&self, src: &str, checked: &Checked, target: &Target) -> Vec<Span> {
         let decl = target.decl_span();
-        // Every resolved use landing on the declaration — binding reads,
-        // first-class function values, multi-word runs alike.
+        // Every resolved use that lands on the declaration: binding reads, first-class function values, multi-word runs alike.
         let mut spans: Vec<Span> = checked
             .resolved_uses
             .iter()
             .filter(|(_, use_decl)| *use_decl == &decl)
             .map(|(use_span, _)| *use_span)
             .collect();
-        // Callables also collect their call sites: a call whose callee
-        // span's text equals the callable's own displayed name (the text
-        // the decl range carries). For bindings there is no callable with
-        // that declaration span, so this arm contributes nothing.
+        // Callables also collect their call sites: a call whose callee span's text equals the callable's own displayed name (the text the decl range carries).
+        // For bindings there is no callable with that declaration span, so this arm contributes nothing.
         let own_name = safe_slice(src, decl.start, decl.end).trim().to_string();
         let is_callable = decl_span_of(checked, &own_name) == Some(decl);
         if is_callable {
@@ -406,8 +369,7 @@ impl Server {
                 }
             }
         }
-        // `Span` carries no ordering; the start offset orders and dedups
-        // (adjacent duplicates after the key sort are the only repeats).
+        // `Span` carries no ordering; the start offset orders and dedups (adjacent duplicates after the key sort are the only repeats).
         spans.sort_by_key(|s| s.start);
         spans.dedup_by_key(|s| s.start);
         spans
@@ -473,10 +435,7 @@ impl Server {
     }
 }
 
-/// The entity the cursor points at: a resolved *use* (whose declaration
-/// stands alone) or a callable (named only through its declaration's text
-/// — the spans_of_target funnel reads the name there, uniformly for both
-/// call sites and first-class references).
+/// The entity the cursor points at: a resolved use (whose declaration stands alone) or a callable (named only through its declaration's text; the spans_of_target funnel reads the name there, uniformly for both call sites and first-class references).
 enum Target {
     Use(Span),
     Callable { decl: Span },
@@ -503,8 +462,8 @@ fn smallest_containing<V>(map: &HashMap<Span, V>, offset: usize) -> Option<&Span
         .min_by_key(|s| s.end - s.start)
 }
 
-/// A callable's declaration span by its displayed name — the one index the
-/// checker's side tables do not keep, built from the checked items.
+/// A callable's declaration span by its displayed name.
+/// This is the one index the checker's side tables do not keep, so it is built from the checked items.
 fn decl_span_of(checked: &Checked, name: &str) -> Option<Span> {
     for item in &checked.items {
         match item {
@@ -559,14 +518,9 @@ fn word_at(src: &str, offset: usize) -> Option<String> {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Analysis + diagnostic mapping
-// ---------------------------------------------------------------------------
 
-/// One analysis pass of a document: the checked program when the front end
-/// is clean (`None` otherwise — hover on a broken program shows nothing
-/// rather than a type the checker cannot stand behind), and the
-/// diagnostics to publish (parse errors, check errors, or warnings).
+/// One analysis pass of a document: the checked program when the front end is clean (`None` otherwise, so hover on a broken program shows nothing rather than a type the checker cannot stand behind), and the diagnostics to publish (parse errors, check errors, or warnings).
 fn analyze(src: &str) -> (Option<Checked>, Vec<Diagnostic>) {
     let (program, parse_diags) = lagom_parser::parse(src);
     if !parse_diags.is_empty() {
@@ -575,8 +529,8 @@ fn analyze(src: &str) -> (Option<Checked>, Vec<Diagnostic>) {
     let checked = lagom_sema::check(&program, src);
     let items = checked.diags.items.clone();
     if items.iter().any(|d| d.severity == Severity::Error) {
-        // Errors (with their notes) only — warnings during a failing check
-        // are noise, matching the pipeline's own filter.
+        // Errors (with their notes) only.
+        // Warnings during a failing check are noise, matching the pipeline's own filter.
         return (
             None,
             items
@@ -589,12 +543,10 @@ fn analyze(src: &str) -> (Option<Checked>, Vec<Diagnostic>) {
         .into_iter()
         .filter(|d| d.severity == Severity::Warning)
         .collect();
-    // The rest of the pipeline (HIR → MIR → verify) never fails on clean
-    // check except internally — and an internal failure is a document
-    // event the editor must see. The first check's side tables stay alive
-    // for hover/definition; the verification pass re-runs `check` and
-    // hands it to the lowering. Small documents make the duplicate pass
-    // invisible; correctness first.
+    // The rest of the pipeline (HIR → MIR → verify) never fails on a clean check except internally, and an internal failure is a document event the editor must see.
+    // The first check's side tables stay alive for hover/definition; the verification pass re-runs `check` and hands it to the lowering.
+    // Small documents make the duplicate pass invisible.
+    // Correctness first.
     let verify_check = lagom_sema::check(&program, src);
     let mir = lagom_mir::lower(lagom_hir::lower(verify_check));
     if let Err(message) = lagom_mir::verify(&mir) {
@@ -648,9 +600,7 @@ fn severity_code(s: Severity) -> u8 {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Position conversion (the only LSP-unit code in the workspace)
-// ---------------------------------------------------------------------------
 
 struct Position {
     line: usize,
@@ -744,9 +694,7 @@ fn safe_slice(src: &str, start: usize, end: usize) -> String {
     src[start..end].to_string()
 }
 
-// ---------------------------------------------------------------------------
 // Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod analysis_tests {
@@ -754,8 +702,7 @@ mod analysis_tests {
 
     #[test]
     fn analyze_produces_side_tables_for_a_clean_program() {
-        // The block form of `if` takes no `then` (`then` is the one-line
-        // form), and the body indents under the `if`.
+        // The block form of `if` takes no `then` (`then` is the one-line form), and the body indents under the `if`.
         let src = "make top score equal to 10\n\nif top score is greater than 5\n    say \"high\"\n";
         let (checked, diags) = analyze(src);
         let some = checked.expect("a clean program yields its side tables");
@@ -775,8 +722,8 @@ mod analysis_tests {
 
     #[test]
     fn a_ranged_change_splices_its_span() {
-        // Insert, replace, delete, and a multi-line edit, in one batch —
-        // the server reanalyses once at the end.
+        // Insert, replace, delete, and a multi-line edit, in one batch.
+        // The server reanalyses once at the end.
         let mut server = Server::new();
         server.open(
             "file:///t.lagom",
@@ -831,8 +778,7 @@ mod analysis_tests {
     #[test]
     fn offset_at_reads_lsp_positions() {
         let src = "ab\nmake x equal to 1\n";
-        // line 1 starts at offset 3; `character: 7` walks `mk`… to the
-        // space after `x` (offset 10, characters and bytes agree in ASCII).
+        // line 1 starts at offset 3; `character: 7` walks `mk`… to the space after `x` (offset 10, characters and bytes agree in ASCII).
         assert_eq!(offset_at(src, &Position { line: 1, character: 7 }), 10);
         assert_eq!(offset_at(src, &Position { line: 0, character: 1 }), 1);
         // A line past the end clamps to the text length.
@@ -840,9 +786,7 @@ mod analysis_tests {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Framing
-// ---------------------------------------------------------------------------
 
 pub(crate) fn read_message(reader: &mut impl BufRead) -> Option<String> {
     let mut length = None;
@@ -895,4 +839,306 @@ fn notify(method: &str, params: Value) {
     write_message(&body);
 }
 
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_message_reads_framed_payloads() {
+        let frame = b"Content-Length: 2\r\n\r\n{}";
+        let mut cur = Cursor::new(frame.to_vec());
+        assert_eq!(read_message(&mut cur), Some("{}".to_string()));
+        let extra = b"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: 3\r\n\r\nabc";
+        let mut cur = Cursor::new(extra.to_vec());
+        assert_eq!(read_message(&mut cur), Some("abc".to_string()));
+        // Two frames back to back.
+        let two = b"Content-Length: 2\r\n\r\n{}Content-Length: 5\r\n\r\n[1,2]";
+        let mut cur = Cursor::new(two.to_vec());
+        assert_eq!(read_message(&mut cur), Some("{}".to_string()));
+        assert_eq!(read_message(&mut cur), Some("[1,2]".to_string()));
+        assert_eq!(read_message(&mut cur), None);
+    }
+
+    #[test]
+    fn read_message_returns_none_on_empty_truncated_or_malformed_frames() {
+        let mut empty = Cursor::new(Vec::new());
+        assert_eq!(read_message(&mut empty), None);
+        let mut no_len = Cursor::new(b"Content-Type: x\r\n\r\n{}".to_vec());
+        assert_eq!(read_message(&mut no_len), None);
+        let mut bad_len = Cursor::new(b"Content-Length: abc\r\n\r\n{}".to_vec());
+        assert_eq!(read_message(&mut bad_len), None);
+        let mut short = Cursor::new(b"Content-Length: 10\r\n\r\n{}".to_vec());
+        assert_eq!(read_message(&mut short), None);
+    }
+
+    #[test]
+    fn position_from_json_validates_fields() {
+        let p = Position::from_json(Some(&json!({"line": 2, "character": 3}))).unwrap();
+        assert_eq!((p.line, p.character), (2, 3));
+        assert!(Position::from_json(None).is_none());
+        assert!(Position::from_json(Some(&json!({"line": 1}))).is_none());
+        assert!(Position::from_json(Some(&json!({"character": 1}))).is_none());
+        assert!(Position::from_json(Some(&json!({"line": -1, "character": 0}))).is_none());
+        assert!(Position::from_json(Some(&json!("nope"))).is_none());
+    }
+
+    #[test]
+    fn read_range_requires_start_and_end() {
+        let range = json!({
+            "start": {"line": 1, "character": 2},
+            "end": {"line": 3, "character": 4}
+        });
+        let (s, e) = read_range(Some(&range)).unwrap();
+        assert_eq!((s.line, s.character), (1, 2));
+        assert_eq!((e.line, e.character), (3, 4));
+        assert!(read_range(None).is_none());
+        assert!(read_range(Some(&json!({"start": {"line": 1, "character": 2}}))).is_none());
+        assert!(read_range(Some(&json!([]))).is_none());
+    }
+
+    #[test]
+    fn offset_at_converts_utf16_positions_to_byte_offsets() {
+        let src = "ab\nmake x equal to 1\n";
+        assert_eq!(offset_at(src, &Position { line: 0, character: 0 }), 0);
+        assert_eq!(offset_at(src, &Position { line: 0, character: 1 }), 1);
+        assert_eq!(offset_at(src, &Position { line: 1, character: 0 }), 3);
+        assert_eq!(offset_at(src, &Position { line: 1, character: 11 }), 14);
+        assert_eq!(offset_at("x", &Position { line: 5, character: 0 }), 1);
+    }
+
+    #[test]
+    fn offset_at_counts_utf16_code_units_for_astral_characters() {
+        let src = "😀x\ny";
+        assert_eq!(offset_at(src, &Position { line: 0, character: 0 }), 0);
+        assert_eq!(offset_at(src, &Position { line: 0, character: 1 }), 4);
+        assert_eq!(offset_at(src, &Position { line: 0, character: 2 }), 4);
+        assert_eq!(offset_at(src, &Position { line: 0, character: 3 }), 5);
+        assert_eq!(offset_at(src, &Position { line: 1, character: 0 }), 6);
+        assert_eq!(offset_at(src, &Position { line: 1, character: 1 }), 7);
+    }
+
+    #[test]
+    fn point_of_clamps_offsets_and_counts_utf16_columns() {
+        let src = "a😀b\nc";
+        assert_eq!(point_of(src, 0), json!({"line": 0, "character": 0}));
+        assert_eq!(point_of(src, 1), json!({"line": 0, "character": 1}));
+        // Offset 2 lands inside the four-byte emoji; it clamps back to the char boundary.
+        assert_eq!(point_of(src, 2), json!({"line": 0, "character": 1}));
+        assert_eq!(point_of(src, 5), json!({"line": 0, "character": 3}));
+        assert_eq!(point_of(src, 6), json!({"line": 0, "character": 4}));
+        assert_eq!(point_of(src, 7), json!({"line": 1, "character": 0}));
+        assert_eq!(point_of(src, 999), json!({"line": 1, "character": 1}));
+    }
+
+    #[test]
+    fn range_of_builds_lsp_start_and_end_points() {
+        let src = "😀\nsay x\n";
+        assert_eq!(
+            range_of(src, Span::new(5, 8)),
+            json!({"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 3}})
+        );
+        assert_eq!(
+            range_of(src, Span::new(0, 4)),
+            json!({"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}})
+        );
+    }
+
+    #[test]
+    fn safe_slice_clamps_inside_multibyte_chars_and_orders_bounds() {
+        let src = "aébc";
+        assert_eq!(safe_slice(src, 0, 1), "a");
+        assert_eq!(safe_slice(src, 1, 3), "é");
+        assert_eq!(safe_slice(src, 2, 3), "é");
+        assert_eq!(safe_slice(src, 3, 2), "");
+        assert_eq!(safe_slice(src, 4, 99), "c");
+        assert_eq!(safe_slice(src, 99, 99), "");
+        assert_eq!(safe_slice(src, 2, 2), "");
+    }
+
+    #[test]
+    fn severity_code_maps_error_warning_note() {
+        assert_eq!(severity_code(Severity::Error), 1);
+        assert_eq!(severity_code(Severity::Warning), 2);
+        assert_eq!(severity_code(Severity::Note), 3);
+    }
+
+    #[test]
+    fn word_at_finds_word_under_or_next_to_the_cursor() {
+        assert_eq!(word_at("make total score", 2), Some("make".into()));
+        assert_eq!(word_at("make total score", 7), Some("total".into()));
+        assert_eq!(word_at("make total score", 10), Some("total".into()));
+        assert_eq!(word_at("make total score", 11), Some("score".into()));
+        assert_eq!(word_at("  abc", 0), None);
+        assert_eq!(word_at("  abc", 2), Some("abc".into()));
+        assert_eq!(word_at("a+b", 1), Some("a".into()));
+        assert_eq!(word_at("", 0), None);
+        assert_eq!(word_at("x_1", 1), Some("x_1".into()));
+        assert_eq!(word_at("abc", 99), Some("abc".into()));
+    }
+
+    #[test]
+    fn smallest_containing_prefers_the_narrowest_span() {
+        let mut map = HashMap::new();
+        map.insert(Span::new(0, 10), "outer");
+        map.insert(Span::new(2, 5), "inner");
+        assert_eq!(smallest_containing(&map, 3).copied(), Some(Span::new(2, 5)));
+        assert_eq!(smallest_containing(&map, 1).copied(), Some(Span::new(0, 10)));
+        assert_eq!(smallest_containing(&map, 5).copied(), Some(Span::new(0, 10)));
+        assert_eq!(smallest_containing(&map, 10).copied(), None);
+        assert_eq!(smallest_containing(&map, 0).copied(), Some(Span::new(0, 10)));
+    }
+
+    #[test]
+    fn analyze_distinguishes_parse_sema_and_clean_results() {
+        let (checked, diags) = analyze("say \"ok\"\n");
+        assert!(checked.is_some());
+        assert!(diags.is_empty());
+        let (checked, diags) = analyze("make ====\n");
+        assert!(checked.is_none());
+        assert!(!diags.is_empty());
+        let (checked, diags) = analyze("say nobody\n");
+        assert!(checked.is_none());
+        assert!(diags.iter().all(|d| d.severity == Severity::Error));
+    }
+
+    const MULTIWORD_SRC: &str = "make top score equal to 10\nsay top score\n";
+
+    #[test]
+    fn server_hover_and_definition_follow_a_multiword_binding() {
+        let uri = "file:///multi.lagom";
+        let mut server = Server::new();
+        server.open(uri, MULTIWORD_SRC);
+        let use_pos = Position { line: 1, character: 6 };
+        let hover = server.hover(uri, MULTIWORD_SRC, &use_pos);
+        let text = hover["contents"]["value"].as_str().expect("hover text");
+        assert!(text.contains("is a `number`"), "{text}");
+        assert!(hover["range"]["start"]["line"].is_number(), "{hover}");
+        let def = server.definition(uri, MULTIWORD_SRC, &use_pos);
+        assert_eq!(def["uri"], uri);
+        assert_eq!(def["range"]["start"], json!({"line": 0, "character": 5}));
+        assert_eq!(def["range"]["end"], json!({"line": 0, "character": 15}));
+        // Clicking the declaration itself resolves to the same declaration.
+        let decl_pos = Position { line: 0, character: 6 };
+        let def_decl = server.definition(uri, MULTIWORD_SRC, &decl_pos);
+        assert_eq!(def_decl["range"]["start"], json!({"line": 0, "character": 5}));
+    }
+
+    #[test]
+    fn server_references_include_or_exclude_the_declaration() {
+        let uri = "file:///refs.lagom";
+        let mut server = Server::new();
+        server.open(uri, MULTIWORD_SRC);
+        let use_pos = Position { line: 1, character: 6 };
+        let without = server.references(uri, MULTIWORD_SRC, &use_pos, false);
+        let without = without.as_array().expect("array of locations");
+        assert!(!without.is_empty());
+        assert!(without.iter().all(|loc| loc["range"]["start"]["line"] == json!(1)), "{without:?}");
+        let with = server.references(uri, MULTIWORD_SRC, &use_pos, true);
+        let with = with.as_array().expect("array of locations");
+        assert_eq!(with.len(), without.len() + 1);
+        assert!(with.iter().any(|loc| loc["range"]["start"] == json!({"line": 0, "character": 5})));
+    }
+
+    #[test]
+    fn server_rename_rewrites_declaration_and_uses_with_valid_names() {
+        let uri = "file:///rename.lagom";
+        let mut server = Server::new();
+        server.open(uri, MULTIWORD_SRC);
+        let use_pos = Position { line: 1, character: 6 };
+        let changes = server.rename(uri, MULTIWORD_SRC, &use_pos, "total  count").expect("rename");
+        let edits = changes["changes"][uri].as_array().expect("edits array");
+        assert!(edits.len() >= 2, "{changes}");
+        assert!(edits.iter().all(|e| e["newText"] == "total count"), "{changes}");
+        assert!(edits.iter().any(|e| e["range"]["start"]["line"] == json!(0)));
+        assert!(edits.iter().any(|e| e["range"]["start"]["line"] == json!(1)));
+        let err = server.rename(uri, MULTIWORD_SRC, &use_pos, "bad-name").unwrap_err();
+        assert!(err.contains("word runs"), "{err}");
+        let err = server.rename(uri, MULTIWORD_SRC, &use_pos, "   ").unwrap_err();
+        assert!(err.contains("word runs"), "{err}");
+    }
+
+    #[test]
+    fn server_rename_refuses_broken_documents_and_untracked_targets() {
+        let uri = "file:///broken.lagom";
+        let mut server = Server::new();
+        server.open(uri, "say nobody\n");
+        let err = server.rename(uri, "say nobody\n", &Position { line: 0, character: 4 }, "x").unwrap_err();
+        assert!(err.contains("does not check clean"), "{err}");
+        let uri2 = "file:///literal.lagom";
+        let mut server = Server::new();
+        server.open(uri2, MULTIWORD_SRC);
+        let on_number = Position { line: 0, character: 24 };
+        let err = server.rename(uri2, MULTIWORD_SRC, &on_number, "x").unwrap_err();
+        assert!(err.contains("match pattern names"), "{err}");
+        assert!(server.definition(uri2, MULTIWORD_SRC, &on_number).is_null());
+        assert!(server.references(uri2, MULTIWORD_SRC, &on_number, true).is_null());
+    }
+
+    #[test]
+    fn server_close_removes_state_and_queries_return_null() {
+        let uri = "file:///close.lagom";
+        let mut server = Server::new();
+        server.open(uri, "say 1\n");
+        assert!(server.checked.contains_key(uri));
+        server.close(uri);
+        assert!(!server.docs.contains_key(uri));
+        assert!(!server.checked.contains_key(uri));
+        let pos = Position { line: 0, character: 1 };
+        assert!(server.hover(uri, "say 1\n", &pos).is_null());
+        assert!(server.definition(uri, "say 1\n", &pos).is_null());
+        assert!(server.references(uri, "say 1\n", &pos, true).is_null());
+    }
+
+    #[test]
+    fn server_apply_changes_splices_after_a_multibyte_line() {
+        let uri = "file:///utf16.lagom";
+        let mut server = Server::new();
+        let start = "# 😀\nmake x equal to 1\n";
+        server.open(uri, start);
+        server.apply_changes(
+            uri,
+            &[json!({
+                "range": {"start": {"line": 1, "character": 16}, "end": {"line": 1, "character": 17}},
+                "text": "20"
+            })],
+        );
+        assert_eq!(
+            server.docs.get(uri).map(String::as_str),
+            Some("# 😀\nmake x equal to 20\n")
+        );
+        let pos = Position { line: 1, character: 17 };
+        let hover = server.hover(uri, "# 😀\nmake x equal to 20\n", &pos);
+        assert!(!hover.is_null(), "edited numeric literal is typed: {hover}");
+    }
+
+    #[test]
+    fn with_position_requires_uri_open_document_and_position() {
+        let mut server = Server::new();
+        server.open("file:///p.lagom", "say 1\n");
+        let run = |params: &Value| {
+            server.with_position(params, |_, _, _, _| 7)
+        };
+        assert_eq!(
+            run(&json!({"textDocument": {"uri": "file:///p.lagom"}, "position": {"line": 0, "character": 1}})),
+            Some(7)
+        );
+        assert_eq!(run(&json!({"position": {"line": 0, "character": 1}})), None);
+        assert_eq!(
+            run(&json!({"textDocument": {"uri": "file:///missing.lagom"}, "position": {"line": 0, "character": 1}})),
+            None
+        );
+        assert_eq!(
+            run(&json!({"textDocument": {"uri": "file:///p.lagom"}})),
+            None
+        );
+        assert_eq!(
+            server.with_position_and_new_name(
+                &json!({"textDocument": {"uri": "file:///p.lagom"}, "position": {"line": 0, "character": 1}}),
+                |_, _, _, _, new_name| new_name.to_string()
+            ),
+            None
+        );
+    }
+}
 

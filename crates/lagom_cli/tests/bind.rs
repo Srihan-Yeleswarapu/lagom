@@ -1,9 +1,8 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom bind` (17.2): clang's AST becomes Lagom C declarations for the
-//! signatures the FFI can carry, and the emitted file checks cleanly. Tests
-//! skip when clang is unavailable; the tool itself reports that case.
+//! `lagom bind` (17.2): clang's AST becomes Lagom C declarations for the signatures the FFI can carry, and the emitted file checks cleanly.
+//! Tests skip when clang is unavailable; the tool itself reports that case.
 
 use std::fs;
 use std::path::PathBuf;
@@ -52,8 +51,7 @@ fn clang_available() -> bool {
     Command::new("clang").arg("--version").output().is_ok()
 }
 
-/// A representative header: supported scalars and strings emit; `float`,
-/// other pointers, and void returns are skipped with reasons.
+/// A representative header: supported scalars and strings emit; `float`, other pointers, and void returns are skipped with reasons.
 #[test]
 fn bind_emits_supported_signatures_and_checks_clean() {
     if !clang_available() {
@@ -99,8 +97,7 @@ float half(float x);
     assert_eq!(check_code, 0, "generated file must check:\n{check_text}");
 }
 
-/// Typedefs are resolved (clang's desugared types), so a header using them
-/// still emits useful declarations.
+/// Typedefs are resolved (clang's desugared types), so a header using them still emits useful declarations.
 #[test]
 fn bind_resolves_typedefs() {
     if !clang_available() {

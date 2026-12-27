@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A scripted stdio session against `lagom lsp` — the honest smoke test.
+"""A scripted stdio session against `lagom lsp`, the smoke test.
 
 initialize → didOpen (→ publishDiagnostics) → hover → definition → shutdown →
 exit, all in one stdio session; the server exits on `exit`, so the session is
@@ -12,8 +12,7 @@ import sys
 
 BINARY = sys.argv[1] if len(sys.argv) > 1 else "target/release/lagom"
 
-# The block form of `if` takes no `then` (then is the one-line form), and
-# the body indents under the `if`.
+# The block form of `if` takes no `then` (then is the one-line form), and the body indents under the `if`.
 PROGRAM = '''make top score equal to 10
 
 if top score is greater than 5

@@ -1,11 +1,8 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! 17.3, the "being called from C" half of the M3 FFI ship: `export function`
-//! declarations become C symbols, `lagom build --library` packages the
-//! program and runtime as a shared library with a generated header, and a
-//! real C program links and calls it. The build is skipped loudly only where
-//! the machine has no C compiler.
+//! 17.3, the "being called from C" half of the M3 FFI ship: `export function` declarations become C symbols, `lagom build --library` packages the program and runtime as a shared library with a generated header, and a real C program links and calls it.
+//! The build is skipped loudly only where the machine has no C compiler.
 
 use std::fs;
 use std::path::PathBuf;
@@ -64,14 +61,10 @@ fn validation(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// The whole ship: build the shared library, read the generated header, link
-/// a real C harness against it, and check the values it hands back.
+/// The whole ship: build the shared library, read the generated header, link a real C harness against it, and check the values it hands back.
 ///
-/// POSIX-only: the harness reaches the library the POSIX way — `-ldemo`
-/// (which resolves `libdemo.so`/`.dylib`), `-Wl,-rpath` for the relocated
-/// copy, and an extensionless executable. Windows resolves a DLL by the
-/// executable's directory and links against an import library, which is a
-/// separate story; the library *build* itself is covered above on Windows.
+/// POSIX-only: the harness reaches the library the POSIX way: `-ldemo` (which resolves `libdemo.so`/`.dylib`), `-Wl,-rpath` for the relocated copy, and an extensionless executable.
+/// Windows resolves a DLL by the executable's directory and links against an import library, which is a separate story; the library build itself is covered above on Windows.
 #[cfg(unix)]
 #[test]
 fn a_c_program_calls_exported_lagom_functions() {
@@ -123,8 +116,7 @@ fn a_c_program_calls_exported_lagom_functions() {
     assert!(h.contains("int64_t lagom_add_one(int64_t p0);"), "{h}");
     assert!(h.contains("void lagom_free_string(char *s);"), "{h}");
 
-    // The header must parse as C++ too: it is a public interface, and its
-    // `extern "C"` guard is the point of the declaration set.
+    // The header must parse as C++ too: it is a public interface, and its `extern "C"` guard is the point of the declaration set.
     if let Ok(probe) = Command::new("c++").arg("--version").output() {
         if probe.status.success() {
             let parse = Command::new("c++")
@@ -140,9 +132,8 @@ fn a_c_program_calls_exported_lagom_functions() {
         }
     }
 
-    // Relocation: copy the artifact to a fresh directory, link there, and
-    // delete the build directory's copy before running. Without an install
-    // name/soname the loader would follow the baked absolute path and fail.
+    // Relocation: copy the artifact to a fresh directory, link there, and delete the build directory's copy before running.
+    // Without an install name/soname the loader would follow the baked absolute path and fail.
     let relocated = dir.join("relocated");
     fs::create_dir_all(&relocated).expect("relocated dir");
     let relocated_lib = relocated.join(format!("libdemo.{}", library_ext()));
@@ -201,9 +192,8 @@ fn a_c_program_calls_exported_lagom_functions() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// `export` is a declaration, not a separate world: the interpreter runs the
-/// same function, and the formatter preserves the keyword. A library-only
-/// file still builds an executable with nothing to run.
+/// `export` is a declaration, not a separate world: the interpreter runs the same function, and the formatter preserves the keyword.
+/// A library-only file still builds an executable with nothing to run.
 #[test]
 fn exported_functions_are_ordinary_lagom_functions() {
     let dir = scratch("run");
@@ -230,8 +220,8 @@ fn exported_functions_are_ordinary_lagom_functions() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Can this machine link `-lsqlite3`? A probe keeps the test honest: a real
-/// build failure is never mistaken for a missing system library.
+/// Can this machine link `-lsqlite3`?
+/// A probe tells a missing system library apart from a real build failure.
 #[cfg(unix)]
 fn has_sqlite(cc: &str, dir: &Path) -> bool {
     let probe = dir.join("sqlite_probe.c");
@@ -254,9 +244,8 @@ fn has_sqlite(cc: &str, dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// The two halves of the M3 FFI ship compose: an exported function calls out
-/// to a declared C library, so the shared library's link line must carry the
-/// program's `-l` inputs. Without that, the symbol is undefined at build time.
+/// The two halves of the M3 FFI ship compose: an exported function calls out to a declared C library, so the shared library's link line must carry the program's `-l` inputs.
+/// Without that, the symbol is undefined at build time.
 /// POSIX-only, for the same harness-linking reason as the test above.
 #[cfg(unix)]
 #[test]
@@ -324,8 +313,7 @@ fn an_export_can_call_a_declared_c_library() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// A failed rebuild must not damage the last good artifact, and a failed
-/// first build must not leave a header or hidden staging files behind.
+/// A failed rebuild must not damage the last good artifact, and a failed first build must not leave a header or hidden staging files behind.
 #[test]
 fn a_failed_rebuild_keeps_the_previous_library() {
     let dir = scratch("rebuild");
@@ -348,8 +336,7 @@ fn a_failed_rebuild_keeps_the_previous_library() {
     let header = dir.join("libkeep.h");
     let header_before = fs::read(&header).expect("read header");
 
-    // The link, not sema, must be what fails: the declared C library does
-    // not exist, so the shared library cannot resolve its symbol.
+    // The link, not sema, must be what fails: the declared C library does not exist, so the shared library cannot resolve its symbol.
     let bad = dir.join("bad.lagom");
     fs::write(
         &bad,
@@ -382,8 +369,7 @@ fn a_failed_rebuild_keeps_the_previous_library() {
         .collect();
     assert!(leftovers.is_empty(), "staged files were left: {leftovers:?}");
 
-    // A first failed build has nothing to preserve: it must publish no
-    // header and no library at all.
+    // A first failed build has nothing to preserve: it must publish no header and no library at all.
     let fresh = dir.join(format!("libfresh.{}", library_ext()));
     let (fresh_code, fresh_text) = lagom(&[
         "build",
@@ -401,9 +387,7 @@ fn a_failed_rebuild_keeps_the_previous_library() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// The export boundary is checked, not guessed: each refusal names a stable
-/// code and a fix, and a library build with no exports refuses instead of
-/// writing an empty artifact.
+/// The export boundary is checked, not guessed: each refusal names a stable code and a fix, and a library build with no exports refuses instead of writing an empty artifact.
 #[test]
 fn the_export_boundary_is_checked() {
     let dir = scratch("diagnostics");
@@ -418,8 +402,7 @@ fn the_export_boundary_is_checked() {
     for expected in ["E0415", "E0416", "E0417", "E0418", "E0419", "E0420"] {
         assert!(text.contains(expected), "missing {expected}:\n{text}");
     }
-    // The generated surface is not available as an export name: each of
-    // these used to collide with (or override) compiler/runtime code.
+    // The generated surface is not available as an export name: each of these used to collide with (or override) compiler/runtime code.
     for reserved in ["rt_init_once", "lagom_main", "lagom_library_init", "lagom_c_export_0"] {
         assert!(
             text.contains(reserved),

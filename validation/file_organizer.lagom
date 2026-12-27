@@ -1,14 +1,14 @@
-# File organizer — an M1 validation project (00 §33.1).
+# File organizer: an M1 validation project (00 §33.1).
 #
 # A genuine M1 program: reads a manifest of "path|category" lines, builds a
 # category report with the map/kind/combinator features M1 adds, writes a
 # per-category summary file, and "moves" each manifest entry by reading the
 # file and writing it under its category folder. Files it cannot read are
-# reported, never crashed on — the program stays total over its input (13.1's
-# rule) and demonstrates the option/result surface end to end.
+# reported instead of crashing it, so the program stays total over its input
+# (13.1's rule) and demonstrates the option/result surface end to end.
 #
 # No directory-listing builtin exists in the frozen M1 surface, so the
-# manifest (written by the test harness) is the honest input shape.
+# manifest (written by the test harness) is the input it takes.
 
 kind entry
   is a good with path of type text and folder of type text
@@ -40,7 +40,7 @@ function folder name
     when a broken with path p and reason r
       gives back "none"
 
-# ----- read the manifest (failures stop the run: no manifest, no work) -------
+# Read the manifest (failures stop the run: no manifest, no work).
 
 attempt open file "organize_manifest.txt" if it fails then
   say "cannot read the manifest: {problem}"
@@ -53,20 +53,20 @@ otherwise
   make lines equal to keep raw lines using size of it is greater than 0
   say "manifest lines: {size of lines}"
 
-  # ----- classify every line through the kind -------------------------------
+  # Classify every line through the kind.
 
   make entries equal to map lines using classify line of it
   make shown equal to map entries using show entry
   repeat for each row in shown
     say row
 
-  # ----- count categories with the combinators ------------------------------
+  # Count categories with the combinators.
 
   make folders equal to map entries using folder name
   make unique equal to sort folders
   say "categories: {size of unique}"
 
-  # ----- copy each file into its category folder ----------------------------
+  # Copy each file into its category folder.
 
   make changing moved equal to 0
   make changing failed equal to 0

@@ -1,17 +1,10 @@
 name: release
 
-# Build the `lagom` CLI release artifacts: full matrix on every push to
-# main, tags, and manual dispatch. On a `v*` tag the publish job attaches
-# the validated packages, sha256 checksums, and both one-file installers
-# (install.sh for macOS/Linux, install.ps1 for Windows) to a GitHub Release
-# (doc 09's tooling story).
+# Build the `lagom` CLI release artifacts: full matrix on every push to main, tags, and manual dispatch.
+# On a `v*` tag the publish job attaches the validated packages, sha256 checksums, and both one-file installers (install.sh for macOS/Linux, install.ps1 for Windows) to a GitHub Release (doc 09's tooling story).
 #
-# install-test then plays the user: nothing but the downloaded package (no
-# checkout, no Rust toolchain), executing the release page's printed
-# instructions step by step on every supported OS — sha256 verify, unpack, run,
-# the day-one flow, the PATH step, and the Uninstall section. Publishing
-# waits for it, so a release only appears once its own install guide has
-# been run by CI.
+# install-test then acts as the user: nothing but the downloaded package (no checkout, no Rust toolchain), running the release page's printed instructions step by step on every supported OS: sha256 verify, unpack, run, the day-one flow, the PATH step, and the Uninstall section.
+# Publishing waits for it, so a release only appears once CI has run its own install guide.
 
 on:
   push:
@@ -35,15 +28,14 @@ jobs:
             artifact: lagom-Windows.zip
           - os: macos-latest
             artifact: lagom-macOS.tar.gz
-          # Intel Macs run a native x86_64 build; Apple Silicon's Rosetta is
-          # only a fallback, never a requirement.
+          # Intel Macs get a native x86_64 build.
+          # Rosetta on Apple Silicon is a fallback, not a requirement.
           - os: macos-15-intel
             artifact: lagom-macOS-x64.tar.gz
     runs-on: ${{ matrix.os }}
     env:
-      # Provenance: every release binary records the exact commit it was
-      # built from, printed by `lagom version` — a redistributed copy
-      # carries its origin and the copyright line with it.
+      # Provenance: every release binary records the exact commit it was built from, printed by `lagom version`.
+      # A redistributed copy carries its origin and the copyright line with it.
       LAGOM_BUILD_COMMIT: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
@@ -56,35 +48,25 @@ jobs:
 
       - name: Smoke-test the CLI
         shell: bash
-        # GITHUB_PATH does not apply within the writing step itself, so the
-        # freshly built binary is invoked by path here (the validate step
-        # below can rely on GITHUB_PATH — it is a separate step).
+        # GITHUB_PATH does not apply within the writing step itself, so the freshly built binary is invoked by path here.
+        # The validate step below can rely on GITHUB_PATH because it is a separate step.
         run: |
           LAGOM="$(pwd)/target/release/lagom"
           [ "$RUNNER_OS" = "Windows" ] && LAGOM="$(pwd)/target/release/lagom.exe"
           "$LAGOM" version
           "$LAGOM" check validation/smoke.lagom
           "$LAGOM" fmt validation/smoke.lagom
-          # Linking one program does double duty: it proves the compiler's
-          # native path, and it is what stages the runtime under
-          # target/lagom-rt/release/ (the rlib plus the dependency rlibs the
-          # package below ships). The rlib is rustc-version-specific (E0514
-          # under any other rustc), so the staged runtime also carries its
-          # stamp and the snapshot sources — a user whose rustc differs gets
-          # a one-time rebuild from the sources (install-test proves it).
+          # Linking one program does double duty: it proves the compiler's native path, and it is what stages the runtime under target/lagom-rt/release/ (the rlib plus the dependency rlibs the package below ships).
+          # The rlib is rustc-version-specific (E0514 under any other rustc), so the staged runtime also carries its stamp and the snapshot sources.
+          # A user whose rustc differs gets a one-time rebuild from the sources (install-test proves it).
           "$LAGOM" build validation/smoke.lagom -o "$RUNNER_TEMP/smoke-linked"
-          # Attribution invariants: the binary carries the provenance and
-          # the copyright line, and the license travels inside it.
+          # Attribution invariants: the binary carries the provenance and the copyright line, and the license travels inside it.
           "$LAGOM" version | grep -q "Copyright (c) 2026 Srihan Yeleswarapu"
           "$LAGOM" license | grep -q "Copyright (c) 2026 Srihan Yeleswarapu"
 
       - name: Stage the artifact (Windows)
-        # Bash staging (pwsh silently skipped the stamp write once), but
-        # the *zip itself* must come from Compress-Archive: bsdtar's zip
-        # layout makes Windows Explorer's extractor reject the archive
-        # ("invalid"), while Info-ZIP unzip reads it fine — only half the
-        # users could open it. Compress-Archive is the .NET zipper Explorer
-        # itself uses, so it can't disagree with Explorer.
+        # Bash staging (pwsh silently skipped the stamp write once), but the zip itself must come from Compress-Archive: bsdtar's zip layout makes Windows Explorer's extractor reject the archive ("invalid"), while Info-ZIP unzip reads it fine, so only half the users could open it.
+        # Compress-Archive is the .NET zipper Explorer itself uses.
         if: runner.os == 'Windows'
         shell: bash
         run: |
@@ -125,14 +107,11 @@ jobs:
 
       - name: Validate the staged artifact
         shell: bash
-        # GITHUB_PATH applies to later steps, not the one writing it — so
-        # this step both exports the unpacked dir for later steps and calls
-        # the unpacked binary by path here.
+        # GITHUB_PATH applies to later steps, not the one writing it, so this step both exports the unpacked dir for later steps and calls the unpacked binary by path here.
         run: |
           mkdir clean
           if [ "$RUNNER_OS" = "Windows" ]; then
-            # GitHub's windows image no longer guarantees Info-ZIP `unzip`
-            # in Git Bash; Expand-Archive (PowerShell) is always present.
+            # GitHub's windows image no longer guarantees Info-ZIP `unzip` in Git Bash; Expand-Archive (PowerShell) is always present.
             pwsh -NoProfile -Command "Expand-Archive -LiteralPath '${{ matrix.artifact }}' -DestinationPath clean -Force"
           else
             tar xzf "${{ matrix.artifact }}" -C clean
@@ -140,8 +119,7 @@ jobs:
           echo "$(pwd)/clean" >> "$GITHUB_PATH"
           LAGOM="$(pwd)/clean/lagom"
           [ "$RUNNER_OS" = "Windows" ] && LAGOM="$(pwd)/clean/lagom.exe"
-          # Packaging invariants: the rustc stamp and the snapshot sources
-          # must ship, or the fast path silently degrades to a rebuild.
+          # Packaging invariants: the rustc stamp and the snapshot sources must ship, or the fast path silently degrades to a rebuild.
           test -f clean/lib/lagom/rustc.txt
           test -f clean/lib/lagom/liblagom_rt.rlib
           test -f clean/lib/lagom/src/lagom_rt/lib.rs
@@ -161,11 +139,8 @@ jobs:
 
   build-linux-arm64:
     name: ubuntu-latest (aarch64 Linux)
-    # Linux on ARM64 — Raspberry Pi 4/5, Graviton, Ampere — gets a native
-    # static binary: cross-built here with rust-lld (self-contained musl),
-    # then *executed* under QEMU before it is allowed onto a release page.
-    # Same proof the cross-execution job gives a cross-compiled program; a
-    # wrong-arch package can never reach a user as "Exec format error".
+    # Linux on ARM64 (Raspberry Pi 4/5, Graviton, Ampere) gets a native static binary: cross-built here with rust-lld (self-contained musl), then executed under QEMU before it is allowed onto a release page.
+    # This is the same proof the cross-execution job gives a cross-compiled program, so a wrong-arch package cannot reach a user as "Exec format error".
     runs-on: ubuntu-latest
     env:
       LAGOM_BUILD_COMMIT: ${{ github.sha }}
@@ -180,28 +155,21 @@ jobs:
           targets: aarch64-unknown-linux-musl
 
       - name: Enable ARM64 emulation
-        # Ubuntu's runner image no longer ships a `qemu-user-static` package
-        # (`apt-get install` exits 100: "no installation candidate"), so the
-        # binfmt handlers come from the same action multi-arch Docker builds
-        # use. It also gives us transparent execution of the ARM64 binaries.
+        # Ubuntu's runner image no longer ships a `qemu-user-static` package (`apt-get install` exits 100: "no installation candidate"), so the binfmt handlers come from the same action multi-arch Docker builds use.
+        # It also gives us transparent execution of the ARM64 binaries.
         uses: docker/setup-qemu-action@v3
         with:
           platforms: arm64
 
       - name: Build the host CLI (release)
-        # The host binary is what stages the ARM64 runtime below; the packaged
-        # binary is the cross build in the next step.
+        # The host binary is what stages the ARM64 runtime below; the packaged binary is the cross build in the next step.
         run: cargo build --release -p lagom_cli
 
       - name: Build the lagom CLI (release)
         run: cargo build --release -p lagom_cli --target aarch64-unknown-linux-musl
 
       - name: Build the runtime for the ARM64 package
-        # Linking one cross-target program is what stages the ARM64 runtime
-        # (target/lagom-rt/aarch64-unknown-linux-musl/release/: the rlib and
-        # the dependency rlibs the package ships), so the packaged bundle is
-        # exactly what `lagom build --target` produces — and this step fails
-        # before packaging if that cross link does not work.
+        # Linking one cross-target program is what stages the ARM64 runtime (target/lagom-rt/aarch64-unknown-linux-musl/release/: the rlib and the dependency rlibs the package ships), so the packaged bundle is exactly what `lagom build --target` produces, and this step fails before packaging if that cross link does not work.
         env:
           LAGOM_TARGET_LINKER: rust-lld
           LAGOM_TARGET_LINK_SELF_CONTAINED: "1"
@@ -234,14 +202,12 @@ jobs:
         run: |
           mkdir clean
           tar xzf lagom-Linux-arm64.tar.gz -C clean
-          # Packaging invariants: the rustc stamp and the snapshot sources
-          # must ship, or the fast path silently degrades to a rebuild.
+          # Packaging invariants: the rustc stamp and the snapshot sources must ship, or the fast path silently degrades to a rebuild.
           test -f clean/lib/lagom/rustc.txt
           test -f clean/lib/lagom/liblagom_rt.rlib
           test -f clean/lib/lagom/src/lagom_rt/lib.rs
           file clean/lagom | grep -q 'ARM aarch64'
-          # `qemu-aarch64-static` when the image has it; otherwise the binfmt
-          # handlers above execute the ARM64 binary directly.
+          # `qemu-aarch64-static` when the image has it; otherwise the binfmt handlers above execute the ARM64 binary directly.
           run_arm() {
             if command -v qemu-aarch64-static >/dev/null 2>&1; then
               qemu-aarch64-static "$@"
@@ -249,8 +215,7 @@ jobs:
               "$@"
             fi
           }
-          # Capture rather than pipe: `grep -q` exits on the first match and
-          # the closed pipe makes the ARM64 binary panic on write.
+          # Capture rather than pipe: `grep -q` exits on the first match and the closed pipe makes the ARM64 binary panic on write.
           arm_version="$(run_arm clean/lagom version)"
           echo "$arm_version" | grep -q '^lagom '
           printf 'say "arm64 hello"\n' > /tmp/arm.lagom
@@ -279,21 +244,15 @@ jobs:
         run: cargo test --workspace
 
       - name: Check demo.md against the real compiler
-        # The doc-sync gate (scripts/check_demo.py): runs every documented
-        # command and compares its output with the transcript demo.md prints.
-        # The script rebuilds the release binary first (freshness), executes
-        # every implemented section, and skips only loudly-counted planned/
-        # future sections — a mismatch or error exits non-zero, so this job
-        # gates on documentation rot exactly as `cargo test` gates on
-        # behavior rot.
+        # The doc-sync gate (scripts/check_demo.py): runs every documented command and compares its output with the transcript demo.md prints.
+        # The script rebuilds the release binary first (freshness), executes every implemented section, and skips only counted planned/future sections.
+        # A mismatch or error exits non-zero, so this job gates on stale docs the same way `cargo test` gates on broken behavior.
         run: python scripts/check_demo.py
 
   cross-execution:
     name: cross execution (aarch64 Linux)
-    # The M3 matrix's execution proof: build the compiler on x86_64, cross
-    # build a static ARM64 Linux program, and run it under QEMU user-mode.
-    # This is the CI twin of the local Lima/QEMU check recorded in the
-    # roadmap; it needs no foreign hardware.
+    # The M3 matrix's execution proof: build the compiler on x86_64, cross build a static ARM64 Linux program, and run it under QEMU user-mode.
+    # This is the CI twin of the local Lima/QEMU check recorded in the roadmap; it needs no foreign hardware.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -304,8 +263,7 @@ jobs:
           targets: aarch64-unknown-linux-musl
 
       - name: Enable ARM64 emulation
-        # See the ARM64 package job: `qemu-user-static` is gone from the
-        # runner image, so binfmt handlers come from the QEMU action.
+        # See the ARM64 package job: `qemu-user-static` is gone from the runner image, so binfmt handlers come from the QEMU action.
         uses: docker/setup-qemu-action@v3
         with:
           platforms: arm64
@@ -332,11 +290,8 @@ jobs:
 
   install-test:
     name: release-page install (${{ matrix.os }})
-    # Play the user from the release page with nothing but the package: no
-    # checkout, no Rust toolchain. Every printed instruction is executed —
-    # sha256 verify, unpack anywhere, run from the folder, the day-one
-    # `lagom new` flow, the warned-about exe-without-lib mistake, and the
-    # optional PATH step ("reopen the terminal" = the next step's env).
+    # Follow the release page as a user would, with nothing but the package: no checkout, no Rust toolchain.
+    # Every printed instruction is executed: sha256 verify, unpack anywhere, run from the folder, the day-one `lagom new` flow, the warned-about exe-without-lib mistake, and the optional PATH step ("reopen the terminal" = the next step's env).
     needs: build
     strategy:
       fail-fast: false
@@ -366,8 +321,7 @@ jobs:
         run: |
           mkdir -p "$HOME/lagom"
           if [ "$RUNNER_OS" = "Windows" ]; then
-            # Same reason as the build job's Validate step: use PowerShell's
-            # Expand-Archive, with a Windows path for the destination.
+            # Same reason as the build job's Validate step: use PowerShell's Expand-Archive, with a Windows path for the destination.
             DEST="$(cygpath -w "$HOME/lagom")"
             pwsh -NoProfile -Command "Expand-Archive -LiteralPath '${{ matrix.artifact }}' -DestinationPath '$DEST' -Force"
           else
@@ -391,20 +345,16 @@ jobs:
         run: |
           ROOT="$HOME/lagom"
           [ "$RUNNER_OS" = "Windows" ] && L="$ROOT/lagom.exe" || L="$ROOT/lagom"
-          # Exactly the page's flow: from any scratch directory the user
-          # happens to be in (steps don't share cwd — like a fresh shell).
+          # Exactly the page's flow: from any scratch directory the user happens to be in (steps don't share cwd, like a fresh shell).
           mkdir -p "$HOME/projects" && cd "$HOME/projects"
           "$L" new hello
           cd hello
           echo you | "$L" run | grep "Hello, you!"
 
       - name: A rustc that didn't build the package (snapshot rebuild)
-        # The E0514 scenario: the bundled rlib was built by CI's rustc. If
-        # this runner's rustc differs, the first run above already rebuilt
-        # from the shipped snapshot sources — assert that happened. If the
-        # rustcs matched, force the same path by removing the stamp (exactly
-        # what a version mismatch makes the driver conclude), rerun, and
-        # assert the self-built runtime appears and the run still works.
+        # The E0514 scenario: the bundled rlib was built by CI's rustc.
+        # If this runner's rustc differs, the first run above already rebuilt from the shipped snapshot sources; assert that happened.
+        # If the rustcs matched, force the same path by removing the stamp (exactly what a version mismatch makes the driver conclude), rerun, and assert the self-built runtime appears and the run still works.
         shell: bash
         run: |
           cd "$HOME/lagom"
@@ -452,12 +402,9 @@ jobs:
           echo you | lagom run | grep "Hello, you!"
 
       - name: Uninstall (the page's Uninstall section)
-        # The page's two commands, plan then --yes. The rc line is created
-        # exactly as the page's macOS/Linux step writes it so --rc has
-        # something real to clean (CI's PATH came from GITHUB_PATH, not an
-        # rc file — a Windows PATH never lives in an rc file at all). On
-        # Windows the running exe cannot delete itself: the tool removes
-        # everything else and names the leftover — asserted as promised.
+        # The page's two commands, plan then --yes.
+        # The rc line is created exactly as the page's macOS/Linux step writes it so --rc has something real to clean (CI's PATH came from GITHUB_PATH, not an rc file; a Windows PATH never lives in an rc file at all).
+        # On Windows the running exe cannot delete itself: the tool removes everything else and names the leftover, which is what this asserts.
         shell: bash
         run: |
           [ "$RUNNER_OS" = "Windows" ] && BIN=lagom.exe || BIN=lagom
@@ -478,19 +425,14 @@ jobs:
             test ! -e "$HOME/lagom"
           fi
           if [ "$RUNNER_OS" != "Windows" ]; then
-            # The rc file was created with exactly one lagom line; it must
-            # now contain none (other content, had there been any, stays).
+            # The rc file was created with exactly one lagom line; it must now contain none (other content, had there been any, stays).
             ! grep -qi lagom ~/.zshrc
           fi
 
   installer-test:
     name: install.sh (${{ matrix.os }})
-    # The one-command installer (install.sh), run on the real OSes it
-    # serves: install the latest published release, day-one flow, then
-    # uninstall both ways (the CLI's `lagom uninstall --rc --yes` and the
-    # script's `--uninstall`), asserting at every step. This is the
-    # end-to-end Mac test — a runner is the closest thing to the user's
-    # machine the project has.
+    # The one-command installer (install.sh), run on the real OSes it serves: install the latest published release, day-one flow, then uninstall both ways (the CLI's `lagom uninstall --rc --yes` and the script's `--uninstall`), asserting at every step.
+    # This is the end-to-end Mac test: a runner is the closest thing to the user's machine the project has.
     needs: build
     strategy:
       fail-fast: false
@@ -528,18 +470,12 @@ jobs:
           "$HOME/.lagom/lagom" new hello
           cd hello
           echo you | "$HOME/.lagom/lagom" run --trace | grep "Hello, you!"
-          # No native run here: this job proves the *installer*, and the binary
-          # it installs is the latest published release, which can be older
-          # than this tree (its baked source path also exists on the runner,
-          # because the repo is checked out at exactly that path). The freshly
-          # built package's native path is install-test's job on every OS.
+          # No native run here: this job tests the installer, and the binary it installs is the latest published release, which can be older than this tree (its baked source path also exists on the runner, because the repo is checked out at exactly that path).
+          # The freshly built package's native path is install-test's job on every OS.
 
       - name: Uninstall via the script (how older installs are removed)
-        # `lagom uninstall` against the *published* binary is deliberately
-        # not asserted here: the latest release may predate that command
-        # (pre-v0.2.0 releases do). The current binary's CLI uninstall is covered by
-        # the install-test job on every supported OS; a published install is
-        # removed with install.sh --uninstall, which is what this asserts.
+        # `lagom uninstall` against the published binary is not asserted here: the latest release may predate that command (pre-v0.2.0 releases do).
+        # The current binary's CLI uninstall is covered by the install-test job on every supported OS; a published install is removed with install.sh --uninstall, which is what this asserts.
         shell: bash
         run: |
           V="$(gh api repos/${{ github.repository }}/releases/latest --jq .tag_name)"
@@ -556,11 +492,9 @@ jobs:
 
   installer-test-noclone:
     name: install.sh downloaded from the release (ubuntu-latest)
-    # The macOS/Linux promise, played exactly as the README tells it: one
-    # file from the release page's Assets (install.sh), then `sh install.sh`
-    # — no clone, no checkout. Runs after publish so it downloads the
-    # install.sh asset off the release this tag just created; `gh` is used
-    # here because the repo is private (curl would 404 without auth).
+    # The macOS/Linux install, exactly as the README tells it: one file from the release page's Assets (install.sh), then `sh install.sh`.
+    # No clone, no checkout.
+    # Runs after publish so it downloads the install.sh asset off the release this tag just created; `gh` is used here because the repo is private (curl would 404 without auth).
     needs: publish
     runs-on: ubuntu-latest
     env:
@@ -593,20 +527,15 @@ jobs:
 
   publish:
     name: publish (GitHub Release)
-    # Only a tag publishes. Every package was already machine-validated by
-    # the build job's "Validate the staged artifact" step, and install-test
-    # has executed the release page's instructions end to end on every
-    # supported OS — so what lands on the page is proven to work exactly as
-    # printed.
+    # Only a tag publishes.
+    # Every package was already machine-validated by the build job's "Validate the staged artifact" step, and install-test has executed the release page's instructions end to end on every supported OS, so what lands on the page is proven to work exactly as printed.
     needs: [build, build-linux-arm64, install-test, installer-test]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
       id-token: write
-      # actions/attest-build-provenance writes the attestation through the
-      # token; declaring `contents`/`id-token` alone sets every other scope to
-      # none, so the API answers "Resource not accessible by integration".
+      # actions/attest-build-provenance writes the attestation through the token; declaring `contents`/`id-token` alone sets every other scope to none, so the API answers "Resource not accessible by integration".
       attestations: write
     steps:
       - uses: actions/checkout@v4
@@ -625,11 +554,8 @@ jobs:
           cat sha256sums.txt
 
       - name: Sign the packages (build provenance attestation)
-        # Cryptographic provenance anyone can verify offline:
-        # `gh attestation verify <file> -R Srihan-Yeleswarapu/lagom`
-        # proves a package was built by this workflow from this commit.
-        # A tampered or re-packaged copy fails verification — that failure
-        # is the evidence a takedown needs.
+        # Cryptographic provenance anyone can verify offline: `gh attestation verify <file> -R Srihan-Yeleswarapu/lagom` proves a package was built by this workflow from this commit.
+        # A tampered or re-packaged copy fails verification; that failure is the evidence a takedown needs.
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
@@ -640,16 +566,14 @@ jobs:
             dist/lagom-macOS-x64.tar.gz
 
       - name: Build the release notes
-        # Stamp the template with the tag name (the template's __VERSION__
-        # marker) so every release ships the same install guide.
+        # Stamp the template with the tag name (the template's __VERSION__ marker) so every release ships the same install guide.
         run: |
           sed 's/__VERSION__/'"$GITHUB_REF_NAME"'/g' \
             .github/release-notes-template.md > release-notes.md
 
       - name: Verify the installers are intact in the checkout
-        # install.sh and install.ps1 ship as release assets (the one-file
-        # installers), so a corrupted or CRLF-mangled copy would poison every
-        # future install. Check the invariants before upload.
+        # install.sh and install.ps1 ship as release assets (the one-file installers), so a corrupted or CRLF-mangled copy would poison every future install.
+        # Check the invariants before upload.
         shell: bash
         run: |
           test -f install.sh
@@ -660,8 +584,7 @@ jobs:
           ! grep -q $'\r' install.ps1
           test "$(git check-attr eol -- install.sh | sed 's/.*eol: //')" = "lf"
           test "$(git check-attr eol -- install.ps1 | sed 's/.*eol: //')" = "lf"
-          # Every asset the one-liners point at must be in this release, or
-          # the printed install command 404s for everyone who reads the page.
+          # Every asset the one-liners point at must be in this release, or the printed install command 404s for everyone who reads the page.
           grep -q "releases/latest/download/install.sh" install.sh
           grep -q "releases/latest/download/install.ps1" install.ps1
           sh -n install.sh
@@ -670,8 +593,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Explicit assets: the per-OS *.sha256 files stay out of the page
-          # (the combined sha256sums.txt is the one checksum file users see).
+          # Explicit assets: the per-OS *.sha256 files stay out of the page (the combined sha256sums.txt is the one checksum file users see).
           gh release create "$GITHUB_REF_NAME" install.sh install.ps1 LICENSE.md \
             dist/lagom-Windows.zip dist/lagom-Linux.tar.gz dist/lagom-Linux-arm64.tar.gz \
             dist/lagom-macOS.tar.gz dist/lagom-macOS-x64.tar.gz dist/sha256sums.txt \
@@ -685,11 +607,9 @@ jobs:
 
   installer-test-windows:
     name: install.ps1 (windows-latest)
-    # The Windows one-liner, played exactly as the README prints it: no
-    # checkout, no Rust toolchain, nothing but the release page. Then the
-    # day-one flow, the user-PATH edit (no admin, no `setx`), and -Uninstall
-    # putting everything back. Runs after publish so the URL it downloads is
-    # the release this tag just created.
+    # The Windows one-liner, exactly as the README prints it: no checkout, no Rust toolchain, nothing but the release page.
+    # Then the day-one flow, the user-PATH edit (no admin, no `setx`), and -Uninstall putting everything back.
+    # Runs after publish so the URL it downloads is the release this tag just created.
     needs: publish
     runs-on: windows-latest
     steps:

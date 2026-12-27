@@ -1,11 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The `lagom lsp` end-to-end contract, spoken over real stdio: the framing
-//! (`Content-Length`) matters as much as the JSON, so the test drives the
-//! binary with raw bytes exactly like the editor client does — initialize,
-//! open a document, hover the multi-word name run, jump to its definition,
-//! publish an error document, shut down.
+//! The `lagom lsp` end-to-end contract, spoken over real stdio: the framing (`Content-Length`) matters as much as the JSON, so the test drives the binary with raw bytes exactly like the editor client does: initialize, open a document, hover the multi-word name run, jump to its definition, publish an error document, shut down.
 
 use std::io::{BufRead, BufReader, Read as _, Write as _};
 use std::process::{Child, Command, Stdio};
@@ -79,8 +75,7 @@ impl Session {
         serde_json::from_slice(&body).expect("the server speaks JSON")
     }
 
-    /// Read notifications (keeping the publishDiagnostics params) until the
-    /// response to the request just sent arrives.
+    /// Read notifications (keeping the publishDiagnostics params) until the response to the request just sent arrives.
     fn response_with_publishes(
         &mut self,
         publishes: &mut Vec<serde_json::Value>,
@@ -137,15 +132,15 @@ fn incremental_changes_drive_reanalysis_and_the_publish_stops_erroring() {
         "the broken document publishes errors: {erroring_publishes:?}"
     );
 
-    // One *ranged* edit fixes the call: `says` → `say`. The editor sends
-    // only the range; the server reanalyses and publishes an empty list.
+    // One ranged edit fixes the call: `says` → `say`.
+    // The editor sends only the range; the server reanalyses and publishes an empty list.
     session.notify(
         "textDocument/didChange",
         &serde_json::json!({
             "textDocument": {"uri": "file:///incr.lagom", "version": 2},
             "contentChanges": [{
-                // Replace the whole word `says` (chars 0..4) with `say` —
-                // the exercise-the-replacement-path edit.
+                // Replace the whole word `says` (chars 0..4) with `say`.
+                // This exercises the replacement path.
                 "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}},
                 "text": "say"
             }]
@@ -161,8 +156,7 @@ fn incremental_changes_drive_reanalysis_and_the_publish_stops_erroring() {
     assert_eq!(
         last["diagnostics"].as_array().expect("items").len(),
         0,
-        // The empty list is the *proof the edit landed*: only a splice into
-        // exactly `says` → `say` makes the document check clean.
+        // The empty list is the proof the edit landed: only a splice into exactly `says` → `say` makes the document check clean.
         "the fixed document publishes an empty list: {last}"
     );
     shutdown(&mut session);
@@ -194,8 +188,7 @@ fn rename_rewrites_the_function_and_every_call() {
             }
         }),
     );
-    // The leading blank line puts the header on line 1 and the call
-    // `double i` on line 7; character 19 sits inside `double`.
+    // The leading blank line puts the header on line 1 and the call `double i` on line 7; character 19 sits inside `double`.
     session.request(
         "textDocument/rename",
         &serde_json::json!({
@@ -219,7 +212,7 @@ fn rename_rewrites_the_function_and_every_call() {
         .map(|edit| edit["range"]["start"]["line"].as_i64().expect("line") as usize)
         .collect();
     assert_eq!(edits.len(), 2, "the declaration + the call: {edits:?}");
-    // `say tally` is a different name — no edit there.
+    // `say tally` is a different name; no edit there.
     assert!(lines.contains(&1), "the header line: {lines:?}");
     assert!(lines.contains(&7), "the call line: {lines:?}");
     for edit in edits {
@@ -229,7 +222,7 @@ fn rename_rewrites_the_function_and_every_call() {
             "the replacement carries the new name"
         );
     }
-    // The honest bar for a bad name: the server refuses with a message.
+    // A bad name is refused with a message.
     session.request(
         "textDocument/rename",
         &serde_json::json!({

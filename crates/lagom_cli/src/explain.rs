@@ -1,10 +1,9 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom explain <code>` — the teaching write-ups (00 §26.1/§26.2: docs in
-//! the compiler, so explanations ship with the version that emits them).
-//! M0 covers the concepts every diagnostic links to; the code index below is
-//! the full M0 diagnostic surface.
+//! `lagom explain <code>`: the teaching write-ups (00 §26.1/§26.2: docs in the compiler, so explanations ship with the version that emits them).
+//! M0 covers the concepts every diagnostic links to.
+//! The code index below is the full M0 diagnostic surface.
 
 /// The write-up for a code, if one exists.
 pub fn lookup(code: &str) -> Option<String> {
@@ -636,10 +635,8 @@ send \"hello\" to messages",
     ))
 }
 
-/// Every code the compiler emits, grouped by stage (codes are stable
-/// identifiers: E01xx lexer, E02xx parser, E03xx semantics). The M2 index is
-/// the full table, so `lagom explain <code>` is discoverable without the
-/// compiler having to fail first.
+/// Every code the compiler emits, grouped by stage (codes are stable identifiers: E01xx lexer, E02xx parser, E03xx semantics).
+/// The M2 index is the full table, so `lagom explain <code>` is discoverable without the compiler having to fail first.
 pub fn code_index() -> String {
     let mut out = String::new();
     out.push_str("  lexer   E0101–E0108: characters and text that cannot be read\n");
@@ -649,10 +646,8 @@ pub fn code_index() -> String {
     out
 }
 
-/// The runtime lesson pages (M2): the concept footers the LOM failure
-/// report links to. The report teaches one sentence at the crash site;
-/// `lagom explain R00n` carries the full write-up (docs-in-the-compiler,
-/// 26.1).
+/// The runtime lesson pages (M2): the concept footers the LOM failure report links to.
+/// The report teaches one sentence at the crash site; `lagom explain R00n` carries the full write-up (docs-in-the-compiler, 26.1).
 pub fn runtime_lesson(code: &str) -> Option<String> {
     let body = match code {
         "R001" => (
@@ -695,9 +690,8 @@ pub fn runtime_lesson(code: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    /// Doc 09's rule — the write-ups ship with the version that emits them:
-    /// the two 12.3 constraint codes have pages naming the concept, so an
-    /// emitted diagnostic never meets `no write-up yet`.
+    /// Doc 09's rule: the write-ups ship with the version that emits them.
+    /// The two 12.3 constraint codes have pages naming the concept, so an emitted diagnostic never meets `no write-up yet`.
     #[test]
     fn constraint_diagnostics_have_explain_pages() {
         for code in ["E0383", "E0384"] {
@@ -713,9 +707,7 @@ mod tests {
             );
         }
     }
-    /// The index's range strings are claims about real pages: every code a
-    /// range names must resolve, so the strings cannot drift from the
-    /// registry again (E0390 once had a page under the wrong key).
+    /// The index's range strings are claims about real pages: every code a range names must resolve, so the strings cannot drift from the registry again (E0390 once had a page under the wrong key).
     #[test]
     fn index_ranges_name_only_real_pages() {
         let idx = super::code_index();
@@ -737,13 +729,9 @@ mod tests {
         assert!(idx.contains("E0302"), "the index highlights a real code");
     }
 
-    /// The full coverage contract, enforced mechanically: every `"E####"`
-    /// literal in every compiler crate's source is an emitted diagnostic,
-    /// so every one must resolve to a teaching page. This is the rule the
-    /// write-ups ship with the version that emits them (doc 09) — an
-    /// emission added without its page fails this test, which means there
-    /// is no diagnostic the compiler can produce that `lagom explain`
-    /// cannot answer for.
+    /// The full coverage contract, enforced mechanically: every `"E####"` literal in every compiler crate's source is an emitted diagnostic, so every one must resolve to a teaching page.
+    /// The write-ups ship with the version that emits them (doc 09).
+    /// An emission added without its page fails this test, so every diagnostic the compiler can produce has a `lagom explain` page.
     #[test]
     fn every_emitted_code_has_a_page() {
         let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -757,8 +745,7 @@ mod tests {
             for entry in std::fs::read_dir(&dir).expect("crates dir").flatten() {
                 let path = entry.path();
                 if path.is_dir() {
-                    // Integration-test directories use fake codes to probe
-                    // the renderer; only the crates' source emits.
+                    // Integration-test directories use fake codes to probe the renderer; only the crates' source emits.
                     if path.file_name().map_or(false, |n| n == "tests") {
                         continue;
                     }
@@ -807,8 +794,7 @@ mod tests {
             );
         }
     }
-    /// The 11.3 protocol pages exist and teach the right shape (the option
-    /// contract that makes a walk endable).
+    /// The 11.3 protocol pages exist and teach the right shape (the option contract that makes a walk endable).
     #[test]
     fn iterable_protocol_pages_teach_the_contract() {
         for code in ["E0395", "E0396", "E0397", "E0398"] {
@@ -818,5 +804,98 @@ mod tests {
         let e397 = super::lookup("E0397").unwrap();
         assert!(e397.contains("or nothing"), "E0397 teaches the option shape");
         assert!(e397.contains("nothing"), "E0397 names the done marker");
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    const RANGES: &[(u32, u32)] = &[(101, 108), (201, 210), (330, 384), (390, 391), (393, 398)];
+
+    #[test]
+    fn every_indexed_code_resolves_to_a_complete_teaching_page() {
+        for (lo, hi) in RANGES {
+            for n in *lo..=*hi {
+                let code = format!("E0{n:03}");
+                let page = lookup(&code).unwrap_or_else(|| panic!("{code} has no page"));
+                assert!(page.starts_with(&format!("{code} — ")), "page starts with code: {page}");
+                assert!(page.contains("To fix, write:"), "{code} has no fix block: {page}");
+                assert!(page.contains("Concept:"), "{code} has no concept line: {page}");
+                assert!(page.len() > 120, "{code} page is too thin: {page}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_page_has_nonempty_sections() {
+        for (lo, hi) in RANGES {
+            for n in *lo..=*hi {
+                let code = format!("E0{n:03}");
+                let page = lookup(&code).unwrap();
+                let mut lines = page.lines();
+                let head = lines.next().unwrap();
+                assert!(head.len() > 10, "{code}: {head}");
+                // The blank line, explanation paragraph, fix block, and concept line are all present.
+                assert!(page.matches("\n\n").count() >= 3, "{code}: {page}");
+            }
+        }
+    }
+
+    #[test]
+    fn lookup_is_exact_and_case_sensitive() {
+        assert!(lookup("E0344").is_some());
+        assert!(lookup("e0344").is_none());
+        assert!(lookup(" E0344").is_none());
+        assert!(lookup("E99999").is_none());
+        assert!(lookup("NOPE").is_none());
+        assert!(lookup("").is_none());
+        assert!(lookup("R001").is_none(), "runtime lessons live in runtime_lesson");
+    }
+
+    #[test]
+    fn code_index_lists_every_stage_and_the_starter_codes() {
+        let idx = code_index();
+        for needle in [
+            "E0101–E0108",
+            "E0201–E0210",
+            "E0302, E0330–E0384, E0390–E0398",
+            "E0344",
+            "E0302",
+            "E0330",
+            "E0360",
+            "R001",
+            "R002",
+            "R003",
+            "R004",
+            "R005",
+        ] {
+            assert!(idx.contains(needle), "code index missing `{needle}`: {idx}");
+        }
+        assert!(idx.contains("lagom explain <code>"), "{idx}");
+    }
+
+    #[test]
+    fn runtime_lessons_cover_r001_through_r005_with_full_pages() {
+        for code in ["R001", "R002", "R003", "R004", "R005"] {
+            let page = runtime_lesson(code).unwrap_or_else(|| panic!("{code} has no lesson"));
+            assert!(page.starts_with(&format!("{code} — ")), "{page}");
+            assert!(page.contains("To fix, write:"), "{page}");
+            assert!(page.contains("Concept:"), "{page}");
+            assert!(page.len() > 120, "{page}");
+        }
+        for code in ["R000", "R006", "r001", "", "E0344"] {
+            assert!(runtime_lesson(code).is_none(), "{code:?} should have no runtime lesson");
+        }
+    }
+
+    #[test]
+    fn sample_pages_name_their_concept_and_behavior() {
+        let missing = lookup("E0344").unwrap();
+        assert!(missing.contains("Concept:"), "{missing}");
+        let attempt = lookup("E0302").unwrap();
+        assert!(attempt.contains("attempt"), "{attempt}");
+        let one_name = lookup("E0330").unwrap();
+        assert!(one_name.contains("name") || one_name.contains("one thing"), "{one_name}");
     }
 }

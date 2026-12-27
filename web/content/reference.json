@@ -164,7 +164,7 @@
     ["lagom check [file]", "Parse and check the program, and show the teaching diagnostics."],
     ["lagom fmt [file] [--write]", "Print the canonical formatting, or rewrite the file with --write."],
     ["lagom explain <code>", "Read the teaching page for an error code."],
-    ["lagom license", "Print the license terms."],
+    ["lagom license", "Print the license text (Apache 2.0)."],
     ["lagom words [--types]", "List the reserved words, or the type surface."],
     ["lagom play", "Open the REPL and evaluate a program line by line."],
     ["lagom doc [file]", "Render ## doc comments to markdown; --check verifies >>> examples."],

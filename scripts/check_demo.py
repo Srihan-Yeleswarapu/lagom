@@ -1,6 +1,6 @@
 """Check demo.md against the real compiler: run every documented command and
-compare output with the documented transcript — the gate behind "docs and
-demos stay synchronized with real compiler behavior".
+compare output with the documented transcript. This is the gate behind "docs
+and demos stay synchronized with real compiler behavior".
 
 Conventions demo.md may use (all machine-checked here):
 - ``$ lagom run file.lagom``            -> runs with `lagom run`, no input
@@ -12,13 +12,13 @@ Every command must be self-contained: demo commands never depend on earlier
 commands (each section's setup is written into the same block).
 
 Freshness: the script rebuilds the release binary first (`cargo build
---release -p lagom_cli`), so a stale binary can never certify transcripts —
-cargo's own fingerprinting makes the no-op rebuild cheap. A failed build is
-fatal (exit 2), never a silent pass.
+--release -p lagom_cli`), so a stale binary cannot certify transcripts.
+Cargo's own fingerprinting makes the no-op rebuild cheap. A failed build is
+fatal (exit 2) and never passes silently.
 
 Milestones: a section's label (after the em-dash, last `/` token) says which
 milestone the syntax belongs to; sections labeled M0/M1+/M2+ (or unlabeled,
-which means M0) are implemented and MUST execute — there are no silent
+which means M0) are implemented and must execute. There are no silent
 skips. Sections whose title carries `` (planned)`` document syntax the
 compiler does not implement yet (the marker is part of the catalog, see the
 status legend in demo.md); they are skipped loudly, counted, and listed.
@@ -34,9 +34,8 @@ MD = os.path.join(ROOT, "demo.md")
 L = os.path.join(ROOT, "target", "release",
                  "lagom.exe" if os.name == "nt" else "lagom")
 
-# Milestones whose language the compiler implements (doc 10's roadmap:
-# M0, M1 done; M2 done). A section labeled for a later milestone is future
-# syntax: skipped, but loudly (counted and listed, never silent).
+# Milestones whose language the compiler implements (doc 10's roadmap: M0, M1 done; M2 done).
+# A section labeled for a later milestone is future syntax: skipped, but loudly (counted and listed, never silent).
 IMPLEMENTED_LABELS = {"M0", "M1+", "M2+"}
 
 def ensure_fresh_binary():
@@ -63,16 +62,15 @@ def section_label(title):
     return miles[-1] if miles else None
 
 def is_implemented(title):
-    # `(planned)` is the catalog's own marker (status legend in demo.md) for
-    # documented syntax the compiler does not implement yet.
+    # `(planned)` is the catalog's own marker (status legend in demo.md) for documented syntax the compiler does not implement yet.
     if "(planned)" in title:
         return False
     lab = section_label(title)
     return lab is None or lab in IMPLEMENTED_LABELS
 
 text = open(MD, encoding="utf8").read()
-# Split only on REAL section headings: `## <number>.` — bare `##` Lagom
-# doc-comments inside code fences also start at column 0.
+# Split only on real section headings: `## <number>.`.
+# Bare `##` Lagom doc-comments inside code fences also start at column 0.
 sections = re.split(r"\n(?=## \d+\.)", text)[1:]
 
 def extract(section):
@@ -109,11 +107,9 @@ def extract(section):
     return pairs
 
 ensure_fresh_binary()
-# Warm-up, deliberately untimed: the FIRST execution of a freshly linked
-# binary pays OS-level costs (Defender/SmartScan on Windows, page-in) that
-# can run tens of seconds — one CI run of this gate timed out on its very
-# first demo command because of it. Every timed command below then sees a
-# warm process, so the per-command timeout measures the program, not the OS.
+# Warm-up, untimed on purpose: the first execution of a freshly linked binary pays OS-level costs (Defender/SmartScan on Windows, page-in) that can run tens of seconds.
+# One CI run of this gate timed out on its very first demo command because of it.
+# Every timed command below then sees a warm process, so the per-command timeout measures the program, not the OS.
 subprocess.run([L, "version"], capture_output=True, timeout=600)
 
 ok = fail = err = 0
@@ -153,9 +149,7 @@ for sec in sections:
     for i, (src, expected, cmd, stdin) in enumerate(pairs, 1):
         path = os.path.join(tmp, f"s{i}.lagom")
         open(path, "w", encoding="utf8").write(src)
-        # File redirection, not pipes: on Windows a timed-out subprocess's
-        # grandchildren (rustc, the built program) survive the kill and hold
-        # the pipes open forever, wedging communicate() past the timeout.
+        # File redirection, not pipes: on Windows a timed-out subprocess's grandchildren (rustc, the built program) survive the kill and hold the pipes open forever, wedging communicate() past the timeout.
         # Files close with the writer's handle table and never wedge.
         in_path = os.path.join(tmp, "stdin.txt")
         open(in_path, "wb").write(stdin)
@@ -168,8 +162,7 @@ for sec in sections:
                 raw = f.read()
             r = subprocess.CompletedProcess([L, cmd], rc, raw, b"")
         except subprocess.TimeoutExpired:
-            # The direct child died late; collect whatever was produced so a
-            # slow environment shows as an error, not a wedge.
+            # The direct child died late; collect whatever was produced so a slow environment shows as an error, not a wedge.
             with open(out_path, "rb") as f:
                 raw = f.read()
             r = subprocess.CompletedProcess([L, cmd], 124, raw, b"")

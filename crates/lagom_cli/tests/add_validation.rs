@@ -1,19 +1,16 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom add` argument validation (doc 09 §8): every bad invocation fails
-//! loudly *before* anything is written — an `add` that errors must never
-//! leave a `Lagom.toml`/`Lagom.lock` behind (a stray `add --help` once
-//! wrote `--help = "0.1.0"` into a root manifest), and a path source must
-//! be a real package directory or the vendor-merge would silently merge
-//! nothing. Every currently-valid form keeps working unchanged.
+//! `lagom add` argument validation (doc 09 §8): every bad invocation fails loudly before anything is written.
+//! An `add` that errors must never leave a `Lagom.toml`/`Lagom.lock` behind (a stray `add --help` once wrote `--help = "0.1.0"` into a root manifest), and a path source must be a real package directory or the vendor-merge would silently merge nothing.
+//! Every currently-valid form keeps working unchanged.
 
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Unique temp dir per test — the tests run in parallel and share nothing.
+/// Unique temp dir per test; the tests run in parallel and share nothing.
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
 /// A fresh scratch directory with the built `lagom` aimed at it.
@@ -78,10 +75,10 @@ impl Drop for Project {
     }
 }
 
-// ------------------------------------------------- bad invocations: no writes
+// Bad invocations: no writes
 
-/// The audit's exact case: `add --help` once wrote `--help = "0.1.0"` into a
-/// manifest. Flags are rejected before anything is created.
+/// The audit's exact case: `add --help` once wrote `--help = "0.1.0"` into a manifest.
+/// Flags are rejected before anything is created.
 #[test]
 fn flags_are_rejected_without_creating_a_manifest() {
     let p = Project::new("flags");
@@ -137,10 +134,9 @@ fn too_many_arguments_are_rejected() {
     assert!(p.manifest().is_none());
 }
 
-// --------------------------------------- the one-arg path form reads the manifest
+// The one-arg path form reads the manifest
 
-/// `lagom add <path>` (one arg, a directory) names the dependency from the
-/// package's own manifest — never from the raw argument string.
+/// `lagom add <path>` (one arg, a directory) names the dependency from the package's own manifest, not from the raw argument string.
 #[test]
 fn one_arg_path_form_takes_the_name_from_the_dep_manifest() {
     let p = Project::new("onearg");
@@ -155,8 +151,7 @@ fn one_arg_path_form_takes_the_name_from_the_dep_manifest() {
     assert!(lock.contains("vendored_tools = \"vendored\""), "{lock}");
 }
 
-/// The one-arg form against a directory with no manifest fails the same way
-/// the two-arg form does — no name exists to record.
+/// The one-arg form against a directory with no manifest fails the same way the two-arg form does: no name exists to record.
 #[test]
 fn one_arg_path_form_without_a_manifest_is_rejected() {
     let p = Project::new("onearg_bare");
@@ -167,11 +162,9 @@ fn one_arg_path_form_without_a_manifest_is_rejected() {
     assert!(p.manifest().is_none());
 }
 
-// --------------------------------------------------------- valid forms unchanged
+// Valid forms unchanged
 
-/// The proven two-arg path-dep flow: add → merge → run, byte-for-byte the
-/// behavior that existed before validation (and the manifest keeps working
-/// when `[dependencies]` is not the last table).
+/// The proven two-arg path-dep flow: add → merge → run, byte-for-byte the behavior that existed before validation (and the manifest keeps working when `[dependencies]` is not the last table).
 #[test]
 fn two_arg_path_dependency_flow_unchanged() {
     let p = Project::new("golden");
@@ -183,16 +176,14 @@ fn two_arg_path_dependency_flow_unchanged() {
     let (code, out) = p.lagom(&["run"]);
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("42"), "{out}");
-    // The dep lines live under [dependencies]; the [package] name above
-    // (derived from the project directory) must have survived the rewrite.
+    // The dep lines live under [dependencies]; the [package] name above (derived from the project directory) must have survived the rewrite.
     let manifest = p.manifest().expect("manifest");
     let proj = p.dir.file_name().unwrap().to_string_lossy().to_string();
     assert!(manifest.contains(&format!("name = \"{proj}\"")), "{manifest}");
     assert!(manifest.contains("helper = \"helper\""), "{manifest}");
 }
 
-/// Registry (bare version) dependencies are unaffected, and re-adding the
-/// same name replaces the line instead of duplicating it.
+/// Registry (bare version) dependencies are unaffected, and re-adding the same name replaces the line instead of duplicating it.
 #[test]
 fn registry_version_add_and_readd_unchanged() {
     let p = Project::new("registry");
@@ -208,9 +199,7 @@ fn registry_version_add_and_readd_unchanged() {
     assert!(manifest.contains(&format!("name = \"{proj}\"")), "{manifest}");
 }
 
-/// A dep source recorded under [dependencies] must still be present after a
-/// later add rewrites the table (the duplicate-line corruption this pass
-/// fixed: the rewrite used to re-append every earlier dep line).
+/// A dep source recorded under [dependencies] must still be present after a later add rewrites the table (the duplicate-line corruption this pass fixed: the rewrite used to re-append every earlier dep line).
 #[test]
 fn second_add_replaces_the_table_without_duplicating() {
     let p = Project::new("retable");

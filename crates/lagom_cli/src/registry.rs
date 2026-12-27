@@ -1,8 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The local package registry (20.1, 28.4): content-addressed packs, a JSON
-//! index, and `lagom publish`.
+//! The local package registry (20.1, 28.4): content-addressed packs, a JSON index, and `lagom publish`.
 //!
 //! Layout of a registry root:
 //!
@@ -14,17 +13,12 @@
 //!     cards-0.1.0/        # Lagom.toml + the package's .lagom sources
 //! ```
 //!
-//! A pack's hash covers its manifest and sources in sorted name order, with
-//! each file's name and byte length included, so renaming, reordering, or
-//! editing any byte changes it. `lagom add`/`lagom build` verify the hash
-//! after copying; a mismatch leaves nothing behind and records nothing.
+//! A pack's hash covers its manifest and sources in sorted name order, with each file's name and byte length included, so renaming, reordering, or editing any byte changes it.
+//! `lagom add`/`lagom build` verify the hash after copying; a mismatch leaves nothing behind and records nothing.
 //!
-//! Honest boundary: this is the *local transport* of the registry design —
-//! a directory a team can share (a git repository of packs works as one).
-//! There is no hosted index, no authentication, and no signature: `LAGOM_
-//! REGISTRY` names the directory. The hosted `lagom.land` service, 2FA, and
-//! signed publishes remain operational work, not something this tool
-//! pretends to provide (00 §20.3, §28.4).
+//! Limits: this is the local transport of the registry design, a directory a team can share (a git repository of packs works as one).
+//! There is no hosted index, no authentication, and no signature: `LAGOM_REGISTRY` names the directory.
+//! The hosted `lagom.land` service, 2FA, and signed publishes remain operational work outside this tool (00 §20.3, §28.4).
 
 use std::path::{Path, PathBuf};
 
@@ -33,9 +27,7 @@ use serde_json::{json, Value};
 use super::args::{CliError, CliResult};
 use super::packages::{self, context, version_triple, Context, MANIFEST};
 
-/// The registry a command should use, if one is configured: an explicit
-/// `--registry` path (publish), `LAGOM_REGISTRY`, or a user-level
-/// `~/.lagom/registry` that already has an `index/` directory.
+/// The registry a command should use, if one is configured: an explicit `--registry` path (publish), `LAGOM_REGISTRY`, or a user-level `~/.lagom/registry` that already has an `index/` directory.
 pub fn configured(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(dir) = explicit {
         return Some(dir.to_path_buf());
@@ -65,15 +57,13 @@ fn index_path(root: &Path, name: &str) -> PathBuf {
 pub struct Fetched {
     /// The verified content address (`sha256:…`).
     pub hash: String,
-    /// Whether this call copied the pack (false: it was already present
-    /// and verified).
+    /// Whether this call copied the pack (false: it was already present and verified).
     pub copied: bool,
 }
 
-/// The files a pack carries: the manifest and the top-level `.lagom`
-/// sources, exactly the set a build merges. Symlinks and nested
-/// directories are refused: a pack is plain text, never a way to smuggle
-/// files outside the package.
+/// The files a pack carries: the manifest and the top-level `.lagom` sources, exactly the set a build merges.
+/// Symlinks and nested directories are refused.
+/// A pack is plain text and cannot carry files outside the package.
 fn pack_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let entries = std::fs::read_dir(dir).map_err(|e| format!("reading {}: {e}", dir.display()))?;
@@ -100,8 +90,7 @@ fn pack_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     Ok(files)
 }
 
-/// The content address of a pack: `sha256:` over its sorted files, each
-/// contributing its name, byte length, and bytes.
+/// The content address of a pack: `sha256:` over its sorted files, each contributing its name, byte length, and bytes.
 pub fn pack_hash(dir: &Path) -> Result<String, String> {
     let files = pack_files(dir)?;
     let mut canonical: Vec<u8> = Vec::new();
@@ -114,8 +103,8 @@ pub fn pack_hash(dir: &Path) -> Result<String, String> {
     Ok(format!("sha256:{}", sha256_hex(&canonical)))
 }
 
-/// Copy the pack's files into `dest` (created), leaving any other file
-/// alone. The caller verifies the hash afterwards.
+/// Copy the pack's files into `dest` (created), leaving any other file alone.
+/// The caller verifies the hash afterwards.
 fn copy_pack_files(files: &[(String, Vec<u8>)], dest: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dest).map_err(|e| format!("creating {}: {e}", dest.display()))?;
     for (name, bytes) in files {
@@ -129,8 +118,8 @@ fn value_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key)?.as_str()
 }
 
-/// Read an index file, returning `None` when the package is not in the
-/// registry. A malformed index is an error, never an empty registry.
+/// Read an index file, returning `None` when the package is not in the registry.
+/// A malformed index is an error, not an empty registry.
 fn read_index(root: &Path, name: &str) -> Result<Option<Value>, String> {
     let path = index_path(root, name);
     let text = match std::fs::read_to_string(&path) {
@@ -314,19 +303,15 @@ fn write_index(root: &Path, name: &str, index: &Value) -> CliResult {
     Ok(())
 }
 
-/// Fetch `name version` from a configured registry into the vendored pack
-/// directory. Returns `Ok(None)` when no registry (or no index entry) is
-/// configured — the caller then reports the missing pack honestly.
+/// Fetch `name version` from a configured registry into the vendored pack directory.
+/// Returns `Ok(None)` when no registry (or no index entry) is configured; the caller then reports the missing pack.
 ///
-/// `expected` is the hash the lock pins. When present it must equal the
-/// index's hash before anything is copied, so a registry that replaced a
-/// pack under the same version cannot silently change a locked build. A
-/// pack already present is verified against the same hash; a mismatch
-/// removes it so the next call can refetch, and is an error rather than a
-/// silent substitution.
+/// `expected` is the hash the lock pins.
+/// When present it must equal the index's hash before anything is copied, so a registry that replaced a pack under the same version cannot silently change a locked build.
+/// A pack already present is verified against the same hash.
+/// A mismatch removes it so the next call can refetch, and reports an error instead of substituting another pack.
 ///
-/// `ctx` is used for the shared vendor directory; the registry comes from
-/// `LAGOM_REGISTRY`/the user-level default.
+/// `ctx` is used for the shared vendor directory; the registry comes from `LAGOM_REGISTRY`/the user-level default.
 pub fn fetch_pack(
     ctx: &Context,
     name: &str,
@@ -405,9 +390,7 @@ pub fn fetch_pack(
     }))
 }
 
-// ---------------------------------------------------------------------------
 // SHA-256 (FIPS 180-4), used for content addresses only
-// ---------------------------------------------------------------------------
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -533,5 +516,255 @@ mod tests {
         assert_ne!(second, third);
         assert!(third.starts_with("sha256:"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "lagom_reg_cov_{tag}_{}_{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn sha256_matches_more_standard_vectors() {
+        assert_eq!(
+            sha256_hex(b"message digest"),
+            "f7846f55cf23e14eebeab5b4e1550cad5b509e3348fbc4efa3a1413d393cb650"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"),
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+        );
+        assert_eq!(
+            sha256_hex(&vec![b'a'; 1000]),
+            "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
+        );
+        // Length 56 and 64 force the padding to spill into an extra block.
+        assert_eq!(
+            sha256_hex(&vec![b'a'; 56]),
+            "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+        );
+        assert_eq!(
+            sha256_hex(&vec![b'a'; 64]),
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+        );
+    }
+
+    #[test]
+    fn sha256_output_is_lowercase_hex_and_one_byte_change_changes_it() {
+        let a = sha256_hex(b"lagom registry");
+        let b = sha256_hex(b"lagom registrx");
+        assert_eq!(a.len(), 64);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()), "{a}");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn pack_files_selects_manifest_and_sources_only() {
+        let dir = tmpdir("files");
+        std::fs::write(dir.join(MANIFEST), "[package]\n").unwrap();
+        std::fs::write(dir.join("b.lagom"), "say 2\n").unwrap();
+        std::fs::write(dir.join("a.lagom"), "say 1\n").unwrap();
+        std::fs::write(dir.join("README.md"), "ignored\n").unwrap();
+        std::fs::write(dir.join("notes.txt"), "ignored\n").unwrap();
+        let files = pack_files(&dir).unwrap();
+        let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["Lagom.toml", "a.lagom", "b.lagom"]);
+        assert_eq!(files[1].1, b"say 1\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_files_errors_on_missing_directory() {
+        let missing = std::env::temp_dir().join(format!("lagom_no_such_dir_{}", std::process::id()));
+        let err = pack_files(&missing).unwrap_err();
+        assert!(err.contains("reading"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pack_files_refuses_symlinks_and_directories() {
+        let dir = tmpdir("symlink");
+        let target = dir.join("real.lagom");
+        std::fs::write(&target, "say 1\n").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("link.lagom")).unwrap();
+        let err = pack_files(&dir).unwrap_err();
+        assert!(err.contains("link.lagom") && err.contains("not a regular file"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir2 = tmpdir("dirsource");
+        std::fs::create_dir_all(dir2.join("folder.lagom")).unwrap();
+        let err = pack_files(&dir2).unwrap_err();
+        assert!(err.contains("folder.lagom") && err.contains("plain files only"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn pack_hash_is_stable_and_cover_names_lengths_and_bytes() {
+        let dir = tmpdir("hash");
+        std::fs::write(dir.join(MANIFEST), "[package]\nname = \"x\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::write(dir.join("a.lagom"), "say 1\n").unwrap();
+        let first = pack_hash(&dir).unwrap();
+        assert_eq!(first, pack_hash(&dir).unwrap(), "same contents, same hash");
+        std::fs::write(dir.join("a.lagom"), "say 44\n").unwrap();
+        let edited = pack_hash(&dir).unwrap();
+        assert_ne!(first, edited, "content edit changes the hash");
+        std::fs::rename(dir.join("a.lagom"), dir.join("b.lagom")).unwrap();
+        let renamed = pack_hash(&dir).unwrap();
+        assert_ne!(edited, renamed, "renaming a file changes the hash");
+        std::fs::write(dir.join("empty.lagom"), "").unwrap();
+        let with_empty = pack_hash(&dir).unwrap();
+        assert_ne!(renamed, with_empty, "adding an empty source changes the hash");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_hash_ignores_files_outside_the_pack_contract() {
+        let dir = tmpdir("hashignore");
+        std::fs::write(dir.join(MANIFEST), "[package]\nname = \"x\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::write(dir.join("a.lagom"), "say 1\n").unwrap();
+        let before = pack_hash(&dir).unwrap();
+        std::fs::write(dir.join("README.md"), "notes\n").unwrap();
+        assert_eq!(before, pack_hash(&dir).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_pack_files_writes_all_files_and_leaves_other_files_alone() {
+        let src = tmpdir("copysrc");
+        let dest = tmpdir("copydest");
+        std::fs::write(src.join(MANIFEST), "[package]\n").unwrap();
+        std::fs::write(src.join("a.lagom"), "say 1\n").unwrap();
+        std::fs::write(dest.join("keep.txt"), "keep\n").unwrap();
+        let files = pack_files(&src).unwrap();
+        copy_pack_files(&files, &dest).unwrap();
+        assert_eq!(std::fs::read_to_string(dest.join("a.lagom")).unwrap(), "say 1\n");
+        assert_eq!(std::fs::read_to_string(dest.join("keep.txt")).unwrap(), "keep\n");
+        let fresh = dest.join("nested/new");
+        copy_pack_files(&files, &fresh).unwrap();
+        assert!(fresh.join(MANIFEST).is_file());
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn configured_uses_an_explicit_path_verbatim() {
+        let p = Path::new("/tmp/does-not-need-to-exist-registry");
+        assert_eq!(configured(Some(p)), Some(p.to_path_buf()));
+    }
+
+    #[test]
+    fn read_index_reports_missing_valid_and_malformed_files() {
+        let root = tmpdir("index");
+        assert_eq!(read_index(&root, "cards").unwrap(), None);
+        std::fs::create_dir_all(root.join("index")).unwrap();
+        std::fs::write(root.join("index").join("cards.json"), "not json").unwrap();
+        assert!(read_index(&root, "cards").unwrap_err().contains("is not JSON"));
+        std::fs::write(root.join("index").join("cards.json"), "{\"name\": \"cards\"}").unwrap();
+        assert!(read_index(&root, "cards").unwrap_err().contains("has no `versions` array"));
+        std::fs::write(
+            root.join("index").join("cards.json"),
+            "{\"name\":\"cards\",\"versions\":[{\"version\":\"0.1.0\",\"hash\":\"sha256:aa\"}]}",
+        )
+        .unwrap();
+        let index = read_index(&root, "cards").unwrap().unwrap();
+        assert_eq!(indexed_hash(&index, "0.1.0").as_deref(), Some("sha256:aa"));
+        assert_eq!(indexed_hash(&index, "0.2.0"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn indexed_hash_tolerates_missing_and_malformed_entries() {
+        assert_eq!(indexed_hash(&serde_json::json!({}), "1.0.0"), None);
+        assert_eq!(indexed_hash(&serde_json::json!({"versions": "nope"}), "1.0.0"), None);
+        assert_eq!(
+            indexed_hash(&serde_json::json!({"versions": [{"version": "1.0.0"}]}), "1.0.0"),
+            None
+        );
+        assert_eq!(
+            indexed_hash(&serde_json::json!({"versions": [{"version": 1, "hash": "x"}]}), "1"),
+            None
+        );
+    }
+
+    #[test]
+    fn write_index_writes_pretty_json_and_reads_back() {
+        let root = tmpdir("writeindex");
+        let index = serde_json::json!({
+            "name": "cards",
+            "versions": [
+                {"version": "0.2.0", "hash": "sha256:bb"},
+                {"version": "0.1.0", "hash": "sha256:aa"},
+            ]
+        });
+        write_index(&root, "cards", &index).unwrap();
+        let path = index_path(&root, "cards");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with('\n'));
+        assert!(text.contains("  \"name\": \"cards\""), "pretty printed: {text}");
+        let loaded = read_index(&root, "cards").unwrap().unwrap();
+        assert_eq!(loaded, index);
+        let leftovers: Vec<_> = std::fs::read_dir(root.join("index"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(leftovers, vec!["cards.json"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pack_and_index_paths_are_derived_from_name_and_version() {
+        assert_eq!(pack_name("cards", "0.1.0"), "cards-0.1.0");
+        assert_eq!(index_path(Path::new("/r"), "cards"), Path::new("/r/index/cards.json"));
+    }
+
+    #[test]
+    fn fetch_pack_refuses_unsafe_references_before_touching_a_registry() {
+        let dir = tmpdir("fetchbad");
+        let ctx = context(&dir);
+        for (name, version) in [
+            ("bad name", "0.1.0"),
+            ("-lead", "0.1.0"),
+            ("cards", "latest"),
+            ("cards", "0.1.0-rc1"),
+        ] {
+            let err = fetch_pack(&ctx, name, version, None).unwrap_err();
+            assert!(err.contains("not a safe registry reference"), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cmd_publish_rejects_bad_arguments_before_reading_the_project() {
+        assert!(cmd_publish(&["--help".to_string()]).is_ok());
+        assert!(cmd_publish(&["-h".to_string()]).is_ok());
+        match cmd_publish(&["--registry".to_string()]) {
+            Err(CliError::Message(m)) => assert!(m.contains("needs a directory"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        match cmd_publish(&["--to".to_string()]) {
+            Err(CliError::Message(m)) => assert!(m.contains("needs a directory"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        match cmd_publish(&["--unknown".to_string()]) {
+            Err(CliError::Message(m)) => assert!(m.contains("unknown publish flag"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        match cmd_publish(&["file.lagom".to_string()]) {
+            Err(CliError::Message(m)) => assert!(m.contains("takes no file argument"), "{m}"),
+            other => panic!("{other:?}"),
+        }
     }
 }

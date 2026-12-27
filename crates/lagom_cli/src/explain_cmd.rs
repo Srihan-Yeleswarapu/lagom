@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom explain` — the teaching write-up for an error or lesson code.
+//! `lagom explain`: the teaching write-up for an error or lesson code.
 
 use super::args::{read_source, render_failure, CliError, CliResult};
 use super::explain;
@@ -17,8 +17,7 @@ pub fn cmd_explain(rest: &[String]) -> CliResult {
         );
         return Ok(());
     };
-    // Runtime lessons (R00n) and compiler codes (E0nnn) share one command:
-    // the LOM failure report names both kinds (26.5's answer 8).
+    // Runtime lessons (R00n) and compiler codes (E0nnn) share one command: the LOM failure report names both kinds (26.5's answer 8).
     let writeup = explain::lookup(code)
         .or_else(|| explain::runtime_lesson(code));
     match writeup {
@@ -30,10 +29,8 @@ pub fn cmd_explain(rest: &[String]) -> CliResult {
             )))
         }
     }
-    // The context pass: with a file argument, the compiler runs on the file
-    // and every firing of THIS code is rendered below the page — the general
-    // rule then meets the writer's program (doc 09's ledger: the page ships
-    // the concept, the diagnostic instance ships the context).
+    // The context pass: with a file argument, the compiler runs on the file and renders every firing of this code below the page.
+    // The general rule then meets the writer's program (doc 09's ledger: the page ships the concept, the diagnostic instance ships the context).
     if let Some(path) = rest
         .get(1)
         .filter(|p| !p.starts_with('-'))
@@ -77,4 +74,87 @@ pub fn cmd_explain(rest: &[String]) -> CliResult {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_program(tag: &str, src: &str) -> std::path::PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "lagom_explain_cmd_cov_{tag}_{}_{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("prog.lagom");
+        std::fs::write(&p, src).unwrap();
+        p
+    }
+
+    #[test]
+    fn cmd_explain_without_code_lists_all_codes() {
+        assert!(cmd_explain(&[]).is_ok());
+    }
+
+    #[test]
+    fn cmd_explain_prints_compiler_and_runtime_pages() {
+        assert!(cmd_explain(&["E0344".to_string()]).is_ok());
+        assert!(cmd_explain(&["E0302".to_string()]).is_ok());
+        assert!(cmd_explain(&["R001".to_string()]).is_ok());
+        assert!(cmd_explain(&["R005".to_string()]).is_ok());
+    }
+
+    #[test]
+    fn cmd_explain_rejects_unknown_codes() {
+        match cmd_explain(&["ZZZ999".to_string()]) {
+            Err(CliError::Message(m)) => {
+                assert!(m.contains("no write-up for `ZZZ999`"), "{m}");
+                assert!(m.contains("Known codes:"), "{m}");
+                assert!(m.contains("E0344"), "{m}");
+            }
+            other => panic!("{other:?}"),
+        }
+        match cmd_explain(&["e0344".to_string()]) {
+            Err(CliError::Message(m)) => assert!(m.contains("no write-up"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn cmd_explain_context_pass_renders_matching_instances() {
+        let failing = temp_program("failing", "say nobody\nmake x equal to 1\n");
+        assert!(cmd_explain(&[
+            "E0344".to_string(),
+            failing.to_str().unwrap().to_string()
+        ])
+        .is_ok());
+        let clean = temp_program("clean", "say \"ok\"\n");
+        assert!(cmd_explain(&[
+            "E0344".to_string(),
+            clean.to_str().unwrap().to_string()
+        ])
+        .is_ok());
+        let other = temp_program("other", "make ====\n");
+        assert!(cmd_explain(&[
+            "E0344".to_string(),
+            other.to_str().unwrap().to_string()
+        ])
+        .is_ok());
+        let missing = failing.parent().unwrap().join("absent.lagom");
+        match cmd_explain(&[
+            "E0344".to_string(),
+            missing.to_str().unwrap().to_string(),
+        ]) {
+            Err(CliError::Message(m)) => assert!(m.contains("no file called"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(failing.parent().unwrap());
+        let _ = std::fs::remove_dir_all(clean.parent().unwrap());
+        let _ = std::fs::remove_dir_all(other.parent().unwrap());
+    }
 }

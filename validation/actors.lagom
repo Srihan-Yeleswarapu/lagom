@@ -1,4 +1,4 @@
-# The actor pattern (doc 06, M3) — a library pattern, not a stdlib module.
+# The actor pattern (doc 06, M3): a library pattern, not a stdlib module.
 #
 # An actor is a task that owns its state and receives requests on a typed
 # channel. Here two actors are independent: each task owns its own changing

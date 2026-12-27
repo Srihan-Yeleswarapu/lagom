@@ -1,16 +1,11 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom debug` (26.3, the M3 teaching debugger): run the program on the
-//! interpreter with line breakpoints and instruction stepping.
+//! `lagom debug` (26.3, the M3 teaching debugger): run the program on the interpreter with line breakpoints and instruction stepping.
 //!
-//! This is a terminal debugger: `--break <line>` stops before the first
-//! instruction on that line; at the prompt you can continue, step one
-//! instruction, inspect locals, print a binding, add or delete breakpoints,
-//! or quit. `--dap` switches the same evaluator to the editor adapter (doc 09
-//! §5, `dap.rs`). The paused values are the values a normal run would see,
-//! and each stop starts with the teaching pane's `what changed` summary
-//! (`teaching.rs`, shared with the adapter).
+//! This is a terminal debugger: `--break <line>` stops before the first instruction on that line; at the prompt you can continue, step one instruction, inspect locals, print a binding, add or delete breakpoints, or quit.
+//! `--dap` switches the same evaluator to the editor adapter (doc 09 §5, `dap.rs`).
+//! The paused values are the values a normal run would see, and each stop starts with the teaching pane's `what changed` summary (`teaching.rs`, shared with the adapter).
 
 use std::collections::HashSet;
 use std::io::{BufRead, Write};
@@ -27,9 +22,8 @@ pub(crate) fn line_at(src: &str, offset: usize) -> usize {
     src.as_bytes()[..end].iter().filter(|b| **b == b'\n').count() + 1
 }
 
-/// A stopped frame's display label. User functions get source-style backticks;
-/// a friendly synthetic label (already naming its owner in backticks) is left
-/// alone so the prompt does not nest punctuation.
+/// A stopped frame's display label.
+/// User functions get source-style backticks; a friendly synthetic label (already naming its owner in backticks) is left alone so the prompt does not nest punctuation.
 pub(crate) fn frame_label(function: &str) -> String {
     if function.contains('`') {
         function.to_string()
@@ -43,12 +37,10 @@ struct TermDebug {
     breaks: HashSet<usize>,
     /// Pause at the next instruction after a `step`.
     stepping: bool,
-    /// The first instruction always stops, so the prompt is reachable even
-    /// without a breakpoint.
+    /// The first instruction always stops, so the prompt is reachable even without a breakpoint.
     started: bool,
     last_line: Option<usize>,
-    /// Breakpoint lines not yet hit on the current line visit (a loop body
-    /// re-arms when control leaves the line, so it can stop again next time).
+    /// Breakpoint lines not yet hit on the current line visit (a loop body re-arms when control leaves the line, so it can stop again next time).
     armed: HashSet<usize>,
     /// The teaching pane's memory of the last stop in each function.
     tracker: ChangeTracker,
@@ -56,8 +48,7 @@ struct TermDebug {
 
 impl TermDebug {
     fn new(src: String, breaks: HashSet<usize>) -> Self {
-        // With breakpoints, run to the first one; without, stop at the first
-        // instruction so the prompt is always reachable.
+        // With breakpoints, run to the first one; without, stop at the first instruction so the prompt is always reachable.
         let started = !breaks.is_empty();
         TermDebug {
             src,
@@ -279,8 +270,7 @@ pub fn cmd_debug(rest: &[String]) -> CliResult {
 
     let path = path.unwrap_or_else(|| PathBuf::from("main.lagom"));
     if dap {
-        // The launch request may name the program, so a missing default path
-        // is a `launch` error (a DAP response), not a CLI-level failure.
+        // The launch request may name the program, so a missing default path is a `launch` error (a DAP response), not a CLI-level failure.
         return super::dap::run(path, breaks);
     }
     if !path.exists() {
@@ -306,4 +296,48 @@ pub fn cmd_debug(rest: &[String]) -> CliResult {
         println!("{line}");
     }
     report_outcome(outcome)
+}
+
+#[cfg(test)]
+mod break_parsing_tests {
+    use super::*;
+
+    fn parse(parts: &[&str]) -> Result<HashSet<usize>, CliError> {
+        parse_breaks(&parts.join(","))
+    }
+
+    #[test]
+    fn parses_comma_separated_lines_with_spaces_and_duplicates() {
+        let set = parse_breaks("1, 3,3, 7").expect("valid breaks");
+        assert_eq!(set, HashSet::from([1, 3, 7]));
+        assert_eq!(set.len(), 3);
+    }
+
+    #[test]
+    fn empty_parts_are_ignored() {
+        assert!(parse_breaks("").unwrap().is_empty());
+        assert!(parse_breaks(" , , ").unwrap().is_empty());
+        assert_eq!(parse_breaks("5,").unwrap(), HashSet::from([5]));
+    }
+
+    #[test]
+    fn zero_and_negative_lines_are_refused() {
+        match parse_breaks("0").unwrap_err() {
+            CliError::Message(m) => assert!(m.contains("start at 1"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        match parse_breaks("-1").unwrap_err() {
+            CliError::Message(m) => assert!(m.contains("needs line numbers") && m.contains("-1"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn non_numeric_parts_name_the_offending_part() {
+        match parse_breaks("2,abc").unwrap_err() {
+            CliError::Message(m) => assert!(m.contains("abc") && m.contains("line numbers"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(parse(&["1", "2"]).is_ok());
+    }
 }

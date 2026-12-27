@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom new` — start a new Lagom project directory.
+//! `lagom new`: start a new Lagom project directory.
 
 use std::path::Path;
 
@@ -24,4 +24,29 @@ pub fn cmd_new(rest: &[String]) -> CliResult {
     std::fs::write(&main, NEW_TEMPLATE).map_err(|e| CliError::Message(format!("{e}")))?;
     println!("created {name}/main.lagom — try:\n\n  cd {name}\n  lagom run");
     Ok(())
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    #[test]
+    fn cmd_new_without_a_name_prints_usage() {
+        match cmd_new(&[]) {
+            Err(CliError::Message(m)) => assert_eq!(m, "usage: lagom new <name>"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn cmd_new_rejects_path_shaped_names() {
+        for name in ["a/b", "a\\b", "..", "a..b", "../x", "/abs"] {
+            match cmd_new(&[name.to_string()]) {
+                Err(CliError::Message(m)) => {
+                    assert_eq!(m, "project names are single directory names", "{name}: {m}")
+                }
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+    }
 }

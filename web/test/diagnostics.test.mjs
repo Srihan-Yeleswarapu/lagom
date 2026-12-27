@@ -62,6 +62,22 @@ test("an end before the start is clamped to the start", () => {
   assert.equal(d.end.offset, d.start.offset);
 });
 
+test("an end position needs both endLine and endColumn", () => {
+  for (const partial of [
+    { endLine: 1, endColumn: null },
+    { endLine: 1 },
+    { endColumn: 2 },
+    { endLine: null, endColumn: 2 },
+  ]) {
+    const [d] = fromWireDiagnostics("abc", [
+      { severity: "error", line: 1, column: 1, message: "m", ...partial },
+    ]);
+    assert.equal(d.end, null, JSON.stringify(partial));
+    const [range] = toEditorRanges([d], 3);
+    assert.deepEqual(range, { from: 0, to: 1, severity: "error", message: "m" });
+  }
+});
+
 test("missing or non-array diagnostics become an empty list", () => {
   assert.deepEqual(fromWireDiagnostics("x", undefined), []);
   assert.deepEqual(fromWireDiagnostics("x", null), []);

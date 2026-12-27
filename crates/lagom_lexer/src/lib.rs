@@ -1,30 +1,19 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
 //! The Lagom lexer.
 //!
 //! Spec anchor: 00 §7.0 (lexical rules), §7.15 (phrase-tokens), doc 02 §2, docs/13 §1–2.
 //!
 //! Architecture (two passes):
-//! 1. **Logical-line pass** — physical lines are grouped into logical statements by the
-//!    continuation rule (7.0.1): a line joins the previous statement iff the previous
-//!    statement is *incomplete* at end-of-line (token-tail check per the spec: "completeness
-//!    is a property of the token at the line end") and the next line is indented deeper
-//!    than the statement's start. Joined lines are re-lexed as one unit from a joined
-//!    buffer, with spans mapped back to original file offsets.
-//! 2. **Token pass** — a simple scanner over each logical line: keyword phrases (longest
-//!    first) beat name words; name words accumulate into maximal `WordRun`s (multi-word
-//!    names are the norm, 7.0.3 — greedy resolution against bound names happens in sema).
+//! 1. Logical-line pass: physical lines are grouped into logical statements by the continuation rule (7.0.1). A line joins the previous statement iff the previous statement is incomplete at end-of-line (the token-tail check per the spec: "completeness is a property of the token at the line end") and the next line is indented deeper than the statement's start. Joined lines are re-lexed as one unit from a joined buffer, with spans mapped back to original file offsets.
+//! 2. Token pass: a simple scanner over each logical line. Keyword phrases (longest first) beat name words; name words accumulate into maximal `WordRun`s (multi-word names are the norm, 7.0.3; greedy resolution against bound names happens in sema).
 //!
-//! Phrase-tokens (`and pass the problem on`, `if it fails`, `wait for all tasks`) are
-//! single items so no name can collide with them (7.15 note) and the call grammar's
-//! greedy `and` can never consume into them.
+//! Phrase-tokens (`and pass the problem on`, `if it fails`, `wait for all tasks`) are single items so no name can collide with them (7.15 note) and the call grammar's greedy `and` can never consume into them.
 
 use lagom_diagnostics::{Diagnostic, Span};
 
-// ---------------------------------------------------------------------------
 // Token model
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Tok {
@@ -52,8 +41,8 @@ pub enum Tok {
     QuestionMark,
 }
 
-/// Keyword and reserved-phrase tokens. Keywords win lexically (7.0.3); user names
-/// may not collide with them.
+/// Keyword and reserved-phrase tokens.
+/// Keywords win lexically (7.0.3); user names may not collide with them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kw {
     // declarations & statements
@@ -77,7 +66,7 @@ pub enum Kw {
     Stop,
     Next,
     Function,
-    /// `export` (17.3) — a C-ABI entry-point declaration head.
+    /// `export` (17.3): a C-ABI entry-point declaration head.
     Export,
     Takes,
     Called,
@@ -97,52 +86,51 @@ pub enum Kw {
     Structure,
     Has,
     OfType,
-    /// `class` (10.2) — a class declaration head.
+    /// `class` (10.2): a class declaration head.
     Class,
-    /// `can` (10.2) — a method declaration head. The phrase `can fail` wins
-    /// over this in every context, so the function-clause spelling is safe.
+    /// `can` (10.2): a method declaration head.
+    /// The phrase `can fail` wins over this in every context, so the function-clause spelling is safe.
     Can,
-    /// `construction` (10.3) — a named-constructor clause head.
+    /// `construction` (10.3): a named-constructor clause head.
     Construction,
-    /// `before last reference disappears` (10.4) — the finalizer clause head.
+    /// `before last reference disappears` (10.4): the finalizer clause head.
     BeforeLastReferenceDisappears,
-    /// `extends` (10.5) — single inheritance, the only inheritance word.
+    /// `extends` (10.5): single inheritance, the only inheritance word.
     Extends,
-    /// `interface` (10.6) — the substitution-contract declaration head.
+    /// `interface` (10.6): the substitution-contract declaration head.
     Interface,
-    /// `does` (10.6) — interface conformance on a class header.
+    /// `does` (10.6): interface conformance on a class header.
     Does,
     StartTask,
     KeepGoing,
     WaitForAllTasks,
-    /// `unsafe` (18.1) — the accountability region head. Reserved so no name
-    /// can be mistaken for an escape hatch.
+    /// `unsafe` (18.1): the accountability region head.
+    /// Reserved so no name can be mistaken for an escape hatch.
     Unsafe,
-    /// `because` (18.1) — the required justification word. A phrase-token so
-    /// no name run can absorb it.
+    /// `because` (18.1): the required justification word.
+    /// A phrase-token so no name run can absorb it.
     Because,
-    /// `shared` (14.4) — a class field whose access is guarded for sharing
-    /// across tasks.
+    /// `shared` (14.4): a class field whose access is guarded for sharing across tasks.
     Shared,
-    /// `guarded` (14.4) — the head of a shared field's guard clause.
+    /// `guarded` (14.4): the head of a shared field's guard clause.
     Guarded,
-    /// `within` (9.6) — the ownership-region head.
+    /// `within` (9.6): the ownership-region head.
     Within,
-    /// `owning` (9.6) — the ownership region's tier word.
+    /// `owning` (9.6): the ownership region's tier word.
     Owning,
-    /// `owned` (9.6) — an owning-tier parameter that takes the value.
+    /// `owned` (9.6): an owning-tier parameter that takes the value.
     Owned,
-    /// `borrowed` (9.6) — an owning-tier parameter that only loans it.
+    /// `borrowed` (9.6): an owning-tier parameter that only loans it.
     Borrowed,
-    /// `C number` (17.2) — the FFI integer type (`long long`).
+    /// `C number` (17.2): the FFI integer type (`long long`).
     CNumber,
-    /// `C decimal` (17.2) — the FFI floating type (`double`).
+    /// `C decimal` (17.2): the FFI floating type (`double`).
     CDecimal,
-    /// `C string` (17.2) — a `const char *` the call may read.
+    /// `C string` (17.2): a `const char *` the call may read.
     CString,
-    /// `C library` (17.2) — the FFI declaration block's head.
+    /// `C library` (17.2): the FFI declaration block's head.
     CLibrary,
-    /// `at compile time` (16.2) — a compile-time evaluation region.
+    /// `at compile time` (16.2): a compile-time evaluation region.
     AtCompileTime,
 
     // expressions
@@ -167,14 +155,13 @@ pub enum Kw {
     True,
     False,
     Nothing,
-    /// `a new <class> with …` (10.2/10.3) — class construction. A phrase so
-    /// the article word can never be eaten as a plain name head.
+    /// `a new <class> with …` (10.2/10.3): class construction.
+    /// A phrase so the article word can never be eaten as a plain name head.
     ANew,
     AListOf,
     AMapFrom,
     AChannelOf,
     APairOf,
-
     // types & conversion-call heads (dual context: type position vs `number from …` call)
     Number,
     Decimal,
@@ -183,11 +170,9 @@ pub enum Kw {
     Random,
     Try,
     Many,
-
     // option comparisons (M0 basic options, 7.6/8.5/D-34)
     IsNothing,
     IsSomething,
-
     // prepositions (closed set, 7.15)
     Of,
     At,
@@ -195,8 +180,7 @@ pub enum Kw {
     With,
     A,
     An,
-
-    // ----- M1 (7.12 kinds/match, 11.1 lambdas, 8.5 options) -----
+    // M1 (7.12 kinds/match, 11.1 lambdas, 8.5 options)
     Kind,
     Match,
     When,
@@ -205,10 +189,10 @@ pub enum Kw {
     Where,
     It,
     Something,
-    /// `something with value <pattern>` — the option destructuring pattern (8.5, 7.15's `pattern`).
+    /// `something with value <pattern>`: the option destructuring pattern (8.5, 7.15's `pattern`).
     SomethingWithValue,
     IsA,
-    /// `or nothing` — the option-type tail word (`a text or nothing`, 8.5).
+    /// `or nothing`: the option-type tail word (`a text or nothing`, 8.5).
     OrNothing,
 }
 
@@ -230,7 +214,8 @@ pub struct LexOutput {
     pub errors: Vec<Diagnostic>,
 }
 
-/// Lex `src` into the item stream. This is the lexer's public entry point.
+/// Lex `src` into the item stream.
+/// This is the lexer's public entry point.
 pub fn lex(src: &str) -> LexOutput {
     let mut errors = Vec::new();
     let lines = logical_lines(src, &mut errors);
@@ -283,10 +268,7 @@ pub fn lex(src: &str) -> LexOutput {
         }
         // tokens of the logical line
         let (line_items, line_errors) = scan_line(line);
-        // `scan_line` works in joined-buffer coordinates, so its error spans
-        // must be mapped back to file offsets before they are reported —
-        // otherwise a lexical error on line 5 points at line 5's first
-        // character (the buffer starts at 0 for every line).
+        // `scan_line` works in joined-buffer coordinates, so its error spans must be mapped back to file offsets before they are reported. otherwise a lexical error on line 5 points at line 5's first character (the buffer starts at 0 for every line).
         for mut d in line_errors {
             d.span = line.map(d.span);
             errors.push(d);
@@ -312,18 +294,16 @@ pub fn lex(src: &str) -> LexOutput {
     LexOutput { items, errors }
 }
 
-// ---------------------------------------------------------------------------
 // Pass 1: logical lines (the continuation rule, 7.0.1)
-// ---------------------------------------------------------------------------
 
 struct LogicalLine {
     first_indent: usize,
     /// The joined text of all segments, separated by " " (or "\n"+indent inside strings).
     joined: String,
-    /// Per segment: (original byte start, original byte end). Segment i starts at
-    /// `seg_joined_start(i)` in `joined`.
+    /// Per segment: (original byte start, original byte end).
+    /// Segment i starts at `seg_joined_start(i)` in `joined`.
     segs: Vec<(usize, usize)>,
-    /// Separator inserted BEFORE each segment ("" for the first).
+    /// Separator inserted before each segment ("" for the first).
     seps: Vec<String>,
     is_doc: bool,
     doc_text: String,
@@ -339,8 +319,8 @@ impl LogicalLine {
         pos
     }
 
-    /// Map a span in `joined` coordinates back to a file span. Segment `i`
-    /// occupies joined [s, e]; the separator after it occupies [e, s_next).
+    /// Map a span in `joined` coordinates back to a file span.
+    /// Segment `i` occupies joined [s, e]; the separator after it occupies [e, s_next).
     /// Boundary positions clamp to the segment they fall in.
     fn map(&self, jspan: Span) -> Span {
         let map_one = |jp: usize| -> usize {
@@ -362,9 +342,9 @@ impl LogicalLine {
     }
 }
 
-/// Words that leave a statement incomplete when they are the last word of a line
-/// (the token-tail check of 7.0.1). Type words (`number`/`decimal`/`text`/`boolean`)
-/// are deliberately excluded — see docs/14 G-6.
+/// Words that leave a statement incomplete when they are the last word of a line (the token-tail check of 7.0.1).
+/// Type words (`number`/`decimal`/`text`/`boolean`) are deliberately excluded.
+/// See docs/14 G-6.
 const INCOMPLETE_TAIL_WORDS: &[&str] = &[
     "and", "as", "at", "attempt", "back", "by", "called", "changing", "check",
     "decrease", "divided", "each", "evenly", "for", "from", "function", "gives",
@@ -372,15 +352,10 @@ const INCOMPLETE_TAIL_WORDS: &[&str] = &[
     "modulo", "most", "not", "of", "or", "plus", "remainder", "repeat", "returns", "set",
     "structure", "takes", "test", "that", "than", "to", "use", "using",
     "while", "with",
-    // `type` is deliberately NOT a tail word: no complete line ends in bare
-    // `type` except a 12.1/12.2 type read (`returns some type`) — where
-    // continuation is exactly wrong and made that clause unparseable.
-    // M1: multi-word forms' heads/tails (7.12/11.1/8.5). `taking`, `giving`,
-    // `where` are statement/expression openers that end before their body;
-    // `match` may continue into its pattern line. `something` is NOT a tail
-    // word: `if maybe is something` is complete (8.5's bare-something test)
-    // — only `something with value` (one phrase-token) continues, and the
-    // `with` tail already covers it.
+    // `type` is deliberately not a tail word: no complete line ends in bare `type` except a 12.1/12.2 type read (`returns some type`), where continuation is exactly wrong and made that clause unparseable.
+    // M1: multi-word forms' heads/tails (7.12/11.1/8.5).
+    // `taking`, `giving`, `where` are statement/expression openers that end before their body; `match` may continue into its pattern line.
+    // `something` is not a tail word: `if maybe is something` is complete (8.5's bare-something test) Only `something with value` (one phrase-token) continues, and the `with` tail already covers it.
     "giving", "match", "taking", "where",
 ];
 
@@ -452,8 +427,7 @@ fn logical_lines(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<LogicalLine> {
         let seg_end = line_end;
         let mut continuation_of_last = false;
         if let Some(last) = out.last() {
-            // A still-open string literal continues regardless of indent (7.7):
-            // string content is not statement syntax (docs/14 G-5).
+            // A still-open string literal continues regardless of indent (7.7): string content is not statement syntax (docs/14 G-5).
             if !last.is_doc && last.string_open() {
                 continuation_of_last = true;
             } else if !last.is_doc && joins_previous(last, text) {
@@ -478,8 +452,7 @@ fn logical_lines(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<LogicalLine> {
         }
         if continuation_of_last {
             let last = out.last_mut().unwrap();
-            // separator: preserve newlines inside multi-line strings (docs/14 G-5:
-            // verbatim content, no stripping — pending doc 02's rule)
+            // separator: preserve newlines inside multi-line strings (docs/14 G-5: verbatim content, no stripping; pending doc 02's rule)
             let sep = if last.string_open() {
                 format!("\n{}", " ".repeat(indent))
             } else {
@@ -509,8 +482,8 @@ fn logical_lines(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<LogicalLine> {
 }
 
 impl LogicalLine {
-    /// Is a string literal still open at the end of the joined text? (Multi-line
-    /// strings, 7.7 — content is verbatim, docs/14 G-5.)
+    /// Is a string literal still open at the end of the joined text?
+    /// (Multi-line strings, 7.7; content is verbatim, docs/14 G-5.)
     fn string_open(&self) -> bool {
         let mut open = false;
         let mut chars = self.joined.chars().peekable();
@@ -545,8 +518,8 @@ impl LogicalLine {
         bal
     }
 
-    /// Is the statement still incomplete at end-of-line? (7.0.1: completeness is a
-    /// property of the token at the line end — approximated by the line's tail.)
+    /// Is the statement still incomplete at end-of-line?
+    /// (7.0.1: completeness is a property of the token at the line end, approximated by the line's tail.)
     fn incomplete_tail(&self) -> bool {
         if self.string_open() {
             return true;
@@ -573,8 +546,7 @@ impl LogicalLine {
             .into_iter()
             .rev()
             .collect();
-        // the take_while above stops at the first non-word char from the end; if the
-        // line ends with e.g. `5`, there is no trailing alpha word
+        // the take_while above stops at the first non-word char from the end; if the line ends with e.g. `5`, there is no trailing alpha word
         if last_word.is_empty()
             || last_word.chars().next().map_or(true, |c| c.is_ascii_digit())
         {
@@ -586,10 +558,7 @@ impl LogicalLine {
 
 /// Should `next_line_text` join `prev`?
 fn joins_previous(prev: &LogicalLine, _next_line_text: &str) -> bool {
-    // §70's frozen method form `can compare to` / `can compare to takes …`:
-    // a `can` header whose last word is the reserved `to` is a method NAME
-    // ending in `to` (the header's only legal continuation is a clause on its
-    // own line — never a `to`-phrase), so the continuation rule must not fire.
+    // §70's frozen method form `can compare to` / `can compare to takes …`: a `can` header whose last word is the reserved `to` is a method name ending in `to` (the header's only legal continuation is a clause on its own line, never a `to`-phrase), so the continuation rule must not fire.
     let joined = prev.joined.trim();
     if joined.starts_with("can ") && joined.ends_with(" to") {
         return false;
@@ -597,17 +566,14 @@ fn joins_previous(prev: &LogicalLine, _next_line_text: &str) -> bool {
     prev.incomplete_tail()
 }
 
-// ---------------------------------------------------------------------------
 // Pass 2: scan one logical line
-// ---------------------------------------------------------------------------
 
-/// Keyword phrases, LONGEST FIRST within the same starting word so the maximal
-/// phrase always wins (e.g. `is not equal to` before `not equal to` before `not`).
+/// Keyword phrases, longest first within the same starting word so the maximal phrase always wins (e.g.
+/// `is not equal to` before `not equal to` before `not`).
 const PHRASES: &[&[&str]] = &[
     &["and", "pass", "the", "problem", "on"],
     &["wait", "for", "all", "tasks"],
-    // 14.2: `start a task` and `keep going` are phrase-tokens too — no name
-    // run may absorb them, and the spawn's body-block is unambiguous.
+    // 14.2: `start a task` and `keep going` are phrase-tokens too; no name run may absorb them, and the spawn's body-block is unambiguous.
     &["start", "a", "task"],
     &["keep", "going"],
     &["a", "channel", "of"],
@@ -641,26 +607,22 @@ const PHRASES: &[&[&str]] = &[
     &["if", "it", "fails"],
     &["of", "type"],
     &["for", "each"],
-    // ----- M1 phrases (7.12/11.1/8.5) — before their single-word heads so the
-    // longest match wins (is a / with value / giving back over is/gives) -----
+    // M1 phrases (7.12/11.1/8.5) come before their single-word heads so the longest match wins (is a / with value / giving back over is/gives).
     &["something", "with", "value"],
     &["giving", "back"],
     &["is", "a"],
     &["or", "nothing"],
-    // M2 classes (10.2): `a new` before the single-word `a` so the article
-    // belongs to the construction phrase; `can` after `can fail`.
+    // M2 classes (10.2): `a new` before the single-word `a` so the article belongs to the construction phrase; `can` after `can fail`.
     &["a", "new"],
-    // 10.4: the finalizer header — four plain words, matched as one phrase
-    // before any single-word head (10.2 comment applies: longest match wins).
+    // 10.4: the finalizer header is four plain words, matched as one phrase before any single-word head (10.2 comment applies: longest match wins).
     &["before", "last", "reference", "disappears"],
     &["unsafe"],
     &["because"],
-    // 14.4: the guarded-field vocabulary (a closed phrase set — the guard's
-    // subject is always the built-in `lock`, parsed by name).
+    // 14.4: the guarded-field vocabulary (a closed phrase set; the guard's subject is always the built-in `lock`, parsed by name).
     &["shared"],
     &["guarded"],
-    // 9.6: ownership-region vocabulary. `owned`/`borrowed` are parameter
-    // modes, so they are reserved like every other clause word.
+    // 9.6: ownership-region vocabulary.
+    // `owned`/`borrowed` are parameter modes, so they are reserved like every other clause word.
     &["within"],
     &["owning"],
     &["owned"],
@@ -782,8 +744,7 @@ fn phrase_kw(phrase: &[&str]) -> Kw {
         ["extends"] => Extends,
         ["interface"] => Interface,
         ["does"] => Does,
-        // 14.2 structured tasks: `start a task` is a phrase-token so no name
-        // run can absorb it; `wait for all tasks` already is one above.
+        // 14.2 structured tasks: `start a task` is a phrase-token so no name run can absorb it; `wait for all tasks` already is one above.
         ["start", "a", "task"] => StartTask,
         ["keep", "going"] => KeepGoing,
         ["kind"] => Kind,
@@ -870,64 +831,59 @@ struct LineScan {
 
 /// The Lagom spelling for punctuation that arrives from another language.
 ///
-/// A student who writes `[1, 2, 3]` is not making a syntax error in the
-/// abstract — they are writing a different language's habit. The teaching
-/// rule (00 §26.2) says the diagnostic should name the Lagom way, so every
-/// common foreign character carries a hint in three parts: the *rule*
-/// (explanation), a one-statement rewrite (fix, rendered as Lagom source),
-/// and *why the rewrite solves it* (fix_why — never a restatement of the
-/// explanation, which teaches nothing).
+/// A student who writes `[1, 2, 3]` is following another language's habit; the diagnostic should name the Lagom way (the teaching rule, 00 §26.2).
+/// So every common foreign character carries a hint in three parts: the rule (explanation), a one-statement rewrite (fix, rendered as Lagom source), and why the rewrite solves it (fix_why).
+/// The footer must not restate the explanation, because that teaches nothing.
 ///
-/// Returns `None` for characters with no standard Lagom equivalent (the
-/// plain "I do not recognize this character" message then stands).
+/// Returns `None` for characters with no standard Lagom equivalent (the plain "I do not recognize this character" message then stands).
 fn foreign_punctuation_hint(
     ch: char,
     next: Option<char>,
 ) -> Option<(&'static str, &'static str, &'static str)> {
     Some(match (ch, next) {
-        // `[1, 2, 3]` — the list literal of a dozen other languages.
+        // `[1, 2, 3]`: the list literal of a dozen other languages.
         ('[', _) | (']', _) => (
             "Lagom has no square brackets.",
             "make stuff equal to a list of 1, 2, 3",
             "Lagom writes a list as the phrase `a list of 1, 2, 3`, so the brackets had nothing to stand in for.",
         ),
-        // `{"a": 1}` — the map/dict literal.
+        // `{"a": 1}`: the map/dict literal.
         ('{', _) | ('}', _) | (':', _) => (
             "Lagom has no curly braces.",
             "make ages equal to a map from \"ana\" to 12",
             "Lagom writes a map as the phrase `a map from \"ana\" to 12`, so the braces had nothing to stand in for.",
         ),
-        // `'hi'` — single-quoted text.
+        // `'hi'`: single-quoted text.
         ('\'', _) => (
             "Text in Lagom is written with double quotes.",
             "say \"hello\"",
             "A text value starts and ends with a double quote, so the single quotes left the text open.",
         ),
-        // `!=` — Python/C inequality.
+        // `!=`: Python/C inequality.
         ('!', Some('=')) => (
             "Lagom has no `!=`.",
             "make different equal to score is not equal to 0",
             "Lagom writes comparison as the phrase `is not equal to`, so `!=` has no place in the grammar.",
         ),
-        // `!flag` — Python/C negation.
+        // `!flag`: Python/C negation.
         ('!', _) => (
             "Lagom has no `!`.",
             "make ready equal to not done",
             "Lagom writes negation as the word `not`, so `!` has no place in the grammar.",
         ),
-        // `x = 1` — assignment.
+        // `x = 1`: assignment.
         ('=', _) => (
             "Lagom has no `=`.",
             "make x equal to 1",
             "Lagom binds a name with the words `equal to`, so `=` has no place in the grammar.",
         ),
-        // `say "hi";` — statement separator.
+        // `say "hi";`: statement separator.
         (';', _) => (
             "Lagom has no semicolons.",
             "say \"hello\"",
             "One Lagom statement is one line, so the semicolon separated nothing.",
         ),
-        // `<` / `>` — ordering.
+        // `<` / `>`: ordering.
         ('<', _) => (
             "Lagom has no `<`.",
             "make small equal to score is less than 10",
@@ -938,13 +894,13 @@ fn foreign_punctuation_hint(
             "make big equal to score is greater than 10",
             "Lagom writes ordering as the phrase `is greater than`, so `>` has no place in the grammar.",
         ),
-        // `%` — remainder.
+        // `%`: remainder.
         ('%', _) => (
             "Lagom has no `%`.",
             "make rest equal to remainder of total and 2",
             "Lagom writes the remainder as the phrase `remainder of`, so `%` has no place in the grammar.",
         ),
-        // `&&` / `||` — logic.
+        // `&&` / `||`: logic.
         ('&', _) => (
             "Lagom has no `&`.",
             "make ok equal to score is greater than 10 and count is less than 3",
@@ -959,15 +915,10 @@ fn foreign_punctuation_hint(
     })
 }
 
-/// `unsafe because <reason>` — the justification is free prose, not code:
-/// 18.1's own example contains a capital (`calling a C function …`), and a
-/// reason may carry punctuation no expression would accept. Recognizing the
-/// head here lets the rest of the line be one text token without teaching the
-/// identifier scanner to accept capitals or inventing a comment syntax.
-/// Returns `(line_lead, because_start, reason_start, line_end)`; `None` when
-/// the line is not an `unsafe because` header, when the reason is empty (the
-/// parser emits E0400), or when it is quoted (the normal scanner reads it, so
-/// escapes behave).
+/// `unsafe because <reason>`: the justification is free prose, not code.
+/// 18.1's own example contains a capital (`calling a C function …`), and a reason may carry punctuation no expression would accept.
+/// Recognizing the head here lets the rest of the line be one text token without teaching the identifier scanner to accept capitals or inventing a comment syntax.
+/// Returns `(line_lead, because_start, reason_start, line_end)`; `None` when the line is not an `unsafe because` header, when the reason is empty (the parser emits E0400), or when it is quoted (the normal scanner reads it, so escapes behave).
 fn unsafe_because_head(src: &str) -> Option<(usize, usize, usize, usize)> {
     let lead = src.len() - src.trim_start().len();
     let line = src.trim_end();
@@ -996,11 +947,8 @@ fn unsafe_because_head(src: &str) -> Option<(usize, usize, usize, usize)> {
     ))
 }
 
-/// The C type vocabulary is written with a capital `C` (17.2), which the
-/// identifier scanner deliberately refuses (words are lowercase). Recognize
-/// the fixed phrases before the unknown-character path so the FFI surface can
-/// spell `C number`, `C decimal`, and `from the C library` without teaching
-/// ordinary names to start with a capital.
+/// The C type vocabulary is written with a capital `C` (17.2), which the identifier scanner deliberately refuses (words are lowercase).
+/// Recognize the fixed phrases before the unknown-character path so the FFI surface can spell `C number`, `C decimal`, and `from the C library` without teaching ordinary names to start with a capital.
 fn match_c_type(src: &str, at: usize) -> Option<(Kw, usize)> {
     let rest = src.get(at..)?;
     for (text, kw) in [
@@ -1102,9 +1050,8 @@ fn scan_line(line: &LogicalLine) -> (Vec<(Item, Span)>, Vec<Diagnostic>) {
                     format!("I do not recognize the character `{ch}`."),
                     Span::new(pos, end),
                 );
-                // A student arriving from another language writes that
-                // language's punctuation. Name the Lagom spelling instead of
-                // only refusing the character (the teaching rule, 00 §26.2).
+                // A student arriving from another language writes that language's punctuation.
+                // Name the Lagom spelling instead of only refusing the character (the teaching rule, 00 §26.2).
                 if let Some((why, fix, fix_why)) = foreign_punctuation_hint(ch, next) {
                     diag = diag
                         .with_explanation(why)
@@ -1160,9 +1107,7 @@ fn scan_string(src: &str, pos: &mut usize, sc: &mut LineScan) {
                         *pos += 1;
                     }
                     Some(b'r') => {
-                        // The CR escape (M2's sockets: HTTP headers end
-                        // CRLF — a student writing an HTTP response cannot
-                        // be told to "use the real carriage return").
+                        // The CR escape (M2's sockets: HTTP headers end CRLF; a student writing an HTTP response cannot be told to "use the real carriage return").
                         value.push('\r');
                         *pos += 1;
                     }
@@ -1244,10 +1189,9 @@ fn scan_number(src: &str, pos: &mut usize, sc: &mut LineScan) {
 
 /// Scan a maximal word sequence, splitting it into keyword phrases and name runs.
 ///
-/// Determinism (7.0.3): at each word start the longest keyword phrase wins; words
-/// that begin no phrase accumulate into the current `WordRun`. The run ends at any
-/// non-word character. Greedy resolution of a run against *bound* names happens in
-/// sema (the lexer hands the parser the raw run).
+/// Determinism (7.0.3): at each word start the longest keyword phrase wins; words that begin no phrase accumulate into the current `WordRun`.
+/// The run ends at any non-word character.
+/// Greedy resolution of a run against bound names happens in sema (the lexer hands the parser the raw run).
 fn scan_words(src: &str, pos: &mut usize, sc: &mut LineScan) {
     let bytes = src.as_bytes();
     while *pos < bytes.len() && is_word_start(bytes[*pos]) {
@@ -1272,8 +1216,7 @@ fn scan_words(src: &str, pos: &mut usize, sc: &mut LineScan) {
             }
             run.push(src[wstart..wend].to_string());
             *pos = wend;
-            // continue the run across a single space if a word follows AND neither
-            // the next word starts a phrase (checked next loop) — we always peek:
+            // continue the run across a single space if a word follows and neither the next word starts a phrase (checked next loop); we always peek:
             let mut peek = *pos;
             while peek < bytes.len() && bytes[peek] == b' ' {
                 peek += 1;
@@ -1288,14 +1231,16 @@ fn scan_words(src: &str, pos: &mut usize, sc: &mut LineScan) {
             let end = *pos;
             sc.push_tok(Tok::WordRun(run), run_start, end);
         }
-        // after a phrase we may be followed by more words (e.g. `make top score`)
+        // after a phrase we may be followed by more words (e.g.
+        // `make top score`)
         while *pos < bytes.len() && (bytes[*pos] == b' ' || bytes[*pos] == b'\t') {
             *pos += 1;
         }
     }
 }
 
-/// Match the longest keyword phrase at `at`. Returns the keyword and byte length.
+/// Match the longest keyword phrase at `at`.
+/// Returns the keyword and byte length.
 fn match_phrase(src: &str, at: usize) -> Option<(Kw, usize)> {
     let bytes = src.as_bytes();
     'outer: for phrase in PHRASES {
@@ -1332,9 +1277,7 @@ fn is_word_cont(b: u8) -> bool {
     b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'
 }
 
-// ---------------------------------------------------------------------------
-// Tests — pinned to the frozen grammar (docs/13 §1–2) and §7.0.1's invariants
-// ---------------------------------------------------------------------------
+// Tests: pinned to the frozen grammar (docs/13 §1–2) and §7.0.1's invariants
 
 #[cfg(test)]
 mod tests {
@@ -1389,7 +1332,7 @@ mod tests {
         assert!(joined.contains("welcome to Lagom!"));
     }
 
-    /// A line at the SAME indent does not join — the statement ended.
+    /// A line at the same indent does not join; the statement ended.
     #[test]
     fn continuation_no_join_same_indent() {
         let src = "make a equal to 1 plus 2\nsay a\n";
@@ -1423,8 +1366,7 @@ mod tests {
                 _ => ".",
             })
             .collect();
-        // make-line (4 items), if-line (4), INDENT say (2), DEDENT otherwise (1),
-        // INDENT say (2), DEDENT — one Newline per logical line, Eof last
+        // make-line (4 items), if-line (4), INDENT say (2), DEDENT otherwise (1), INDENT say (2), DEDENT; one Newline per logical line, Eof last
         assert_eq!(
             kinds,
             vec![".", ".", ".", ".", "NL", ".", ".", ".", ".", "NL", "INDENT", ".", ".", "NL", "DEDENT", ".", "NL", "INDENT", ".", ".", "NL", "DEDENT", "."]
@@ -1460,8 +1402,7 @@ mod tests {
         );
         assert_eq!(
             kws("attempt divide 10 and 0 and pass the problem on\n"),
-            // the first `and` is the call grammar's argument separator (flowcall's
-            // `{ "and" additive }`); the phrase-token ends the statement (7.15)
+            // the first `and` is the call grammar's argument separator (flowcall's `{ "and" additive }`); the phrase-token ends the statement (7.15)
             vec![Kw::Attempt, Kw::And, Kw::AndPassTheProblemOn]
         );
         assert_eq!(
@@ -1505,8 +1446,7 @@ mod tests {
             Item::Tok(Tok::Text(v)) => assert_eq!(v, "a\"b{n}c"),
             other => panic!("{other:?}"),
         }
-        // multi-line string (7.7): newline is content; the string continues
-        // regardless of indent (string content is not statement syntax)
+        // multi-line string (7.7): newline is content; the string continues regardless of indent (string content is not statement syntax)
         let t = toks("make long equal to \"line one\nline two\"\n");
         match &t[3] {
             Item::Tok(Tok::Text(v)) => assert_eq!(v, "line one\nline two"),
@@ -1537,7 +1477,7 @@ mod tests {
         let _ = t;
     }
 
-    /// `random from 1 to 6` — two prepositional args on one flowcall (S-7).
+    /// `random from 1 to 6`: two prepositional args on one flowcall (S-7).
     #[test]
     fn random_from_to() {
         assert_eq!(
@@ -1546,7 +1486,7 @@ mod tests {
         );
     }
 
-    /// `say`/`ask` are ordinary function names, NOT keywords (§7.1).
+    /// `say`/`ask` are ordinary function names, not keywords (§7.1).
     #[test]
     fn say_ask_are_names() {
         let t = toks("make answer equal to ask \"What is your name?\"\n");
@@ -1592,11 +1532,8 @@ mod tests {
         assert!(errors.iter().any(|e| e.code == "E0104"), "{errors:?}");
     }
 
-    /// A lexical error on a later line points at *that* line. The scanner
-    /// works in joined-buffer coordinates (each logical line restarts at 0),
-    /// so its error spans must be mapped back to file offsets — otherwise
-    /// every error after the first line was reported on line 1, pointing at
-    /// the wrong text entirely.
+    /// A lexical error on a later line points at that line.
+    /// The scanner works in joined-buffer coordinates (each logical line restarts at 0), so its error spans must be mapped back to file offsets; otherwise every error after the first line was reported on line 1, pointing at the wrong text entirely.
     #[test]
     fn lexical_error_spans_point_at_their_own_line() {
         let src = "make x equal to 1\nmake y equal to 2\nsay 'hi'\n";
@@ -1617,8 +1554,7 @@ mod tests {
         assert!(page.contains("say 'hi'"), "{page}");
     }
 
-    /// Punctuation from another language carries the Lagom spelling: the
-    /// diagnostic says what to write instead of only refusing the character.
+    /// Punctuation from another language carries the Lagom spelling: the diagnostic says what to write instead of only refusing the character.
     #[test]
     fn foreign_punctuation_names_the_lagom_spelling() {
         let (_, errors) = toks_with_errors("make xs equal to [1, 2, 3]\n");
@@ -1630,8 +1566,7 @@ mod tests {
         assert!(why.contains("square brackets"), "{why}");
         let fix = e.fix.as_deref().unwrap_or_default();
         assert!(fix.contains("a list of"), "{fix}");
-        // The causal footer says *why* the rewrite works (M2's rule) and is
-        // not a restatement of the explanation.
+        // The causal footer says why the rewrite works (M2's rule) and is not a restatement of the explanation.
         let fix_why = e.fix_why.as_deref().unwrap_or_default();
         assert!(fix_why.contains("a list of"), "{fix_why}");
         assert_ne!(fix_why, why, "the footer must not repeat the explanation");
@@ -1695,12 +1630,11 @@ mod tests {
         );
     }
 
-    // ----- M1 phrase-tokens (7.12 kinds/match, 11.1 lambdas, 8.5 options) -----
+    // M1 phrase-tokens (7.12 kinds/match, 11.1 lambdas, 8.5 options)
 
     #[test]
     fn m1_phrase_tokens() {
-        // `something with value` beats the `with` preposition; `giving back`
-        // beats a bare `gives`; `is a` beats a bare `is`.
+        // `something with value` beats the `with` preposition; `giving back` beats a bare `gives`; `is a` beats a bare `is`.
         assert_eq!(
             kws("when something with value name\n"),
             vec![Kw::When, Kw::SomethingWithValue]
@@ -1715,8 +1649,8 @@ mod tests {
         assert_eq!(kws("keep scores where it is at least 80\n"), vec![Kw::Where, Kw::It, Kw::CmpAtLeast]);
     }
 
-    /// `a shape or nothing` — the word-spelled option type (8.5): the article
-    /// and `or nothing` must not fuse into other phrases.
+    /// `a shape or nothing`: the word-spelled option type (8.5).
+    /// The article and `or nothing` must not fuse into other phrases.
     #[test]
     fn option_type_words() {
         assert_eq!(
@@ -1725,13 +1659,1352 @@ mod tests {
         );
     }
 
-    /// M1 block headers end complete (7.0.1): the block-lambda body and the
-    /// `match` arms arrive through block structure (Indent), not continuation.
+    /// M1 block headers end complete (7.0.1): the block-lambda body and the `match` arms arrive through block structure (Indent), not continuation.
     #[test]
     fn m1_block_structure() {
         let t = toks("make f equal to a function taking n\n    gives back n times 2\n");
         assert!(t.contains(&Item::Tok(Tok::Indent)), "the lambda body is a block: {t:?}");
         let t = toks("match s\n    when something\n        say \"empty\"\n");
         assert!(t.contains(&Item::Tok(Tok::Indent)), "the match arms are a block: {t:?}");
+    }
+}
+
+#[cfg(test)]
+mod coverage_phrases {
+    use super::*;
+
+    fn items(src: &str) -> Vec<Item> {
+        let out = lex(src);
+        assert!(out.errors.is_empty(), "unexpected lexer errors for {src:?}: {:?}", out.errors);
+        out.items.into_iter().map(|(i, _)| i).collect()
+    }
+
+    fn kws(src: &str) -> Vec<Kw> {
+        items(src)
+            .into_iter()
+            .filter_map(|i| match i {
+                Item::Kw(k) => Some(k),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn comparison_phrases_map_to_their_kinds() {
+        assert_eq!(kws("is equal to"), vec![Kw::CmpEqualTo]);
+        assert_eq!(kws("is not equal to"), vec![Kw::CmpNotEqualTo]);
+        assert_eq!(kws("is greater than"), vec![Kw::CmpGreaterThan]);
+        assert_eq!(kws("is less than"), vec![Kw::CmpLessThan]);
+        assert_eq!(kws("is at least"), vec![Kw::CmpAtLeast]);
+        assert_eq!(kws("is at most"), vec![Kw::CmpAtMost]);
+        assert_eq!(kws("not equal to"), vec![Kw::CmpNotEqualTo]);
+        assert_eq!(kws("equal to"), vec![Kw::EqualTo]);
+        assert_eq!(kws("greater than"), vec![Kw::CmpGreaterThan]);
+        assert_eq!(kws("less than"), vec![Kw::CmpLessThan]);
+        assert_eq!(kws("at least"), vec![Kw::CmpAtLeast]);
+        assert_eq!(kws("at most"), vec![Kw::CmpAtMost]);
+        assert_eq!(kws("is"), vec![Kw::Is]);
+        assert_eq!(kws("is a"), vec![Kw::IsA]);
+        assert_eq!(kws("is an"), vec![Kw::Is, Kw::An]);
+        assert_eq!(kws("is nothing"), vec![Kw::IsNothing]);
+        assert_eq!(kws("is something"), vec![Kw::IsSomething]);
+        assert_eq!(kws("is not"), vec![Kw::Is, Kw::Not]);
+        assert_eq!(kws("not"), vec![Kw::Not]);
+    }
+
+    #[test]
+    fn boolean_and_literal_words_are_keywords() {
+        assert_eq!(
+            kws("and or not true false nothing"),
+            vec![Kw::And, Kw::Or, Kw::Not, Kw::True, Kw::False, Kw::Nothing]
+        );
+        assert_eq!(kws("and pass the problem on"), vec![Kw::AndPassTheProblemOn]);
+        assert_eq!(kws("and"), vec![Kw::And]);
+        assert_eq!(kws("or nothing"), vec![Kw::OrNothing]);
+        assert_eq!(kws("or"), vec![Kw::Or]);
+        assert_eq!(kws("nothing"), vec![Kw::Nothing]);
+    }
+
+    #[test]
+    fn phrase_priority_prefers_longest_form() {
+        assert_eq!(kws("is a"), vec![Kw::IsA]);
+        assert_eq!(kws("is at least"), vec![Kw::CmpAtLeast]);
+        assert_eq!(kws("is at most"), vec![Kw::CmpAtMost]);
+        assert_eq!(kws("is at"), vec![Kw::Is, Kw::At]);
+        assert_eq!(kws("at compile time"), vec![Kw::AtCompileTime]);
+        assert_eq!(kws("at"), vec![Kw::At]);
+        assert_eq!(kws("divided evenly by"), vec![Kw::DividedEvenlyBy]);
+        assert_eq!(kws("divided by"), vec![Kw::DividedBy]);
+        assert_eq!(kws("remainder of"), vec![Kw::RemainderOf]);
+        assert_eq!(kws("modulo"), vec![Kw::Modulo]);
+        assert_eq!(kws("otherwise if"), vec![Kw::OtherwiseIf]);
+        assert_eq!(kws("otherwise"), vec![Kw::Otherwise]);
+        assert_eq!(kws("if it fails"), vec![Kw::IfItFails]);
+        assert_eq!(kws("if"), vec![Kw::If]);
+        assert_eq!(kws("for each"), vec![Kw::ForEach]);
+        assert_eq!(kws("for"), vec![Kw::For]);
+        assert_eq!(kws("of type"), vec![Kw::OfType]);
+        assert_eq!(kws("of"), vec![Kw::Of]);
+        assert_eq!(kws("check that"), vec![Kw::CheckThat]);
+        assert_eq!(kws("check"), vec![Kw::CheckThat]);
+        assert_eq!(kws("gives back"), vec![Kw::GiveBack]);
+        assert_eq!(kws("gives"), vec![Kw::GiveBack]);
+        assert_eq!(kws("giving back"), vec![Kw::GivingBack]);
+        assert_eq!(kws("fail with"), vec![Kw::FailWith]);
+        assert_eq!(kws("fail"), vec![Kw::FailWith]);
+        assert_eq!(kws("can fail"), vec![Kw::CanFail]);
+        assert_eq!(kws("can"), vec![Kw::Can]);
+        assert_eq!(kws("can compare to"), vec![Kw::Can, Kw::To]);
+    }
+
+    #[test]
+    fn collection_and_construction_phrases() {
+        assert_eq!(kws("a list of"), vec![Kw::AListOf]);
+        assert_eq!(kws("a map from"), vec![Kw::AMapFrom]);
+        assert_eq!(kws("a pair of"), vec![Kw::APairOf]);
+        assert_eq!(kws("a channel of"), vec![Kw::AChannelOf]);
+        assert_eq!(kws("a new"), vec![Kw::ANew]);
+        assert_eq!(kws("a"), vec![Kw::A]);
+        assert_eq!(kws("an"), vec![Kw::An]);
+        assert_eq!(kws("a list"), vec![Kw::A]);
+        assert_eq!(
+            items("a list"),
+            vec![
+                Item::Kw(Kw::A),
+                Item::Tok(Tok::WordRun(vec!["list".into()])),
+                Item::Tok(Tok::Newline),
+                Item::Tok(Tok::Eof),
+            ]
+        );
+    }
+
+    #[test]
+    fn class_interface_and_ownership_phrases() {
+        assert_eq!(
+            kws("class counter construction extends interface does"),
+            vec![
+                Kw::Class,
+                Kw::Construction,
+                Kw::Extends,
+                Kw::Interface,
+                Kw::Does
+            ]
+        );
+        assert_eq!(
+            kws("shared guarded within owning owned borrowed"),
+            vec![
+                Kw::Shared,
+                Kw::Guarded,
+                Kw::Within,
+                Kw::Owning,
+                Kw::Owned,
+                Kw::Borrowed
+            ]
+        );
+        assert_eq!(
+            kws("before last reference disappears"),
+            vec![Kw::BeforeLastReferenceDisappears]
+        );
+        assert_eq!(
+            kws("export function"),
+            vec![Kw::Export, Kw::Function]
+        );
+    }
+
+    #[test]
+    fn task_kind_and_control_phrases() {
+        assert_eq!(kws("start a task"), vec![Kw::StartTask]);
+        assert_eq!(kws("keep going"), vec![Kw::KeepGoing]);
+        assert_eq!(kws("wait for all tasks"), vec![Kw::WaitForAllTasks]);
+        assert_eq!(
+            kws("when something with value name"),
+            vec![Kw::When, Kw::SomethingWithValue]
+        );
+        assert_eq!(kws("something"), vec![Kw::Something]);
+        assert_eq!(
+            kws("kind match taking where it"),
+            vec![Kw::Kind, Kw::Match, Kw::Taking, Kw::Where, Kw::It]
+        );
+        assert_eq!(
+            kws("keep going now"),
+            vec![Kw::KeepGoing]
+        );
+        assert_eq!(
+            items("keep going now"),
+            vec![
+                Item::Kw(Kw::KeepGoing),
+                Item::Tok(Tok::WordRun(vec!["now".into()])),
+                Item::Tok(Tok::Newline),
+                Item::Tok(Tok::Eof),
+            ]
+        );
+    }
+
+    #[test]
+    fn declaration_and_statement_words() {
+        assert_eq!(
+            kws("make changing set increase decrease by to with changing"),
+            vec![
+                Kw::Make,
+                Kw::Changing,
+                Kw::Set,
+                Kw::Increase,
+                Kw::Decrease,
+                Kw::By,
+                Kw::To,
+                Kw::With,
+                Kw::Changing
+            ]
+        );
+        assert_eq!(
+            kws("function takes called returns structure has called"),
+            vec![
+                Kw::Function,
+                Kw::Takes,
+                Kw::Called,
+                Kw::Returns,
+                Kw::Structure,
+                Kw::Has,
+                Kw::Called
+            ]
+        );
+        assert_eq!(
+            kws("repeat times using while stop next"),
+            vec![
+                Kw::Repeat,
+                Kw::TimesWord,
+                Kw::Using,
+                Kw::While,
+                Kw::Stop,
+                Kw::Next
+            ]
+        );
+        assert_eq!(
+            kws("attempt then as use in from at"),
+            vec![
+                Kw::Attempt,
+                Kw::Then,
+                Kw::As,
+                Kw::Use,
+                Kw::In,
+                Kw::From,
+                Kw::At
+            ]
+        );
+        assert_eq!(
+            kws("number decimal text boolean random try many test"),
+            vec![
+                Kw::Number,
+                Kw::Decimal,
+                Kw::Text,
+                Kw::Boolean,
+                Kw::Random,
+                Kw::Try,
+                Kw::Many,
+                Kw::Test
+            ]
+        );
+        assert_eq!(
+            kws("plus minus times plus"),
+            vec![Kw::Plus, Kw::Minus, Kw::TimesWord, Kw::Plus]
+        );
+    }
+
+    #[test]
+    fn phrase_table_is_complete_and_consistent() {
+        for phrase in PHRASES {
+            if phrase.is_empty() {
+                continue;
+            }
+            let text = phrase.join(" ");
+            let (kw, len) = match_phrase(&text, 0)
+                .unwrap_or_else(|| panic!("phrase {text:?} must match at offset 0"));
+            assert_eq!(len, text.len(), "phrase {text:?} consumed the whole text");
+            assert_eq!(kw, phrase_kw(phrase), "phrase {text:?} maps to its kind");
+        }
+    }
+
+    #[test]
+    fn words_that_merely_start_like_keywords_stay_word_runs() {
+        let src = "orange island nothingness canary format into";
+        assert_eq!(
+            items(src),
+            vec![
+                Item::Tok(Tok::WordRun(vec![
+                    "orange".into(),
+                    "island".into(),
+                    "nothingness".into(),
+                    "canary".into(),
+                    "format".into(),
+                    "into".into()
+                ])),
+                Item::Tok(Tok::Newline),
+                Item::Tok(Tok::Eof),
+            ]
+        );
+    }
+
+    #[test]
+    fn keyword_boundaries_split_word_runs() {
+        assert_eq!(
+            items("top score plus 1"),
+            vec![
+                Item::Tok(Tok::WordRun(vec!["top".into(), "score".into()])),
+                Item::Kw(Kw::Plus),
+                Item::Tok(Tok::Int(1)),
+                Item::Tok(Tok::Newline),
+                Item::Tok(Tok::Eof),
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod coverage_literals {
+    use super::*;
+
+    fn items(src: &str) -> Vec<Item> {
+        let out = lex(src);
+        assert!(out.errors.is_empty(), "unexpected lexer errors for {src:?}: {:?}", out.errors);
+        out.items.into_iter().map(|(i, _)| i).collect()
+    }
+
+    fn errors(src: &str) -> Vec<Diagnostic> {
+        lex(src).errors
+    }
+
+    fn kws(src: &str) -> Vec<Kw> {
+        items(src)
+            .into_iter()
+            .filter_map(|i| match i {
+                Item::Kw(k) => Some(k),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn texts(src: &str) -> Vec<String> {
+        items(src)
+            .into_iter()
+            .filter_map(|i| match i {
+                Item::Tok(Tok::Text(t)) => Some(t),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn integer_and_float_literals() {
+        assert_eq!(items("0"), vec![Item::Tok(Tok::Int(0)), Item::Tok(Tok::Newline), Item::Tok(Tok::Eof)]);
+        assert_eq!(items("42"), vec![Item::Tok(Tok::Int(42)), Item::Tok(Tok::Newline), Item::Tok(Tok::Eof)]);
+        assert_eq!(items("3.5"), vec![Item::Tok(Tok::Float(3.5)), Item::Tok(Tok::Newline), Item::Tok(Tok::Eof)]);
+        assert_eq!(items("0.25"), vec![Item::Tok(Tok::Float(0.25)), Item::Tok(Tok::Newline), Item::Tok(Tok::Eof)]);
+        assert_eq!(items("1.0"), vec![Item::Tok(Tok::Float(1.0)), Item::Tok(Tok::Newline), Item::Tok(Tok::Eof)]);
+        assert_eq!(items("123.456"), vec![Item::Tok(Tok::Float(123.456)), Item::Tok(Tok::Newline), Item::Tok(Tok::Eof)]);
+    }
+
+    #[test]
+    fn max_integer_is_accepted_and_overflow_reports_e0107() {
+        let max = i64::MAX.to_string();
+        assert_eq!(
+            items(&max),
+            vec![Item::Tok(Tok::Int(i64::MAX)), Item::Tok(Tok::Newline), Item::Tok(Tok::Eof)]
+        );
+        let too_big = "9223372036854775808";
+        let out = lex(too_big);
+        assert_eq!(out.errors.len(), 1, "{:?}", out.errors);
+        assert_eq!(out.errors[0].code, "E0107");
+        assert_eq!(out.errors[0].span, Span::new(0, too_big.len()));
+        assert_eq!(out.items[0].0, Item::Tok(Tok::Int(i64::MAX)));
+    }
+
+    #[test]
+    fn number_does_not_swallow_following_word_or_dot() {
+        assert_eq!(
+            items("12abc"),
+            vec![
+                Item::Tok(Tok::Int(12)),
+                Item::Tok(Tok::WordRun(vec!["abc".into()])),
+                Item::Tok(Tok::Newline),
+                Item::Tok(Tok::Eof),
+            ]
+        );
+        let errs = errors("3.");
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert_eq!(errs[0].code, "E0104");
+        assert_eq!(errs[0].span, Span::new(1, 2));
+        assert_eq!(errors(".5")[0].span, Span::new(0, 1));
+    }
+
+    #[test]
+    fn minus_is_a_token_not_part_of_a_number() {
+        let its = items("make x equal to -5");
+        assert_eq!(
+            its,
+            vec![
+                Item::Kw(Kw::Make),
+                Item::Tok(Tok::WordRun(vec!["x".into()])),
+                Item::Kw(Kw::EqualTo),
+                Item::Tok(Tok::Minus),
+                Item::Tok(Tok::Int(5)),
+                Item::Tok(Tok::Newline),
+                Item::Tok(Tok::Eof),
+            ]
+        );
+    }
+
+    #[test]
+    fn number_token_span_is_exact() {
+        let out = lex("say 123 plus 4.5\n");
+        let int_span = out
+            .items
+            .iter()
+            .find_map(|(i, s)| match i {
+                Item::Tok(Tok::Int(123)) => Some(*s),
+                _ => None,
+            })
+            .expect("int span");
+        let float_span = out
+            .items
+            .iter()
+            .find_map(|(i, s)| match i {
+                Item::Tok(Tok::Float(_)) => Some(*s),
+                _ => None,
+            })
+            .expect("float span");
+        assert_eq!(int_span, Span::new(4, 7));
+        assert_eq!(float_span, Span::new(13, 16));
+    }
+
+    #[test]
+    fn punctuation_tokens_are_distinct_from_word_operators() {
+        let its = items("(1, 2)? + - * /");
+        assert!(its.contains(&Item::Tok(Tok::LParen)));
+        assert!(its.contains(&Item::Tok(Tok::RParen)));
+        assert!(its.contains(&Item::Tok(Tok::Comma)));
+        assert!(its.contains(&Item::Tok(Tok::QuestionMark)));
+        assert!(its.contains(&Item::Tok(Tok::Plus)));
+        assert!(its.contains(&Item::Tok(Tok::Minus)));
+        assert!(its.contains(&Item::Tok(Tok::Star)));
+        assert!(its.contains(&Item::Tok(Tok::Slash)));
+        assert!(!its.iter().any(|i| matches!(i, Item::Kw(_))), "symbols must not lex as keywords: {its:?}");
+    }
+
+    #[test]
+    fn punctuation_spans_are_exact() {
+        let out = lex("(x)");
+        let its: Vec<(Item, Span)> = out.items;
+        assert_eq!(
+            its,
+            vec![
+                (Item::Tok(Tok::LParen), Span::new(0, 1)),
+                (Item::Tok(Tok::WordRun(vec!["x".into()])), Span::new(1, 2)),
+                (Item::Tok(Tok::RParen), Span::new(2, 3)),
+                (Item::Tok(Tok::Newline), Span::new(3, 3)),
+                (Item::Tok(Tok::Eof), Span::new(3, 3)),
+            ]
+        );
+    }
+
+    #[test]
+    fn all_supported_string_escapes_decode() {
+        let src = r#"say "a\nb\rc\td\"e\\f\{g\}h""#;
+        assert_eq!(texts(src), vec!["a\nb\rc\td\"e\\f{g}h".to_string()]);
+    }
+
+    #[test]
+    fn escaped_quote_does_not_close_the_string() {
+        assert_eq!(
+            texts(r#"say "he said \"hi\" now""#),
+            vec!["he said \"hi\" now".to_string()]
+        );
+        assert_eq!(texts(r#"say "a\\""#), vec!["a\\".to_string()]);
+    }
+
+    #[test]
+    fn unknown_escape_reports_e0106_at_the_escaped_character() {
+        let src = r#"say "a\qb""#;
+        let out = lex(src);
+        let e = out
+            .errors
+            .iter()
+            .find(|e| e.code == "E0106")
+            .expect("E0106");
+        assert_eq!(e.span, Span::new(src.find('q').unwrap(), src.find('q').unwrap() + 1));
+        assert!(e.explanation.is_none());
+        assert!(e.fix.is_none());
+        let text = out
+            .items
+            .iter()
+            .find_map(|(i, _)| match i {
+                Item::Tok(Tok::Text(v)) => Some(v.clone()),
+                _ => None,
+            })
+            .expect("text token");
+        assert_eq!(text, "aqb", "the unknown escape keeps the character without the backslash");
+    }
+
+    #[test]
+    fn unterminated_string_reports_e0105() {
+        for src in ["say \"oops", "say \"oops\n"] {
+            let out = lex(src);
+            let e = out
+                .errors
+                .iter()
+                .find(|e| e.code == "E0105")
+                .expect("E0105");
+            assert_eq!(e.span.start, src.find('"').unwrap());
+            let text = out
+                .items
+                .iter()
+                .find_map(|(i, _)| match i {
+                    Item::Tok(Tok::Text(v)) => Some(v.clone()),
+                    _ => None,
+                })
+                .expect("text token");
+            assert_eq!(text, "oops");
+        }
+    }
+
+    #[test]
+    fn empty_and_interpolated_strings_keep_their_text() {
+        assert_eq!(texts("say \"\""), vec!["".to_string()]);
+        assert_eq!(
+            texts("say \"hi {name} and {1 plus 2}\""),
+            vec!["hi {name} and {1 plus 2}".to_string()]
+        );
+    }
+
+    #[test]
+    fn unicode_string_content_is_preserved() {
+        assert_eq!(
+            texts("say \"h\u{e9}llo \u{1f30d} \u{2014} ok\""),
+            vec!["h\u{e9}llo \u{1f30d} \u{2014} ok".to_string()]
+        );
+    }
+
+    #[test]
+    fn multiline_string_preserves_newline_and_indentation() {
+        assert_eq!(texts("say \"one\n    two\"\n"), vec!["one\n    two".to_string()]);
+        assert_eq!(texts("say \"one\ntwo\"\n"), vec!["one\ntwo".to_string()]);
+    }
+
+    #[test]
+    fn multiline_string_joins_even_at_the_same_indent() {
+        let out = lex("say \"one\ntwo\"\n");
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let newlines = out
+            .items
+            .iter()
+            .filter(|(i, _)| *i == Item::Tok(Tok::Newline))
+            .count();
+        assert_eq!(newlines, 1, "one logical statement: {:?}", out.items);
+    }
+
+    #[test]
+    fn c_type_and_library_phrases_are_recognized() {
+        assert_eq!(kws("C number"), vec![Kw::CNumber]);
+        assert_eq!(kws("C decimal"), vec![Kw::CDecimal]);
+        assert_eq!(kws("C string"), vec![Kw::CString]);
+        assert_eq!(
+            kws("from the C library \"libsqlite3\""),
+            vec![Kw::From, Kw::CLibrary]
+        );
+        assert_eq!(
+            items("from the C library \"libsqlite3\""),
+            vec![
+                Item::Kw(Kw::From),
+                Item::Tok(Tok::WordRun(vec!["the".into()])),
+                Item::Kw(Kw::CLibrary),
+                Item::Tok(Tok::Text("libsqlite3".into())),
+                Item::Tok(Tok::Newline),
+                Item::Tok(Tok::Eof),
+            ]
+        );
+        assert_eq!(
+            kws("takes C number called n returns C decimal"),
+            vec![Kw::Takes, Kw::CNumber, Kw::Called, Kw::Returns, Kw::CDecimal]
+        );
+    }
+
+    #[test]
+    fn c_type_requires_a_word_boundary() {
+        let out = lex("C numbers");
+        assert_eq!(out.errors.len(), 1, "{:?}", out.errors);
+        assert_eq!(out.errors[0].code, "E0104");
+        assert_eq!(out.errors[0].span, Span::new(0, 1));
+        assert!(out.items.iter().any(|(i, _)| *i == Item::Tok(Tok::WordRun(vec!["numbers".into()]))));
+        assert!(out.items.iter().all(|(i, _)| *i != Item::Kw(Kw::CNumber)));
+        let out = lex("C decimalx");
+        assert_eq!(out.errors.len(), 1);
+        assert!(out.items.iter().all(|(i, _)| *i != Item::Kw(Kw::CDecimal)));
+    }
+
+    #[test]
+    fn unsafe_because_reads_the_reason_as_one_text() {
+        let src = "unsafe because calling a C function, with punctuation!";
+        let out = lex(src);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert_eq!(
+            out.items,
+            vec![
+                (Item::Kw(Kw::Unsafe), Span::new(0, 6)),
+                (Item::Kw(Kw::Because), Span::new(7, 14)),
+                (Item::Tok(Tok::Text("calling a C function, with punctuation!".into())), Span::new(15, src.len())),
+                (Item::Tok(Tok::Newline), Span::new(src.len(), src.len())),
+                (Item::Tok(Tok::Eof), Span::new(src.len(), src.len())),
+            ]
+        );
+    }
+
+    #[test]
+    fn unsafe_because_works_indented_and_maps_spans() {
+        let src = "if true\n    unsafe because raw memory access\n";
+        let out = lex(src);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let unsafe_span = out
+            .items
+            .iter()
+            .find_map(|(i, s)| if *i == Item::Kw(Kw::Unsafe) { Some(*s) } else { None })
+            .expect("unsafe");
+        assert_eq!(unsafe_span, Span::new(12, 18));
+        let reason_span = out
+            .items
+            .iter()
+            .find_map(|(i, s)| match i {
+                Item::Tok(Tok::Text(_)) => Some(*s),
+                _ => None,
+            })
+            .expect("reason");
+        assert_eq!(reason_span.start, src.find("raw").unwrap());
+        assert_eq!(reason_span.end, src.find("access").unwrap() + "access".len());
+    }
+
+    #[test]
+    fn unsafe_because_quoted_or_empty_uses_the_normal_scanner() {
+        assert_eq!(
+            items("unsafe because \"free\""),
+            vec![
+                Item::Kw(Kw::Unsafe),
+                Item::Kw(Kw::Because),
+                Item::Tok(Tok::Text("free".into())),
+                Item::Tok(Tok::Newline),
+                Item::Tok(Tok::Eof),
+            ]
+        );
+        assert_eq!(kws("unsafe because"), vec![Kw::Unsafe, Kw::Because]);
+        let out = lex("unsafe because");
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+    }
+
+    #[test]
+    fn unsafe_because_head_function_checks_its_preconditions() {
+        assert_eq!(unsafe_because_head("unsafe because ok"), Some((0, 7, 15, 17)));
+        assert_eq!(unsafe_because_head("   unsafe because ok"), Some((3, 10, 18, 20)));
+        assert_eq!(unsafe_because_head("unsafe because"), None);
+        assert_eq!(unsafe_because_head("unsafe because \"x\""), None);
+        assert_eq!(unsafe_because_head("unsafe"), None);
+        assert_eq!(unsafe_because_head("safe because x"), None);
+        assert_eq!(unsafe_because_head("unsafely because x"), None);
+        assert_eq!(unsafe_because_head("unsafe becausex"), None);
+    }
+}
+
+#[cfg(test)]
+mod coverage_layout {
+    use super::*;
+
+    fn lex_ok(src: &str) -> Vec<(Item, Span)> {
+        let out = lex(src);
+        assert!(out.errors.is_empty(), "unexpected lexer errors for {src:?}: {:?}", out.errors);
+        out.items
+    }
+
+    fn items(src: &str) -> Vec<Item> {
+        lex_ok(src).into_iter().map(|(i, _)| i).collect()
+    }
+
+    fn errors(src: &str) -> Vec<Diagnostic> {
+        lex(src).errors
+    }
+
+    fn ll(joined: &str) -> LogicalLine {
+        LogicalLine {
+            first_indent: 0,
+            joined: joined.to_string(),
+            segs: vec![(0, joined.len())],
+            seps: vec![String::new()],
+            is_doc: false,
+            doc_text: String::new(),
+        }
+    }
+
+    #[test]
+    fn empty_source_is_only_eof() {
+        let out = lex("");
+        assert!(out.errors.is_empty());
+        assert_eq!(out.items, vec![(Item::Tok(Tok::Eof), Span::new(0, 0))]);
+    }
+
+    #[test]
+    fn whitespace_and_comment_only_source_is_only_eof() {
+        let src = "   \n\n# comment\n  # indented comment\n";
+        let out = lex(src);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert_eq!(out.items, vec![(Item::Tok(Tok::Eof), Span::new(src.len(), src.len()))]);
+    }
+
+    #[test]
+    fn doc_only_source_emits_doc_then_newline() {
+        let out = lex("## hi\n");
+        assert!(out.errors.is_empty());
+        assert_eq!(
+            out.items.iter().map(|(i, _)| i.clone()).collect::<Vec<_>>(),
+            vec![Item::Tok(Tok::Doc("hi".into())), Item::Tok(Tok::Newline), Item::Tok(Tok::Eof)]
+        );
+    }
+
+    #[test]
+    fn doc_comment_trims_text_and_allows_empty_body() {
+        let its = items("##   spaced   \n##\n");
+        assert_eq!(
+            its,
+            vec![
+                Item::Tok(Tok::Doc("spaced".into())),
+                Item::Tok(Tok::Newline),
+                Item::Tok(Tok::Doc("".into())),
+                Item::Tok(Tok::Newline),
+                Item::Tok(Tok::Eof),
+            ]
+        );
+    }
+
+    #[test]
+    fn doc_comment_does_not_disturb_indentation() {
+        let its = items("if true\n    ## doc line\n    say 1\n");
+        assert_eq!(
+            its,
+            vec![
+                Item::Kw(Kw::If),
+                Item::Kw(Kw::True),
+                Item::Tok(Tok::Newline),
+                Item::Tok(Tok::Doc("doc line".into())),
+                Item::Tok(Tok::Newline),
+                Item::Tok(Tok::Indent),
+                Item::Tok(Tok::WordRun(vec!["say".into()])),
+                Item::Tok(Tok::Int(1)),
+                Item::Tok(Tok::Newline),
+                Item::Tok(Tok::Dedent),
+                Item::Tok(Tok::Eof),
+            ]
+        );
+    }
+
+    #[test]
+    fn one_space_indent_reports_e0102_and_still_indents() {
+        let out = lex("if true\n say 1\n");
+        let e = out.errors.iter().find(|e| e.code == "E0102").expect("E0102");
+        assert!(e.explanation.is_some());
+        assert!(e.fix.is_some());
+        let its: Vec<Item> = out.items.iter().map(|(i, _)| i.clone()).collect();
+        assert!(its.contains(&Item::Tok(Tok::Indent)));
+        assert!(its.contains(&Item::Tok(Tok::Dedent)));
+    }
+
+    #[test]
+    fn two_space_indent_is_accepted() {
+        let out = lex("if true\n  say 1\n");
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let indents = out.items.iter().filter(|(i, _)| *i == Item::Tok(Tok::Indent)).count();
+        let dedents = out.items.iter().filter(|(i, _)| *i == Item::Tok(Tok::Dedent)).count();
+        assert_eq!((indents, dedents), (1, 1));
+    }
+
+    #[test]
+    fn tab_indent_reports_e0101_at_the_tab() {
+        let src = "    \tsay 1\n";
+        let out = lex(src);
+        let e = out.errors.iter().find(|e| e.code == "E0101").expect("E0101");
+        assert_eq!(e.span, Span::new(4, 5));
+        assert!(e.explanation.is_some());
+        assert!(e.fix.is_some());
+        assert!(!out.errors.iter().any(|e| e.code == "E0102"), "5-space block is not sub-2: {:?}", out.errors);
+    }
+
+    #[test]
+    fn tab_only_indent_reports_both_tab_and_short_indent() {
+        let out = lex("\tsay 1\n");
+        assert!(out.errors.iter().any(|e| e.code == "E0101"));
+        assert!(out.errors.iter().any(|e| e.code == "E0102"));
+        let e = out.errors.iter().find(|e| e.code == "E0101").unwrap();
+        assert_eq!(e.span, Span::new(0, 1));
+    }
+
+    #[test]
+    fn dedent_to_unmatched_level_reports_e0103() {
+        let out = lex("if true\n        say 1\n    say 2\n");
+        let e = out.errors.iter().find(|e| e.code == "E0103").expect("E0103");
+        assert!(e.explanation.is_some());
+        assert_eq!(e.span.start, "if true\n        say 1\n    ".len());
+        assert_eq!(out.errors.iter().filter(|e| e.code == "E0103").count(), 1);
+    }
+
+    #[test]
+    fn dedent_to_a_matching_open_level_is_clean() {
+        let out = lex("if true\n    if true\n        say 1\n    say 2\n");
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let dedents = out.items.iter().filter(|(i, _)| *i == Item::Tok(Tok::Dedent)).count();
+        assert_eq!(dedents, 2, "one at say 2, one at EOF");
+    }
+
+    #[test]
+    fn dedent_multiple_levels_at_once_is_clean() {
+        let out = lex("if true\n    if true\n        say 1\nsay 2\n");
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let dedents = out.items.iter().filter(|(i, _)| *i == Item::Tok(Tok::Dedent)).count();
+        assert_eq!(dedents, 2);
+    }
+
+    #[test]
+    fn blank_and_comment_lines_inside_a_block_do_not_dedent_early() {
+        let its = items("if true\n    say 1\n\n# comment\n    say 2\n");
+        let indent_pos = its.iter().position(|i| *i == Item::Tok(Tok::Indent)).expect("indent");
+        let dedent_pos = its.iter().position(|i| *i == Item::Tok(Tok::Dedent)).expect("dedent");
+        let second_say = its
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| **i == Item::Tok(Tok::WordRun(vec!["say".into()])))
+            .map(|(idx, _)| idx)
+            .nth(1)
+            .expect("second say");
+        assert!(indent_pos < second_say);
+        assert!(second_say < dedent_pos, "the dedent must wait until after the second say: {its:?}");
+        assert_eq!(its.iter().filter(|i| **i == Item::Tok(Tok::Indent)).count(), 1);
+        assert_eq!(its.iter().filter(|i| **i == Item::Tok(Tok::Dedent)).count(), 1);
+    }
+
+    #[test]
+    fn eof_dedent_carries_the_last_line_end_span() {
+        let src = "if true\n    say 1\n";
+        let out = lex(src);
+        let dedent_span = out
+            .items
+            .iter()
+            .find_map(|(i, s)| if *i == Item::Tok(Tok::Dedent) { Some(*s) } else { None })
+            .expect("dedent");
+        assert_eq!(dedent_span, Span::new(src.len() - 1, src.len() - 1));
+        assert_eq!(out.items.last().unwrap(), &(Item::Tok(Tok::Eof), Span::new(src.len(), src.len())));
+    }
+
+    #[test]
+    fn newline_span_sits_at_end_of_the_logical_line() {
+        let out = lex("say 1\n");
+        assert_eq!(
+            out.items,
+            vec![
+                (Item::Tok(Tok::WordRun(vec!["say".into()])), Span::new(0, 3)),
+                (Item::Tok(Tok::Int(1)), Span::new(4, 5)),
+                (Item::Tok(Tok::Newline), Span::new(5, 5)),
+                (Item::Tok(Tok::Eof), Span::new(6, 6)),
+            ]
+        );
+    }
+
+    #[test]
+    fn crlf_input_lexes_the_same_as_lf() {
+        let lf = items("make x equal to 5\nsay x\n");
+        let crlf = items("make x equal to 5\r\nsay x\r\n");
+        assert_eq!(lf, crlf);
+    }
+
+    #[test]
+    fn trailing_comment_text_is_ignored_by_the_scanner() {
+        let its = items("say 1 # this is ignored\n");
+        assert_eq!(
+            its,
+            vec![
+                Item::Tok(Tok::WordRun(vec!["say".into()])),
+                Item::Tok(Tok::Int(1)),
+                Item::Tok(Tok::Newline),
+                Item::Tok(Tok::Eof),
+            ]
+        );
+    }
+
+    #[test]
+    fn trailing_symbols_continue_the_statement() {
+        for (src, expected_plus) in [
+            ("make x equal to 1 +\n    2\n", Item::Tok(Tok::Plus)),
+            ("make x equal to 1 -\n    2\n", Item::Tok(Tok::Minus)),
+            ("make x equal to 2 *\n    3\n", Item::Tok(Tok::Star)),
+            ("make x equal to 4 /\n    2\n", Item::Tok(Tok::Slash)),
+            ("make xs equal to a list of 1,\n    2\n", Item::Tok(Tok::Comma)),
+            ("make x equal to (1\n    plus 2)\n", Item::Tok(Tok::LParen)),
+        ] {
+            let out = lex(src);
+            assert!(out.errors.is_empty(), "{src:?}: {:?}", out.errors);
+            let its: Vec<Item> = out.items.iter().map(|(i, _)| i.clone()).collect();
+            assert!(its.contains(&expected_plus), "{src:?} -> {its:?}");
+            let newlines = its.iter().filter(|i| **i == Item::Tok(Tok::Newline)).count();
+            assert_eq!(newlines, 1, "{src:?} must join into one statement: {its:?}");
+            assert!(!its.contains(&Item::Tok(Tok::Indent)), "{src:?} is a continuation, not a block: {its:?}");
+        }
+    }
+
+    #[test]
+    fn every_incomplete_tail_word_continues_the_line() {
+        for word in INCOMPLETE_TAIL_WORDS {
+            let src = format!("make x equal to 1 {word}\n    say 1\n");
+            let out = lex(&src);
+            assert!(out.errors.is_empty(), "{src:?}: {:?}", out.errors);
+            let newlines = out.items.iter().filter(|(i, _)| *i == Item::Tok(Tok::Newline)).count();
+            assert_eq!(newlines, 1, "{word:?} must continue: {:?}", out.items);
+            assert!(
+                !out.items.iter().any(|(i, _)| *i == Item::Tok(Tok::Indent)),
+                "{word:?} joins as one statement, so no Indent: {:?}",
+                out.items
+            );
+        }
+    }
+
+    #[test]
+    fn complete_tail_words_do_not_continue_a_line() {
+        for word in ["number", "decimal", "text", "boolean", "type", "something", "times"] {
+            let src = format!("if x is {word}\n    say 1\n");
+            let out = lex(&src);
+            let newlines = out.items.iter().filter(|(i, _)| *i == Item::Tok(Tok::Newline)).count();
+            assert_eq!(newlines, 2, "{word:?} completes the statement: {:?}", out.items);
+            assert!(
+                out.items.iter().any(|(i, _)| *i == Item::Tok(Tok::Indent)),
+                "{word:?}: the indented line opens a block: {:?}",
+                out.items
+            );
+        }
+    }
+
+    #[test]
+    fn same_indent_after_incomplete_line_reports_e0108() {
+        let src = "make x equal to 1 plus\nsay x\n";
+        let out = lex(src);
+        let e = out.errors.iter().find(|e| e.code == "E0108").expect("E0108");
+        assert_eq!(e.span, Span::new(src.find("say").unwrap(), "say x".len() + src.find("say").unwrap()));
+        assert!(e.explanation.is_some());
+        let newlines = out.items.iter().filter(|(i, _)| *i == Item::Tok(Tok::Newline)).count();
+        assert_eq!(newlines, 2);
+    }
+
+    #[test]
+    fn blank_and_comment_lines_do_not_break_a_continuation() {
+        let src = "make x equal to 1 plus\n    # comment\n    2\n";
+        let out = lex(src);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let newlines = out.items.iter().filter(|(i, _)| *i == Item::Tok(Tok::Newline)).count();
+        assert_eq!(newlines, 1, "{:?}", out.items);
+        let ints: Vec<i64> = out
+            .items
+            .iter()
+            .filter_map(|(i, _)| match i {
+                Item::Tok(Tok::Int(v)) => Some(*v),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ints, vec![1, 2]);
+    }
+
+    #[test]
+    fn a_continuation_can_span_many_lines() {
+        let src = "make x equal to 1 plus\n    2 plus\n    3\n";
+        let its = items(src);
+        assert_eq!(its.iter().filter(|i| **i == Item::Tok(Tok::Newline)).count(), 1);
+        let ints: Vec<i64> = its
+            .iter()
+            .filter_map(|i| match i {
+                Item::Tok(Tok::Int(v)) => Some(*v),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ints, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn unbalanced_open_paren_joins_across_lines() {
+        let its = items("make x equal to (1 plus\n    2 plus\n    3)\n");
+        assert_eq!(its.iter().filter(|i| **i == Item::Tok(Tok::Newline)).count(), 1);
+    }
+
+    #[test]
+    fn closed_string_with_paren_inside_does_not_continue() {
+        let its = items("say \"(hello\"\n    say 1\n");
+        assert_eq!(its.iter().filter(|i| **i == Item::Tok(Tok::Newline)).count(), 2);
+        assert!(its.contains(&Item::Tok(Tok::Indent)));
+    }
+
+    #[test]
+    fn open_string_joins_regardless_of_next_line_indent() {
+        let out = lex("make s equal to \"a\nb\"\n");
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert_eq!(out.items.iter().filter(|(i, _)| *i == Item::Tok(Tok::Newline)).count(), 1);
+        let text = out
+            .items
+            .iter()
+            .find_map(|(i, _)| match i {
+                Item::Tok(Tok::Text(v)) => Some(v.clone()),
+                _ => None,
+            })
+            .expect("text");
+        assert_eq!(text, "a\nb");
+    }
+
+    #[test]
+    fn can_method_header_ending_in_to_does_not_continue() {
+        let src = "class counter\n    can compare to\n    takes number called n\n";
+        let out = lex(src);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert_eq!(out.items.iter().filter(|(i, _)| *i == Item::Tok(Tok::Newline)).count(), 3);
+        let kws: Vec<Kw> = out
+            .items
+            .iter()
+            .filter_map(|(i, _)| match i {
+                Item::Kw(k) => Some(*k),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kws,
+            vec![Kw::Class, Kw::Can, Kw::To, Kw::Takes, Kw::Number, Kw::Called]
+        );
+    }
+
+    #[test]
+    fn joins_previous_exception_only_applies_to_can_to_headers() {
+        let joins = |s: &str| joins_previous(&ll(s), "");
+        assert!(joins("make x equal to 1 plus"));
+        assert!(joins("make x equal to 1 to"));
+        assert!(joins("scan x to"));
+        assert!(!joins("can compare to"));
+        assert!(!joins("can to"));
+        assert!(!joins("can x"));
+        assert!(!joins("make x equal to 1"));
+    }
+
+    #[test]
+    fn incomplete_tail_direct_rules() {
+        assert!(ll("say \"open").incomplete_tail());
+        assert!(!ll("say \"closed\"").incomplete_tail());
+        assert!(ll("make x equal to (1").incomplete_tail());
+        assert!(!ll("make x equal to (1)").incomplete_tail());
+        assert!(ll("make x equal to 1 plus").incomplete_tail());
+        assert!(!ll("make x equal to 1").incomplete_tail());
+        assert!(!ll("make x equal to \"(\"").incomplete_tail());
+        assert!(!ll("   ").incomplete_tail());
+        assert!(!ll("make x equal to 123").incomplete_tail());
+        assert!(!ll("make x equal to plus123").incomplete_tail());
+        assert!(!ll("say (1))").incomplete_tail());
+    }
+
+    #[test]
+    fn string_open_and_paren_balance_ignore_escaped_and_quoted_delimiters() {
+        assert!(ll("\"a\\\"").string_open());
+        assert!(!ll("\"a\\\"b\"").string_open());
+        assert_eq!(ll("make x equal to (1").paren_balance(), 1);
+        assert_eq!(ll("make x equal to (1)").paren_balance(), 0);
+        assert_eq!(ll("say (1))").paren_balance(), -1);
+        assert_eq!(ll("make x equal to (\")\"").paren_balance(), 1);
+        assert_eq!(ll("say \"(\"").paren_balance(), 0);
+        assert_eq!(ll("say 1 # (").paren_balance(), 0);
+    }
+
+    #[test]
+    fn logical_line_map_maps_segments_and_separators() {
+        let line = LogicalLine {
+            first_indent: 4,
+            joined: "abc def".to_string(),
+            segs: vec![(10, 13), (20, 23)],
+            seps: vec![String::new(), " ".to_string()],
+            is_doc: false,
+            doc_text: String::new(),
+        };
+        assert_eq!(line.seg_joined_start(0), 0);
+        assert_eq!(line.seg_joined_start(1), 4);
+        assert_eq!(line.map(Span::new(0, 3)), Span::new(10, 13));
+        assert_eq!(line.map(Span::new(4, 7)), Span::new(20, 23));
+        assert_eq!(line.map(Span::new(0, 7)), Span::new(10, 23));
+        assert_eq!(line.map(Span::new(2, 5)), Span::new(12, 21));
+        assert_eq!(line.map(Span::new(3, 4)), Span::new(13, 20), "boundary positions clamp to their segments");
+        assert_eq!(line.map(Span::new(100, 100)).start.max(0), line.map(Span::new(100, 100)).end);
+        assert_eq!(line.map(Span::new(100, 100)), Span::new(23, 23));
+        let empty = LogicalLine {
+            first_indent: 0,
+            joined: String::new(),
+            segs: Vec::new(),
+            seps: Vec::new(),
+            is_doc: false,
+            doc_text: String::new(),
+        };
+        assert_eq!(empty.map(Span::new(0, 5)), Span::new(0, 0));
+    }
+
+    #[test]
+    fn continuation_spans_map_back_to_original_offsets() {
+        let src = "make x equal to 1 plus\n    \"two\"\n";
+        let out = lex(src);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let one = out
+            .items
+            .iter()
+            .find_map(|(i, s)| if *i == Item::Tok(Tok::Int(1)) { Some(*s) } else { None })
+            .expect("int 1");
+        assert_eq!(one.start, src.find('1').unwrap());
+        let two = out
+            .items
+            .iter()
+            .find_map(|(i, s)| match i {
+                Item::Tok(Tok::Text(_)) => Some(*s),
+                _ => None,
+            })
+            .expect("two");
+        let start = src.find("\"two\"").unwrap();
+        assert_eq!(two, Span::new(start, start + 5));
+    }
+
+    #[test]
+    fn error_inside_continuation_maps_to_its_real_offset() {
+        let src = "make x equal to 1 plus\n    $\n";
+        let out = lex(src);
+        let e = out.errors.iter().find(|e| e.code == "E0104").expect("E0104");
+        assert_eq!(e.span.start, src.find('$').unwrap());
+        assert_eq!(e.span.end, src.find('$').unwrap() + 1);
+    }
+}
+
+#[cfg(test)]
+mod coverage_errors_and_words {
+    use super::*;
+
+    fn lex_ok(src: &str) -> Vec<(Item, Span)> {
+        let out = lex(src);
+        assert!(out.errors.is_empty(), "unexpected lexer errors for {src:?}: {:?}", out.errors);
+        out.items
+    }
+
+    fn items(src: &str) -> Vec<Item> {
+        lex_ok(src).into_iter().map(|(i, _)| i).collect()
+    }
+
+    fn errors(src: &str) -> Vec<Diagnostic> {
+        lex(src).errors
+    }
+
+    #[test]
+    fn word_runs_join_spaces_and_stop_at_punctuation() {
+        assert_eq!(
+            items("foo   bar"),
+            vec![
+                Item::Tok(Tok::WordRun(vec!["foo".into(), "bar".into()])),
+                Item::Tok(Tok::Newline),
+                Item::Tok(Tok::Eof),
+            ]
+        );
+        assert_eq!(
+            items("say foo, bar"),
+            vec![
+                Item::Tok(Tok::WordRun(vec!["say".into(), "foo".into()])),
+                Item::Tok(Tok::Comma),
+                Item::Tok(Tok::WordRun(vec!["bar".into()])),
+                Item::Tok(Tok::Newline),
+                Item::Tok(Tok::Eof),
+            ]
+        );
+    }
+
+    #[test]
+    fn words_may_contain_digits_and_underscores_but_not_start_with_them() {
+        assert_eq!(
+            items("x1 _y a_b2"),
+            vec![
+                Item::Tok(Tok::WordRun(vec!["x1".into(), "_y".into(), "a_b2".into()])),
+                Item::Tok(Tok::Newline),
+                Item::Tok(Tok::Eof),
+            ]
+        );
+        assert_eq!(
+            items("_"),
+            vec![
+                Item::Tok(Tok::WordRun(vec!["_".into()])),
+                Item::Tok(Tok::Newline),
+                Item::Tok(Tok::Eof),
+            ]
+        );
+        assert_eq!(
+            items("1x"),
+            vec![
+                Item::Tok(Tok::Int(1)),
+                Item::Tok(Tok::WordRun(vec!["x".into()])),
+                Item::Tok(Tok::Newline),
+                Item::Tok(Tok::Eof),
+            ]
+        );
+    }
+
+    #[test]
+    fn uppercase_letters_are_not_word_characters() {
+        let out = lex("say Hello");
+        assert_eq!(out.errors.len(), 1, "{:?}", out.errors);
+        let e = &out.errors[0];
+        assert_eq!(e.code, "E0104");
+        assert_eq!(e.span, Span::new(4, 5));
+        let its: Vec<Item> = out.items.into_iter().map(|(i, _)| i).collect();
+        assert!(its.contains(&Item::Tok(Tok::WordRun(vec!["say".into()]))));
+        assert!(its.contains(&Item::Tok(Tok::WordRun(vec!["ello".into()]))));
+    }
+
+    #[test]
+    fn unknown_ascii_character_has_no_hint_and_exact_span() {
+        let src = "say $";
+        let errs = errors(src);
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        let e = &errs[0];
+        assert_eq!(e.code, "E0104");
+        assert!(e.message.contains('$'), "{}", e.message);
+        assert_eq!(e.span, Span::new(4, 5));
+        assert!(e.explanation.is_none());
+        assert!(e.fix.is_none());
+        assert!(e.fix_why.is_none());
+    }
+
+    #[test]
+    fn unknown_multibyte_character_span_covers_all_its_bytes() {
+        let src = "say \u{201c}hi\u{201d}";
+        let errs = errors(src);
+        assert_eq!(errs.len(), 2, "{errs:?}");
+        assert_eq!(errs[0].code, "E0104");
+        assert_eq!(errs[0].span, Span::new(4, 4 + '\u{201c}'.len_utf8()));
+        assert_eq!(errs[1].span, Span::new(4 + '\u{201c}'.len_utf8() + 2, src.len()));
+    }
+
+    #[test]
+    fn every_foreign_punctuation_character_carries_its_teaching_hint() {
+        let cases: &[(char, &str, &str)] = &[
+            ('[', "square brackets", "a list of"),
+            (']', "square brackets", "a list of"),
+            ('{', "curly braces", "a map from"),
+            ('}', "curly braces", "a map from"),
+            (':', "curly braces", "a map from"),
+            ('\'', "double quotes", "say \"hello\""),
+            ('!', "no `!`", "not done"),
+            ('=', "no `=`", "equal to"),
+            (';', "no semicolons", "say \"hello\""),
+            ('<', "no `<`", "is less than"),
+            ('>', "no `>`", "is greater than"),
+            ('%', "no `%`", "remainder of"),
+            ('&', "no `&`", "and"),
+            ('|', "no `|`", "or"),
+        ];
+        for (ch, want_why, want_fix) in cases {
+            let src = format!("x {ch} y");
+            let errs = errors(&src);
+            let e = errs.iter().find(|e| e.code == "E0104").unwrap_or_else(|| panic!("no E0104 for {ch:?}"));
+            let why = e.explanation.as_deref().unwrap_or_default();
+            let fix = e.fix.as_deref().unwrap_or_default();
+            let why2 = e.fix_why.as_deref().unwrap_or_default();
+            assert!(why.contains(want_why), "{ch:?}: why={why:?}");
+            assert!(fix.contains(want_fix), "{ch:?}: fix={fix:?}");
+            assert!(!why2.is_empty(), "{ch:?}: missing fix_why");
+            assert_ne!(why2, why, "{ch:?}: fix_why must not restate the explanation");
+        }
+    }
+
+    #[test]
+    fn bang_equals_reports_both_characters_with_the_inequality_hint() {
+        let errs = errors("a != b");
+        assert_eq!(errs.len(), 2, "{errs:?}");
+        assert_eq!(errs[0].span, Span::new(2, 3));
+        assert!(errs[0].explanation.as_deref().unwrap_or_default().contains("no `!=`"));
+        assert!(errs[0].fix.as_deref().unwrap_or_default().contains("is not equal to"));
+        assert_eq!(errs[1].span, Span::new(3, 4));
+        assert!(errs[1].explanation.as_deref().unwrap_or_default().contains("no `=`"));
+    }
+
+    #[test]
+    fn foreign_punctuation_hint_function_table_is_exact() {
+        assert!(foreign_punctuation_hint('(', None).is_none());
+        assert!(foreign_punctuation_hint('$', None).is_none());
+        assert_eq!(foreign_punctuation_hint('!', Some('=')).unwrap().0, "Lagom has no `!=`.");
+        assert_eq!(foreign_punctuation_hint('!', Some('x')).unwrap().0, "Lagom has no `!`.");
+        assert_eq!(foreign_punctuation_hint('!', None).unwrap().0, "Lagom has no `!`.");
+        assert_eq!(foreign_punctuation_hint('&', None).unwrap().0, "Lagom has no `&`.");
+        assert_eq!(foreign_punctuation_hint('|', None).unwrap().0, "Lagom has no `|`.");
+        assert_eq!(foreign_punctuation_hint('[', None).unwrap().0, "Lagom has no square brackets.");
+        assert_eq!(foreign_punctuation_hint(']', None).unwrap().0, "Lagom has no square brackets.");
+        assert_eq!(foreign_punctuation_hint('{', None).unwrap().0, "Lagom has no curly braces.");
+        assert_eq!(foreign_punctuation_hint('}', None).unwrap().0, "Lagom has no curly braces.");
+        assert_eq!(foreign_punctuation_hint(':', None).unwrap().0, "Lagom has no curly braces.");
+    }
+
+    #[test]
+    fn word_predicates_classify_ascii_exactly() {
+        for b in b'a'..=b'z' {
+            assert!(is_word_start(b), "{} should start a word", b as char);
+            assert!(is_word_cont(b), "{} should continue a word", b as char);
+        }
+        assert!(is_word_start(b'_'));
+        assert!(is_word_cont(b'_'));
+        for b in b'0'..=b'9' {
+            assert!(!is_word_start(b), "{} must not start a word", b as char);
+            assert!(is_word_cont(b), "{} should continue a word", b as char);
+        }
+        for b in [b'A', b'Z', b'-', b' ', b'.', b'\t'] {
+            assert!(!is_word_start(b));
+            assert!(!is_word_cont(b));
+        }
+    }
+
+    #[test]
+    fn match_phrase_enforces_boundaries_and_longest_match() {
+        assert!(match_phrase("island", 0).is_none());
+        assert!(match_phrase("orange", 0).is_none());
+        assert_eq!(match_phrase("is a", 0), Some((Kw::IsA, 4)));
+        assert_eq!(match_phrase("is at least", 0), Some((Kw::CmpAtLeast, 11)));
+        assert_eq!(match_phrase("is not equal to", 0), Some((Kw::CmpNotEqualTo, 15)));
+        assert_eq!(match_phrase("divided evenly by", 0), Some((Kw::DividedEvenlyBy, 17)));
+        assert_eq!(match_phrase("is  a", 0), Some((Kw::Is, 2)));
+        assert_eq!(match_phrase("x is a", 2), Some((Kw::IsA, 4)));
+    }
+
+    #[test]
+    fn complex_program_lexes_with_no_errors_and_ends_with_eof() {
+        let src = concat!(
+            "## doc\n",
+            "use math for square root\n",
+            "kind shape\n",
+            "    is a blank\n",
+            "structure point\n",
+            "    has x of type number\n",
+            "class counter\n",
+            "    has changing count of type number\n",
+            "    can add\n",
+            "        takes number called n\n",
+            "        increase count of myself by n\n",
+            "function risky\n",
+            "    returns a number or nothing\n",
+            "    can fail\n",
+            "    fail with \"no\"\n",
+            "attempt risky if it fails then\n",
+            "    say problem\n",
+            "otherwise\n",
+            "    say result\n",
+            "within owning\n",
+            "    unsafe because raw memory access\n",
+            "    say 1\n",
+            "start a task\n",
+            "    say 2\n",
+            "wait for all tasks\n",
+            "at compile time\n",
+            "    make x equal to 1\n",
+        );
+        let out = lex(src);
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert_eq!(out.items.last().unwrap().0, Item::Tok(Tok::Eof));
+        assert_eq!(out.items.last().unwrap().1, Span::new(src.len(), src.len()));
     }
 }

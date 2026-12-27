@@ -5,8 +5,7 @@
    - a dark topic bar that scrolls sideways on small screens
    - a grey lesson menu on the left (always open on wide screens, a disclosure on narrow ones)
    - a reading column with large Previous / Next buttons above and below
-   - examples and exercises as bordered "Try it" playgrounds, with the editor and
-     the output side by side on wide screens and stacked on phones */
+   - examples and exercises as bordered "Try it" playgrounds, with the editor and the output side by side on wide screens and stacked on phones */
 
 :root {
   --ink: #1a1a1a;
@@ -59,7 +58,7 @@ canvas {
   max-width: 100%;
 }
 
-/* ---------- Header ---------- */
+/* Header */
 
 .site-header {
   display: flex;
@@ -105,7 +104,7 @@ canvas {
   border-bottom-color: var(--accent);
 }
 
-/* ---------- GitHub link (top right of every page) ---------- */
+/* GitHub link (top right of every page) */
 
 .github-link {
   display: flex;
@@ -126,7 +125,7 @@ canvas {
   font-weight: 500;
 }
 
-/* ---------- Header search ---------- */
+/* Header search */
 
 .site-search {
   position: relative;
@@ -208,7 +207,7 @@ canvas {
   color: var(--muted);
 }
 
-/* ---------- Topic bar (scrolls sideways when it is too narrow) ---------- */
+/* Topic bar (scrolls sideways when it is too narrow) */
 
 .topic-bar {
   background: var(--topic-bar);
@@ -244,7 +243,7 @@ canvas {
   background: var(--accent);
 }
 
-/* ---------- Layout: lesson menu + content ---------- */
+/* Layout: lesson menu + content */
 
 .layout {
   display: block;
@@ -407,7 +406,7 @@ main h2 {
   white-space: nowrap;
 }
 
-/* ---------- Previous / Next (large, like W3Schools) ---------- */
+/* Previous / Next (large, like W3Schools) */
 
 .pager {
   display: flex;
@@ -458,7 +457,7 @@ main h2 {
   overflow-wrap: anywhere;
 }
 
-/* ---------- Lesson body and examples ---------- */
+/* Lesson body and examples */
 
 .lesson-body > p {
   margin: 0 0 1em;
@@ -591,7 +590,7 @@ main h2 {
   color: var(--bad);
 }
 
-/* ---------- Buttons ---------- */
+/* Buttons */
 
 button,
 .button-like {
@@ -660,7 +659,7 @@ button:disabled {
   margin: 0;
 }
 
-/* ---------- Try it playground ---------- */
+/* Try it playground */
 
 .playground {
   margin: 12px 0;
@@ -671,8 +670,7 @@ button:disabled {
   max-width: 100%;
 }
 
-/* The dark code bar, like the W3Schools editor toolbar. The .pg-toolbar
-   prefix on each button rule beats the generic button styles. */
+/* The dark code bar, like the W3Schools editor toolbar. The .pg-toolbar prefix on each button rule beats the generic button styles. */
 .pg-toolbar {
   display: flex;
   flex-wrap: wrap;
@@ -918,7 +916,7 @@ button:disabled {
   overflow-wrap: anywhere;
 }
 
-/* ---------- Course outline (home page) ---------- */
+/* Course outline (home page) */
 
 .page-head {
   margin-bottom: 8px;
@@ -996,7 +994,7 @@ button:disabled {
   color: #1a4f9c;
 }
 
-/* ---------- Footer ---------- */
+/* Footer */
 
 .site-footer {
   margin-top: 24px;
@@ -1028,7 +1026,7 @@ button:disabled {
   font-weight: 600;
 }
 
-/* ---------- Home hero, M3 strip and progress meter ---------- */
+/* Home hero, M3 strip and progress meter */
 
 .hero {
   margin: 8px 0 24px;
@@ -1158,7 +1156,7 @@ button:disabled {
   transition: width 0.2s ease-out;
 }
 
-/* ---------- Static code samples, asides and lists ---------- */
+/* Static code samples, asides and lists */
 
 .snippet {
   margin: 20px 0;
@@ -1234,7 +1232,7 @@ button:disabled {
   margin: 4px 0;
 }
 
-/* ---------- Reference page ---------- */
+/* Reference page */
 
 .reference-layout {
   display: block;
@@ -1320,7 +1318,7 @@ button:disabled {
   }
 }
 
-/* ---------- Wide screens: menu always visible, editor and output side by side ---------- */
+/* Wide screens: menu always visible, editor and output side by side */
 
 @media (min-width: 700px) {
   .pg-panels {

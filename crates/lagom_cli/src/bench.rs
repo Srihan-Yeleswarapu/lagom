@@ -1,25 +1,17 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom bench` (00 §26.3, doc 09 §6): run a program repeatedly and report
-//! the distribution of wall-clock times. This is the teaching/local benchmark
-//! tool, not the cross-language suite of 00 §25.1: warmup runs are discarded,
-//! the reported center is the median (robust to a stray scheduling spike), and
-//! the summary says what was measured.
+//! `lagom bench` (00 §26.3, doc 09 §6): run a program repeatedly and report the distribution of wall-clock times.
+//! This is the local teaching benchmark tool, not the cross-language suite of 00 §25.1.
+//! Warmup runs are discarded, the reported center is the median (which tolerates a stray scheduling spike), and the summary says what was measured.
 //!
-//! Three honest modes:
-//! - **native release (default):** build one executable, then time whole
-//!   process runs — startup and runtime initialization included, because that
-//!   is what a student's program costs end to end.
-//! - **`--interpreter`:** time the evaluator in-process, excluding process
-//!   startup. Useful for algorithmic comparisons while iterating.
-//! - **`--compile`:** time the compiler itself, source through codegen to an
-//!   object, repeated. Linking and running are excluded, so this measures the
-//!   compiler rather than the linker or the program.
+//! Three modes:
+//! - native release (default): build one executable, then time whole process runs. Startup and runtime initialization are included, because that is what a student's program costs end to end.
+//! - `--interpreter`: time the evaluator in-process, excluding process startup. Useful for algorithmic comparisons while iterating.
+//! - `--compile`: time the compiler itself, source through codegen to an object, repeated. Linking and running are excluded, so this measures the compiler rather than the linker or the program.
 //!
-//! Program output is discarded (a benchmark that prints a million lines is
-//! measuring the terminal); a program that reads input with `ask` is refused
-//! in the two run modes, because a benchmark must not wait for a person.
+//! Program output is discarded (a benchmark that prints a million lines is measuring the terminal).
+//! A program that reads input with `ask` is refused in the two run modes, because a benchmark must not wait for a person.
 //! `--seed` pins `random` for both run backends.
 
 use std::path::{Path, PathBuf};
@@ -44,8 +36,8 @@ fn nanos(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1_000_000_000.0
 }
 
-/// Median-first statistics over the measured runs. `sd` is the sample
-/// standard deviation (n−1); a single sample has no spread.
+/// Median-first statistics over the measured runs.
+/// `sd` is the sample standard deviation (n−1); a single sample has no spread.
 fn stats(samples: &[Duration]) -> Stats {
     let mut values: Vec<f64> = samples.iter().map(|sample| nanos(*sample)).collect();
     values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -407,4 +399,191 @@ fn bench_native(path: &Path, src: &str, runs: u64, warmup: u64, seed: u64, dev: 
         "whole process runs (including startup)",
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_program(tag: &str, src: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "lagom_bench_cov_{tag}_{}_{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("prog.lagom");
+        std::fs::write(&p, src).unwrap();
+        p
+    }
+
+    #[test]
+    fn nanos_converts_durations_to_nanoseconds() {
+        assert_eq!(nanos(Duration::from_nanos(5)), 5.0);
+        assert_eq!(nanos(Duration::from_micros(2)), 2000.0);
+        assert_eq!(nanos(Duration::from_secs(1)), 1_000_000_000.0);
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    #[test]
+    fn stats_computes_median_mean_min_max_for_odd_samples() {
+        let samples = [
+            Duration::from_nanos(30),
+            Duration::from_nanos(10),
+            Duration::from_nanos(20),
+        ];
+        let s = stats(&samples);
+        assert!(close(s.min, 10.0), "{}", s.min);
+        assert!(close(s.max, 30.0), "{}", s.max);
+        assert!(close(s.median, 20.0), "{}", s.median);
+        assert!(close(s.mean, 20.0), "{}", s.mean);
+        // Sample sd of [10,20,30]: sqrt((100+0+100)/2) = 10.
+        assert!(close(s.sd, 10.0), "{}", s.sd);
+    }
+
+    #[test]
+    fn stats_computes_even_median_and_single_sample_spread() {
+        let s = stats(&[
+            Duration::from_nanos(40),
+            Duration::from_nanos(10),
+            Duration::from_nanos(30),
+            Duration::from_nanos(20),
+        ]);
+        assert!(close(s.median, 25.0), "{}", s.median);
+        assert!(close(s.min, 10.0), "{}", s.min);
+        assert!(close(s.max, 40.0), "{}", s.max);
+        assert!(close(s.mean, 25.0), "{}", s.mean);
+        assert!(close(s.sd, 12.909944487358056), "{}", s.sd);
+        let one = stats(&[Duration::from_nanos(7)]);
+        assert!(close(one.median, 7.0), "{}", one.median);
+        assert_eq!(one.sd, 0.0);
+        assert!(close(one.mean, 7.0), "{}", one.mean);
+    }
+
+    #[test]
+    fn format_nanos_picks_the_readable_unit_at_each_boundary() {
+        assert_eq!(format_nanos(0.0), "0 ns");
+        assert_eq!(format_nanos(999.4), "999 ns");
+        assert_eq!(format_nanos(1000.0), "1.000 µs");
+        assert_eq!(format_nanos(999_999.0), "999.999 µs");
+        assert_eq!(format_nanos(1_000_000.0), "1.000 ms");
+        assert_eq!(format_nanos(1_500_000.0), "1.500 ms");
+        assert_eq!(format_nanos(1_000_000_000.0), "1.000 s");
+        assert_eq!(format_nanos(2_500_000_000.0), "2.500 s");
+    }
+
+    #[test]
+    fn plural_returns_s_only_when_not_one() {
+        assert_eq!(plural(0), "s");
+        assert_eq!(plural(1), "");
+        assert_eq!(plural(2), "s");
+        assert_eq!(plural(100), "s");
+    }
+
+    #[test]
+    fn flag_value_and_number_parse_and_report_errors() {
+        let args: Vec<String> = ["--runs", "5"].iter().map(|s| s.to_string()).collect();
+        let mut i = 0;
+        assert_eq!(number(&args, &mut i, "--runs").unwrap(), 5);
+        assert_eq!(i, 1);
+        let mut i = 0;
+        let missing = number(&[], &mut i, "--seed").unwrap_err();
+        match missing {
+            CliError::Message(m) => assert!(m.contains("`--seed` needs a value"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        let bad: Vec<String> = ["--runs", "many"].iter().map(|s| s.to_string()).collect();
+        let mut i = 0;
+        match number(&bad, &mut i, "--runs") {
+            Err(CliError::Message(m)) => {
+                assert!(m.contains("whole number") && m.contains("many"), "{m}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn cmd_bench_parses_help_and_rejects_bad_flags() {
+        assert!(cmd_bench(&["--help".to_string()]).is_ok());
+        assert!(cmd_bench(&["-h".to_string()]).is_ok());
+        match cmd_bench(&["--bogus".to_string()]) {
+            Err(CliError::Message(m)) => assert!(m.contains("unknown bench flag"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        let p = temp_program("flags", "say 1\n");
+        let path = p.to_str().unwrap().to_string();
+        let one = vec![path.clone()];
+        match cmd_bench(&[one[0].clone(), one[0].clone()]) {
+            Err(CliError::Message(m)) => assert!(m.contains("takes one file"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        match cmd_bench(&[path.clone(), "--runs".into(), "0".into()]) {
+            Err(CliError::Message(m)) => assert!(m.contains("at least 1"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        match cmd_bench(&[path.clone(), "--compile".into(), "--interpreter".into()]) {
+            Err(CliError::Message(m)) => assert!(m.contains("cannot be combined"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        match cmd_bench(&[path, "--runs".into(), "x".into()]) {
+            Err(CliError::Message(m)) => assert!(m.contains("whole number"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        let missing = p.parent().unwrap().join("absent.lagom");
+        match cmd_bench(&[missing.to_str().unwrap().to_string()]) {
+            Err(CliError::Message(m)) => assert!(m.contains("no such file"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn cmd_bench_refuses_ask_programs_in_run_modes_but_not_compile_mode() {
+        let p = temp_program("ask", "ask \"name? \"\n");
+        let path = p.to_str().unwrap().to_string();
+        for flags in [vec!["--interpreter"], vec![]] {
+            let mut args = vec![path.clone()];
+            args.extend(flags.iter().map(|s| s.to_string()));
+            match cmd_bench(&args) {
+                Err(CliError::Message(m)) => {
+                    assert!(m.contains("reads input with `ask`"), "{m}")
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn cmd_bench_refuses_programs_without_an_entry_in_interpreter_mode() {
+        let p = temp_program("noentry", "function only\n    returns number\n    gives back 1\n");
+        let path = p.to_str().unwrap().to_string();
+        match cmd_bench(&[path, "--interpreter".into(), "--runs".into(), "1".into(), "--warmup".into(), "0".into()]) {
+            Err(CliError::Message(m)) => assert!(m.contains("no program body"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn cmd_bench_runs_interpreter_mode_on_a_tiny_program() {
+        let p = temp_program("interp", "say 1\n");
+        let path = p.to_str().unwrap().to_string();
+        let result = cmd_bench(&[
+            path,
+            "--interpreter".into(),
+            "--runs".into(), "1".into(),
+            "--warmup".into(), "0".into(),
+            "--seed".into(), "7".into(),
+        ]);
+        assert!(result.is_ok(), "{result:?}");
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
 }

@@ -343,6 +343,7 @@ version = "0.3.0"
 dependencies = [
  "lagom_ast",
  "lagom_diagnostics",
+ "lagom_parser",
  "lagom_sema",
 ]
 

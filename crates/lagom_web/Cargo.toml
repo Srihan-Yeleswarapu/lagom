@@ -2,6 +2,7 @@
 name = "lagom_web"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Browser entry point for the Lagom compiler and interpreter (wasm32-unknown-unknown via wasm-bindgen)."
 
 [lib]

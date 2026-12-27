@@ -1,7 +1,7 @@
 #!/bin/sh
 # Copyright (c) 2026 Srihan Yeleswarapu.
-# The Lagom License (LICENSE.md) travels with the installer and with the
-# package it unpacks; installing Lagom does not change its terms.
+# Licensed under the Apache License, Version 2.0 (LICENSE.md); the license
+# travels with the installer and with the package it unpacks.
 # ---install.sh-help-start--- (the `--help` output is exactly this block)
 # ---------------------------------------------------------------------------
 # Lagom installer & uninstaller (macOS + Linux; Windows uses install.ps1).
@@ -15,22 +15,14 @@
 #
 #   curl -fsSL https://github.com/Srihan-Yeleswarapu/lagom/releases/latest/download/install.sh | sh
 #
-# It also ships as a release asset: download install.sh from any release
-# page's Assets section and run `sh install.sh` — no clone either way.
+# It also ships as a release asset: download install.sh from any release page's Assets section and run `sh install.sh`.
+# No clone either way.
 # Piped, the flags still work: `curl … | sh -s -- --version v0.3.0`.
 #
-# What it does: pick the package for your OS and chip (x64 and ARM64 Linux,
-# Apple Silicon and Intel Mac), verify its sha256, unpack to
-# ~/.lagom, sanity-check the binary (mach-O/ELF header and instruction set, `lagom version`),
-# and append one PATH line to your shell rc — idempotently, never twice.
-# What it never does: touch ~/.cargo (a `cargo install` copy is removed
-# with `cargo uninstall lagom`), or write anywhere outside the install
-# dir, the rc file, and the download temp dir.
+# What it does: pick the package for your OS and chip (x64 and ARM64 Linux, Apple Silicon and Intel Mac), verify its sha256, unpack to ~/.lagom, sanity-check the binary (Mach-O/ELF header and instruction set, `lagom version`), and append one PATH line to your shell rc, once and only once.
+# What it never does: touch ~/.cargo (a `cargo install` copy is removed with `cargo uninstall lagom`), or write anywhere outside the install dir, the rc file, and the download temp dir.
 #
-# On Apple Silicon vs Intel: the installer picks the matching package and
-# checks the Mach-O architecture before installing, so a mismatch stops with
-# a clear message instead of a mysterious "bad CPU type" from the OS.
-# ---install.sh-help-end---
+# On Apple Silicon vs Intel: the installer picks the matching package and checks the Mach-O architecture before installing, so a mismatch stops with a clear message instead of a mysterious "bad CPU type" from the OS. ---install.sh-help-end---
 set -eu
 
 REPO="Srihan-Yeleswarapu/lagom"
@@ -41,7 +33,7 @@ VERSION=""
 DIR="$DEFAULT_DIR"
 UNINSTALL=0
 
-# ---------------------------------------------------------------- arguments
+# Arguments
 while [ $# -gt 0 ]; do
     case "$1" in
         --version)  [ $# -ge 2 ] || { echo "error: --version needs a value (e.g. v0.3.0)" >&2; exit 2; }
@@ -50,9 +42,8 @@ while [ $# -gt 0 ]; do
                     DIR="$2"; shift 2 ;;
         --uninstall) UNINSTALL=1; shift ;;
         -h|--help)
-                    # Read the help block from this file. Piped in
-                    # (`curl … | sh -s -- --help`) $0 is the shell, not a
-                    # file, so print the flags instead of failing in awk.
+                    # Read the help block from this file.
+                    # Piped in (`curl … | sh -s -- --help`) $0 is the shell, not a file, so print the flags instead of failing in awk.
                     if [ -r "$0" ]; then
                         awk '/install\.sh-help-start/{f=1;next} /install\.sh-help-end/{f=0} f' "$0" | sed 's/^# \{0,1\}//'
                     else
@@ -64,7 +55,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# ------------------------------------------------------------ uninstall path
+# Uninstall path
 if [ "$UNINSTALL" = 1 ]; then
     if [ ! -d "$DIR" ]; then
         echo "nothing to uninstall — $DIR does not exist."
@@ -88,13 +79,13 @@ if [ "$UNINSTALL" = 1 ]; then
     exit 0
 fi
 
-# ------------------------------------------------------------------- detect
+# Detect platform
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 case "$OS" in
     Darwin)
-        # A terminal running under Rosetta reports x86_64. Prefer this Mac's
-        # native arm64 package instead of installing a translated copy.
+        # A terminal running under Rosetta reports x86_64.
+        # Prefer this Mac's native arm64 package instead of installing a translated copy.
         if [ "$ARCH" = "x86_64" ] \
            && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = "1" ]; then
             ARCH="arm64"
@@ -106,9 +97,8 @@ case "$OS" in
         esac
         ;;
     Linux)
-        # A static musl binary per chip: x64 servers and desktops, and ARM64
-        # (Raspberry Pi 4/5, Graviton, Ampere) — the latter is a real package,
-        # not a silent x64 install that dies with "Exec format error".
+        # A static musl binary per chip: x64 servers and desktops, and ARM64 (Raspberry Pi 4/5, Graviton, Ampere).
+        # The latter is a real package, not a silent x64 install that dies with "Exec format error".
         case "$ARCH" in
             x86_64|amd64)  PKG="lagom-Linux.tar.gz" ;;
             aarch64|arm64) PKG="lagom-Linux-arm64.tar.gz" ;;
@@ -134,10 +124,7 @@ case "$ARCH" in
     *)             PKG_ARCH="$ARCH" ;;
 esac
 
-# ------------------------------------------------------------- get a release
-# Resolve "latest" once, up front: gh takes a TAG, not the word "latest"
-# (which would fail with "release not found"), and the API works authed
-# even on a private repo. curl-only users resolve inside fetch instead.
+# Get a release Resolve "latest" once, up front: gh takes a tag, not the word "latest" (which would fail with "release not found"), and the API works authed even on a private repo. curl-only users resolve inside fetch instead.
 if [ -z "$VERSION" ] && command -v gh >/dev/null 2>&1; then
     VERSION="$(gh api "repos/$REPO/releases/latest" --jq .tag_name 2>/dev/null)" || VERSION=""
 fi
@@ -164,13 +151,13 @@ echo "==> downloading ${VERSION:-latest} $PKG" >&2
 fetch "$PKG"            "$TMP/$PKG"
 fetch "sha256sums.txt"  "$TMP/sha256sums.txt"
 
-# ------------------------------------------------------------------ verify
+# Verify the download
 # Run in $TMP so the checksum line's filename matches the saved file.
 ( cd "$TMP" && grep -F "$PKG" sha256sums.txt | sha256sum -c - >/dev/null 2>&1 ) \
     || { echo "error: sha256 verification failed for $PKG — do not install a corrupted download." >&2; exit 1; }
 echo "==> sha256 OK" >&2
 
-# ------------------------------------------------- sanity-check the binary
+# Sanity-check the binary
 mkdir -p "$TMP/inspect"
 tar xzf "$TMP/$PKG" -C "$TMP/inspect" ./lagom 2>/dev/null || tar xzf "$TMP/$PKG" -C "$TMP/inspect"
 MAGIC="$(head -c 4 "$TMP/inspect/lagom" | od -A n -t x1 | tr -d ' \n')"
@@ -198,10 +185,8 @@ case "$OS" in
             7f454c46) : ;;  # ELF
             *) echo "error: the downloaded file is not a Linux binary (header: $MAGIC)" >&2; exit 1 ;;
         esac
-        # e_machine (offset 18, 2 bytes little-endian) proves the package is
-        # this machine's instruction set. Without it an ARM64 server installs
-        # the x64 package cleanly and only fails at the first run, with the
-        # OS's bare "Exec format error".
+        # e_machine (offset 18, 2 bytes little-endian) proves the package is this machine's instruction set.
+        # Without it an ARM64 server installs the x64 package cleanly and only fails at the first run, with the OS's bare "Exec format error".
         MACHINE="$(dd if="$TMP/inspect/lagom" bs=1 skip=18 count=2 2>/dev/null | od -A n -t x1 | tr -d ' \n')"
         if [ "$PKG_ARCH" = "arm64" ] && [ "$MACHINE" != "b700" ]; then
             echo "error: the downloaded package is not an ARM64 Linux binary (ELF e_machine: $MACHINE).
@@ -216,7 +201,7 @@ case "$OS" in
         ;;
 esac
 
-# ------------------------------------------------------------------ install
+# Install
 mkdir -p "$DIR"
 tar xzf "$TMP/$PKG" -C "$DIR"
 if ! "$DIR/lagom" version >/dev/null 2>&1; then
@@ -229,7 +214,7 @@ fi
 # head -n 1: the version output now carries the copyright line; the summary stays one line.
 echo "==> installed to $DIR ($("$DIR/lagom" version | head -n 1))" >&2
 
-# -------------------------------------------------------------- PATH setup
+# PATH setup
 PATH_LINE="export PATH=\"\$PATH:$DIR\""
 did_rc=""
 for rc in $RC_FILES; do
@@ -237,7 +222,7 @@ for rc in $RC_FILES; do
     grep -qF "$DIR" "$rc" 2>/dev/null && { did_rc="already"; break; }
 done
 if [ -z "$did_rc" ]; then
-    # Prefer zsh on macOS, bash on Linux — the file that actually loads.
+    # Prefer zsh on macOS, bash on Linux: the file that actually loads.
     for rc in $RC_FILES; do
         if [ -f "$rc" ] || { [ "$rc" = "$HOME/.zshrc" ] && [ "$OS" = "Darwin" ]; } \
            || { [ "$rc" = "$HOME/.bashrc" ] && [ "$OS" = "Linux" ]; }; then

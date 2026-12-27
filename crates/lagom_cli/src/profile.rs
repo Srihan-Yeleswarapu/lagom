@@ -1,13 +1,10 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom profile` (doc 09 §6, M2 slice): run the program on the interpreter
-//! with the LOM ring live and report where the calls went — exact
-//! per-function call counts from the profiled interpreter (independent of
-//! ring eviction), inclusive wall-clock time from that run, plus the
-//! compile-time breakdown. Tasks get their own wall-clock view from the
-//! interpreter's task drain. A teaching profiler: exact counts, honest
-//! boundaries, no sampling magic.
+//! `lagom profile` (doc 09 §6, M2 slice): run the program on the interpreter with the LOM ring live and report where the calls went.
+//! It gives exact per-function call counts from the profiled interpreter (independent of ring eviction), inclusive wall-clock time from that run, and the compile-time breakdown.
+//! Tasks get their own wall-clock view from the interpreter's task drain.
+//! This is a teaching profiler: exact counts, clear limits, no sampling magic.
 
 use std::path::Path;
 use std::time::Instant;
@@ -17,13 +14,9 @@ use super::args::{
     CliResult,
 };
 
-/// The user-facing form of a profiled function's internal name: a student's
-/// functions print as themselves; a compiler-synthesized lambda names the
-/// construct and where it sits, with the internal name kept after it for
-/// cross-reference against `--trace`.
-/// Keep only the most useful profile rows on screen: calls by frequency and
-/// function time by inclusive duration. Both sorts are stable, so equal
-/// values retain first-call order.
+/// The user-facing form of a profiled function's internal name: a student's functions print as themselves; a compiler-synthesized lambda names the construct and where it sits, with the internal name kept after it for cross-reference against `--trace`.
+/// Keep only the most useful profile rows on screen: calls by frequency and function time by inclusive duration.
+/// Both sorts are stable, so equal values retain first-call order.
 const PROFILE_ROWS: usize = 15;
 
 fn ranked_calls(calls: &[(String, u64)]) -> Vec<(String, u64)> {
@@ -42,8 +35,7 @@ pub fn friendly_fn(name: &str) -> String {
     if let Some(owner) = name.strip_prefix("%lambda fn:") {
         return format!("a lambda inside `{owner}`");
     }
-    // Script form: `%lambda <owner>s<seq>` (MIR's next_lambda_name bakes the
-    // owner in and separates it with `s`).
+    // Script form: `%lambda <owner>s<seq>` (MIR's next_lambda_name bakes the owner in and separates it with `s`).
     if let Some(rest) = name.strip_prefix("%lambda ") {
         let digits = rest.len() - rest.trim_end_matches(|c: char| c.is_ascii_digit()).len();
         if digits > 0 {
@@ -65,19 +57,17 @@ pub fn cmd_profile(rest: &[String]) -> CliResult {
     } else {
         Vec::new()
     };
-    // Compile timing: the shared front end (parse+check+lower+verify) —
-    // the number 24.3's budget talks about.
+    // Compile timing: the shared front end (parse+check+lower+verify), the number 24.3's budget talks about.
     let t0 = Instant::now();
     let fe = match lagom_driver::frontend(&src) {
         Ok(fe) => fe,
         Err(e) => return Err(render_failure(&path, &src, &e)),
     };
     let compile_time = t0.elapsed();
-    // One execution supplies the rest: the program output and the
-    // per-function call counts from the LOM ring of that same run — counts
-    // describe the run the student saw.
+    // One execution supplies the rest: the program output and the per-function call counts from the LOM ring of that same run.
+    // Those counts describe the run the student saw.
     let (host, outcome, interp) = lagom_driver::run_fe_profiled(fe, &src, stdin, None);
-    // Program output first — profiling must not swallow the run itself.
+    // Program output first: profiling must not swallow the run itself.
     for line in &host.stdout {
         println!("{line}");
     }
@@ -210,5 +200,45 @@ mod tests {
             .map(|time| time.function.as_str())
             .collect();
         assert_eq!(names, ["slow", "middle", "quick"]);
+    }
+
+    #[test]
+    fn friendly_fn_names_lambdas_by_their_owner() {
+        assert_eq!(friendly_fn("main"), "main");
+        assert_eq!(friendly_fn("double"), "double");
+        assert_eq!(friendly_fn("%lambda fn:double"), "a lambda inside `double`");
+        assert_eq!(friendly_fn("%lambda fn:main"), "a lambda inside `main`");
+        assert_eq!(friendly_fn("%lambda mains128"), "a lambda in `main`");
+        assert_eq!(friendly_fn("%lambda mains1"), "a lambda in `main`");
+        assert_eq!(friendly_fn("%lambda abcs7"), "a lambda in `abc`");
+    }
+
+    #[test]
+    fn friendly_fn_leaves_unrecognized_synthetic_names_unchanged() {
+        assert_eq!(friendly_fn("%lambda main"), "%lambda main");
+        assert_eq!(friendly_fn("%lambda fn12"), "%lambda fn12");
+        assert_eq!(friendly_fn("%lambda s12"), "%lambda s12");
+        assert_eq!(friendly_fn("%lambda "), "%lambda ");
+        assert_eq!(friendly_fn("%lambda fn:"), "a lambda inside ``");
+        assert_eq!(friendly_fn("other%lambda mains2"), "other%lambda mains2");
+    }
+
+    #[test]
+    fn equal_counts_and_times_keep_first_call_order() {
+        let calls = vec![
+            ("a".to_string(), 2u64),
+            ("b".to_string(), 5u64),
+            ("c".to_string(), 2u64),
+            ("d".to_string(), 5u64),
+        ];
+        let ranked: Vec<String> = ranked_calls(&calls).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(ranked, ["b", "d", "a", "c"]);
+        let times = vec![
+            FunctionTime { function: "a".into(), elapsed: Duration::from_millis(2), runs: 1 },
+            FunctionTime { function: "b".into(), elapsed: Duration::from_millis(5), runs: 1 },
+            FunctionTime { function: "c".into(), elapsed: Duration::from_millis(2), runs: 1 },
+        ];
+        let ranked: Vec<String> = ranked_times(&times).into_iter().map(|t| t.function).collect();
+        assert_eq!(ranked, ["b", "a", "c"]);
     }
 }

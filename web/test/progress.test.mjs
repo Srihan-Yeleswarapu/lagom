@@ -119,3 +119,29 @@ test("importing rejects files that are not a progress export", () => {
   assert.throws(() => store.importJson('{"format":"lagom-progress","version":2}'), /not a Lagom progress export/);
   assert.throws(() => store.importJson("not json"), SyntaxError);
 });
+
+test("missing storage values return the fallback without parsing anything", () => {
+  for (const missing of [null, undefined]) {
+    const storage = {
+      getItem() {
+        return missing;
+      },
+      setItem() {},
+      removeItem() {},
+    };
+    const store = createProgressStore(storage);
+    const originalParse = JSON.parse;
+    let parseCalls = 0;
+    JSON.parse = (...args) => {
+      parseCalls += 1;
+      return originalParse(...args);
+    };
+    try {
+      assert.deepEqual(store.get("basics.print"), NONE);
+      assert.equal(store.getDraft("p1"), null);
+    } finally {
+      JSON.parse = originalParse;
+    }
+    assert.equal(parseCalls, 0, `a ${String(missing)} storage value is absence, not JSON`);
+  }
+});

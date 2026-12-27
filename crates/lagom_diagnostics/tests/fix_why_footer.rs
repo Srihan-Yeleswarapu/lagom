@@ -1,15 +1,12 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The renderer's fix-why footer must be a cause, never a tautology: the
-//! fallback (when a diagnostic carries no explicit fix-why) prints the rule
-//! only when it is not a word-for-word restatement of the error line.
-//! Every case here carries a fix — the footer prints only alongside one.
+//! The renderer's fix-why footer must be a cause, never a tautology: the fallback (when a diagnostic carries no explicit fix-why) prints the rule only when it is not a word-for-word restatement of the error line.
+//! Every case here carries a fix; the footer prints only alongside one.
 
 use lagom_diagnostics::{render_student, Diagnostic, SourceFile, Span};
 
-/// E0337 is the regression case: it had no explicit fix-why and its
-/// explanation restated the message, so the footer repeated the error.
+/// E0337 is the regression case: it had no explicit fix-why and its explanation restated the message, so the footer repeated the error.
 #[test]
 fn fallback_that_repeats_the_error_prints_no_footer() {
     let file = SourceFile::new("t.lagom", "function f\n    fail with \"x\"");
@@ -35,8 +32,7 @@ fn fallback_that_is_not_a_restatement_still_prints() {
     assert!(page.contains("different kinds of values"), "{page}");
 }
 
-/// Punctuation and case differences still count as a restatement — the
-/// tautology check normalizes words, so `wrong!` vs `wrong?` collapses.
+/// Punctuation and case differences still count as a restatement: the tautology check normalizes words, so `wrong!` vs `wrong?` collapses.
 #[test]
 fn restatement_is_detected_after_normalization() {
     let file = SourceFile::new("t.lagom", "say 1");
@@ -47,8 +43,7 @@ fn restatement_is_detected_after_normalization() {
     assert!(!page.contains("This fixes it because:"), "{page}");
 }
 
-/// An explicit fix-why always wins and always prints — the guard only
-/// guards the fallback.
+/// An explicit fix-why always wins and always prints; the guard only applies to the fallback.
 #[test]
 fn explicit_fix_why_is_never_suppressed() {
     let file = SourceFile::new("t.lagom", "say 1");

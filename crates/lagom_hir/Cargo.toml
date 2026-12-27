@@ -2,8 +2,12 @@
 name = "lagom_hir"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 lagom_ast.workspace = true
 lagom_sema.workspace = true
 lagom_diagnostics.workspace = true
+
+[dev-dependencies]
+lagom_parser.workspace = true

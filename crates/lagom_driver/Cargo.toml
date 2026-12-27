@@ -2,6 +2,7 @@
 name = "lagom_driver"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 build = "build.rs"
 
 [dependencies]

@@ -1,6 +1,6 @@
-// The course outline (/). It lists every lesson in order, grouped by topic,
-// with each lesson's state. It also exports and imports local progress, so a
-// learner can move it to another browser.
+// The course outline (/).
+// It lists every lesson in order, grouped by topic, with each lesson's state.
+// It also exports and imports local progress, so a learner can move it to another browser.
 import { loadCourse, loadAllLessons, lessonHref, flattenOutline } from "./content.js";
 import { h } from "./dom.js";
 import { progress } from "./runtime.js";
@@ -23,8 +23,7 @@ async function start() {
   }
 }
 
-// The dark banner at the top of the course, with the three ways in: the first
-// lesson, the free playground, and the reference.
+// The dark banner at the top of the course, with the three ways in: the first lesson, the free playground, and the reference.
 function hero(course, firstLessonId) {
   return h(
     "section",
@@ -46,7 +45,8 @@ function hero(course, firstLessonId) {
   );
 }
 
-// What phase M3 added. The cards link straight into the new topics.
+// What phase M3 added.
+// The cards link straight into the new topics.
 function newInM3() {
   const card = (href, title, text) =>
     h("a", { className: "m3-card", href }, h("h3", {}, title), h("p", {}, text));
@@ -158,7 +158,7 @@ function render(course, lessons, refreshSidebar) {
         "div",
         { className: "row" },
         h("button", { type: "button", onclick: exportProgress }, "Export progress"),
-        h("label", { className: "button-like", htmlFor: "import-file" }, "Import progress…"),
+        h("label", { className: "button-like", for: "import-file" }, "Import progress…"),
         fileInput,
       ),
       importStatus,

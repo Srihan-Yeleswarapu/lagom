@@ -2,6 +2,7 @@
   "name": "lagom-web",
   "version": "0.1.0",
   "private": true,
+  "license": "Apache-2.0",
   "description": "Static Lagom tutorial site. The editor bundle is built from web/src and committed to web/vendor.",
   "type": "module",
   "scripts": {

@@ -1,10 +1,9 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom play` — the REPL (00 §26.4, doc 09 §18): incremental evaluation on
-//! the interpreter backend, teaching mode showing each new binding with its
-//! type and value, and `#replay` to re-run the accepted history
-//! deterministically (26.5's replay story, session-scoped).
+//! `lagom play`: the REPL (00 §26.4, doc 09 §18).
+//! It evaluates on the interpreter backend and shows each new binding with its type and value as it goes.
+//! `#replay` re-runs the accepted history deterministically (26.5's replay story, scoped to the session).
 
 use std::io::{BufRead, Write};
 
@@ -15,8 +14,7 @@ use lagom_driver::{Session, StepOutcome};
 const BANNER: &str = "lagom play — type Lagom, one statement at a time.\n  Each line runs right away; new bindings print as `name is a <type> = <value>`.\n  Session commands: #replay (re-run everything), #history (step/value history), #exit";
 
 pub fn cmd_play(rest: &[String]) -> CliResult {
-    // A seed makes the session replayable: explicit `#seed N`, else a
-    // clock-derived one (printed, so it can be re-pinned).
+    // A seed makes the session replayable: explicit `#seed N`, else a clock-derived one (printed, so it can be re-pinned).
     let seed: u64 = rest
         .iter()
         .position(|a| a == "--seed")
@@ -85,13 +83,11 @@ pub fn cmd_play(rest: &[String]) -> CliResult {
     Ok(())
 }
 
-/// The REPL reads stdin itself (it is the interactive surface), so unlike
-/// `run --trace` it never pre-reads the piped lines. Piped sessions work:
-/// each line evaluates in turn and EOF ends the session.
+/// The REPL reads stdin itself (it is the interactive surface), so unlike `run --trace` it never pre-reads the piped lines.
+/// Piped sessions work: each line evaluates in turn and EOF ends the session.
 pub fn _doc() {}
 
-// Keep the error import honest: play reports through stdout/stderr and
-// returns Ok; CliError stays imported for the signature's future needs.
+// `play` reports through stdout/stderr and returns Ok; CliError stays imported for the signature's future needs.
 #[allow(unused)]
 fn _assert_error_used(e: CliError) -> CliError {
     e

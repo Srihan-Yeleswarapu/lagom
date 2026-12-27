@@ -1,11 +1,9 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom audit` (20.1, 28.4): check a project's pinned dependencies against
-//! a local advisory feed, and check that git dependencies are pinned at all.
+//! `lagom audit` (20.1, 28.4): check a project's pinned dependencies against a local advisory feed, and check that git dependencies are pinned at all.
 //!
-//! The feed is ordinary JSON, so a project can vendor it or generate it from
-//! any registry:
+//! The feed is ordinary JSON, so a project can vendor it or generate it from any registry:
 //!
 //! ```json
 //! [
@@ -14,10 +12,8 @@
 //! ]
 //! ```
 //!
-//! `affected` accepts `*`, an exact version, or `<`, `<=`, `>`, `>=` with a
-//! dotted numeric version. A dependency whose version is a git commit matches
-//! only `*`: commit ranges need a commit-aware feed, which this build does not
-//! pretend to have.
+//! `affected` accepts `*`, an exact version, or `<`, `<=`, `>`, `>=` with a dotted numeric version.
+//! A dependency whose version is a git commit matches only `*`: commit ranges need a commit-aware feed, which this build does not have.
 
 use std::path::{Path, PathBuf};
 
@@ -66,7 +62,7 @@ fn version_matches(affected: &str, version: Option<&str>) -> bool {
         return false;
     };
     let Some(v) = version_triple(version) else {
-        // A commit hash: equality is the only honest comparison.
+        // A commit hash can only be compared for equality.
         return affected == version;
     };
     for (op, rest) in [
@@ -105,9 +101,7 @@ fn pinned_commit(source: &str) -> Option<&str> {
     }
 }
 
-/// The dependency's version for advisory matching: the manifest version for a
-/// registry dependency, the dependency manifest's `[package] version` for a
-/// path, and none for a git source (its resolved SHA is not a semver).
+/// The dependency's version for advisory matching: the manifest version for a registry dependency, the dependency manifest's `[package] version` for a path, and none for a git source (its resolved SHA is not a semver).
 fn dep_version(package: &Path, dep: &Dependency) -> Option<String> {
     if is_git(&dep.source) {
         return None;
@@ -147,8 +141,7 @@ fn collect_findings(
     deps: &[Dependency],
     feed: Option<&[Value]>,
 ) -> Vec<Finding> {
-    // The lock and the vendors are shared by the workspace root; the
-    // dependencies and their path sources belong to the package.
+    // The lock and the vendors are shared by the workspace root; the dependencies and their path sources belong to the package.
     let lock = read_lock(root);
     let mut findings = Vec::new();
     for dep in deps {
@@ -164,8 +157,7 @@ fn collect_findings(
         let resolved = resolve_with_lock(dep, &lock);
         let version = dep_version(package, &resolved);
         // 28.3: a dependency that uses `unsafe` must say so in its manifest.
-        // Resolve the same way the build does: git clones, path deps in
-        // place, and registry packs under `.lagom/<name>-<version>/`.
+        // Resolve the same way the build does: git clones, path deps in place, and registry packs under `.lagom/<name>-<version>/`.
         if let Some(package_dir) = dependency_dir(package, root, &resolved) {
             if contains_unsafe(&package_dir) && !declares_unsafe(&package_dir) {
                 findings.push(Finding {
@@ -313,5 +305,226 @@ pub fn cmd_audit(rest: &[String]) -> CliResult {
             if findings.len() == 1 { "" } else { "s" }
         );
         Err(CliError::Exit(1))
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "lagom_audit_cov_{tag}_{}_{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn msg(e: CliError) -> String {
+        match e {
+            CliError::Message(m) | CliError::Compile(m) | CliError::Tool(m) => m,
+            CliError::Exit(c) => format!("exit {c}"),
+        }
+    }
+
+    #[test]
+    fn version_matches_star_exact_and_ordered_bounds() {
+        assert!(version_matches("*", None));
+        assert!(version_matches("*", Some("0.1.0")));
+        assert!(version_matches("0.1.0", Some("0.1.0")));
+        assert!(!version_matches("0.1.0", Some("0.1.1")));
+        assert!(version_matches("<0.2.0", Some("0.1.9")));
+        assert!(!version_matches("<0.2.0", Some("0.2.0")));
+        assert!(version_matches("<=0.2.0", Some("0.2.0")));
+        assert!(!version_matches("<=0.2.0", Some("0.2.1")));
+        assert!(version_matches(">0.1.0", Some("0.2.0")));
+        assert!(!version_matches(">0.2.0", Some("0.2.0")));
+        assert!(version_matches(">=0.2.0", Some("0.2.0")));
+        assert!(!version_matches(">=0.3.0", Some("0.2.9")));
+        assert!(version_matches("  <0.2.0  ", Some("0.1.0")));
+    }
+
+    #[test]
+    fn version_matches_handles_commits_missing_versions_and_bad_bounds() {
+        assert!(!version_matches("0.1.0", None));
+        assert!(!version_matches("<0.2.0", None));
+        assert!(version_matches("abc1234", Some("abc1234")));
+        assert!(!version_matches("abc1234", Some("def5678")));
+        assert!(!version_matches("<not-a-version", Some("0.1.0")));
+        assert!(!version_matches("0.2.0-rc1", Some("0.1.0")));
+        assert!(!version_matches("", Some("0.1.0")));
+    }
+
+    #[test]
+    fn pinned_commit_accepts_hex_pins_of_at_least_seven_chars() {
+        assert_eq!(pinned_commit("git+https://host/r@abcdef0"), Some("abcdef0"));
+        assert_eq!(pinned_commit("git+https://host/r@ABCDEF12"), Some("ABCDEF12"));
+        assert_eq!(pinned_commit("git+https://host/r@abcdef"), None);
+        assert_eq!(pinned_commit("git+https://host/r@xyz1234"), None);
+        assert_eq!(pinned_commit("git+https://host/r"), None);
+        assert_eq!(pinned_commit("0.1.0@sha256:abcdef0"), None);
+        assert_eq!(pinned_commit("@abcdef0"), Some("abcdef0"));
+    }
+
+    #[test]
+    fn package_version_reads_only_the_package_table() {
+        let dir = tmpdir("pkgver");
+        std::fs::write(
+            dir.join(MANIFEST),
+            "[package]\nname = \"cards\"\nversion = \"0.2.0\"\n\n[dependencies]\nversion = \"9.9.9\"\n",
+        )
+        .unwrap();
+        assert_eq!(package_version(&dir), Some("0.2.0".into()));
+        std::fs::write(dir.join(MANIFEST), "[dependencies]\nversion = \"9.9.9\"\n").unwrap();
+        assert_eq!(package_version(&dir), None);
+        std::fs::write(dir.join(MANIFEST), "[package]\nname = \"cards\"\n").unwrap();
+        assert_eq!(package_version(&dir), None);
+        assert_eq!(package_version(&tmpdir("nomanifest")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dep_version_uses_manifest_path_version_or_registry_string() {
+        let pkg = tmpdir("depver");
+        let dep_dir = pkg.join("cards");
+        std::fs::create_dir_all(&dep_dir).unwrap();
+        std::fs::write(dep_dir.join(MANIFEST), "[package]\nversion = \"0.3.1\"\n").unwrap();
+        assert_eq!(
+            dep_version(
+                &pkg,
+                &Dependency { name: "cards".into(), source: dep_dir.to_str().unwrap().into() }
+            ),
+            Some("0.3.1".into())
+        );
+        assert_eq!(
+            dep_version(&pkg, &Dependency { name: "math".into(), source: "1.2.3".into() }),
+            Some("1.2.3".into())
+        );
+        assert_eq!(
+            dep_version(&pkg, &Dependency { name: "git".into(), source: "git+https://host/r".into() }),
+            None
+        );
+        assert_eq!(
+            dep_version(&pkg, &Dependency { name: "weird".into(), source: "not-a-version".into() }),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&pkg);
+    }
+
+    #[test]
+    fn read_feed_accepts_arrays_and_wrapped_lists_and_rejects_the_rest() {
+        let dir = tmpdir("feed");
+        let feed = dir.join("feed.json");
+        std::fs::write(&feed, r#"[{"id":"A"}]"#).unwrap();
+        assert_eq!(read_feed(&feed).unwrap().len(), 1);
+        std::fs::write(&feed, r#"{"advisories":[{"id":"A"},{"id":"B"}]}"#).unwrap();
+        assert_eq!(read_feed(&feed).unwrap().len(), 2);
+        std::fs::write(&feed, "not json").unwrap();
+        assert!(msg(read_feed(&feed).unwrap_err()).contains("is not JSON"));
+        std::fs::write(&feed, r#"{"other":[]}"#).unwrap();
+        assert!(msg(read_feed(&feed).unwrap_err()).contains("must be a JSON array"));
+        std::fs::write(&feed, r#"{"advisories": {}}"#).unwrap();
+        assert!(msg(read_feed(&feed).unwrap_err()).contains("must be a JSON array"));
+        let missing = read_feed(&dir.join("missing.json")).unwrap_err();
+        assert!(msg(missing).contains("reading advisories"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_findings_reports_invalid_names_and_unpinned_git() {
+        let root = tmpdir("findings1");
+        let deps = vec![
+            Dependency { name: "bad name".into(), source: "1.0.0".into() },
+            Dependency { name: "cards".into(), source: "git+https://host/r".into() },
+        ];
+        let findings = collect_findings(&root, &root, &deps, None);
+        assert!(findings.iter().any(|f| f.package == "bad name" && f.detail.contains("not a valid package name")));
+        assert!(findings.iter().any(|f| f.package == "cards" && f.detail.contains("not pinned")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_findings_accepts_pinned_git_and_reports_unpinned_relative_to_lock() {
+        let root = tmpdir("findings2");
+        std::fs::write(
+            root.join(LOCK),
+            "cards = \"git+https://host/r@abcdef123456\"\n",
+        )
+        .unwrap();
+        let deps = vec![Dependency { name: "cards".into(), source: "git+https://host/r".into() }];
+        assert!(collect_findings(&root, &root, &deps, None).is_empty());
+        let missing_lock = tmpdir("findings2b");
+        assert!(!collect_findings(&missing_lock, &missing_lock, &deps, None).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&missing_lock);
+    }
+
+    #[test]
+    fn collect_findings_matches_advisories_with_defaults_and_version_filters() {
+        let root = tmpdir("findings3");
+        let deps = vec![Dependency { name: "cards".into(), source: "0.1.0".into() }];
+        let feed = vec![
+            serde_json::json!({"id": "LAGOM-1", "package": "cards", "affected": "<0.2.0", "summary": "bad deck"}),
+            serde_json::json!({"id": "LAGOM-2", "package": "cards", "affected": ">=0.2.0", "summary": "not affected"}),
+            serde_json::json!({"package": "other", "affected": "*", "summary": "other package"}),
+            serde_json::json!({"package": "cards"}),
+        ];
+        let findings = collect_findings(&root, &root, &deps, Some(&feed));
+        assert!(findings.iter().any(|f| f.detail.contains("LAGOM-1: bad deck")));
+        assert!(!findings.iter().any(|f| f.detail.contains("LAGOM-2")));
+        assert!(!findings.iter().any(|f| f.detail.contains("other package")));
+        assert!(findings.iter().any(|f| f.detail.contains("(no id): no summary")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_findings_requires_declared_unsafe_for_dependencies() {
+        let root = tmpdir("findings4");
+        let dep = root.join("risky");
+        std::fs::create_dir_all(&dep).unwrap();
+        std::fs::write(dep.join("lib.lagom"), "unsafe because raw call\n    say 1\n").unwrap();
+        std::fs::write(dep.join(MANIFEST), "[package]\nname = \"risky\"\nversion = \"0.1.0\"\n").unwrap();
+        let deps = vec![Dependency { name: "risky".into(), source: "risky".into() }];
+        let findings = collect_findings(&root, &root, &deps, None);
+        assert!(findings.iter().any(|f| f.detail.contains("uses `unsafe` but does not declare")));
+        std::fs::write(
+            dep.join(MANIFEST),
+            "[package]\nname = \"risky\"\nversion = \"0.1.0\"\ncontains unsafe = true\n",
+        )
+        .unwrap();
+        assert!(collect_findings(&root, &root, &deps, None).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cmd_audit_parse_errors_and_help_are_clean() {
+        assert!(cmd_audit(&["--help".to_string()]).is_ok());
+        assert!(cmd_audit(&["-h".to_string()]).is_ok());
+        match cmd_audit(&["--advisories".to_string()]) {
+            Err(CliError::Message(m)) => assert!(m.contains("needs a file"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        match cmd_audit(&["--bogus".to_string()]) {
+            Err(CliError::Message(m)) => assert!(m.contains("unknown audit flag"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        match cmd_audit(&["extra".to_string()]) {
+            Err(CliError::Message(m)) => assert!(m.contains("takes no file argument"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn is_git_mirrors_the_package_classifier() {
+        assert!(is_git("git+https://host/r"));
+        assert!(is_git("https://host/r.git"));
+        assert!(!is_git("0.1.0"));
+        assert!(!is_git("cards"));
     }
 }

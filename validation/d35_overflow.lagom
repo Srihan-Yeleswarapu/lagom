@@ -1,5 +1,5 @@
 # D-35 numeric suite: a hot arithmetic loop whose only semantic content is
-# `number` math — the op mix exercises the checked-path cost the D-35 datum
+# `number` math. The op mix exercises the checked-path cost the D-35 datum
 # measures (trap-vs-wrap, 11 §R-17: threshold 2% on the numeric suite).
 
 make changing total equal to 0

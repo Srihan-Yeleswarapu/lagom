@@ -1,19 +1,13 @@
-// Talks to the compiler worker (web/runner.worker.js). One engine owns one
-// worker and runs at most one request at a time.
+// Talks to the compiler worker (web/runner.worker.js).
+// One engine owns one worker and runs at most one request at a time.
 //
 // Rules:
-//   - Starting a request while another runs supersedes the old one. A paused
-//     `ask` blocks the worker, so the only way to free it is to terminate it.
-//     The superseded request resolves as "superseded" and its reply is dropped.
-//   - Stop terminates the worker and resolves the run as "stopped". The next
-//     request starts a fresh worker.
+//   - Starting a request while another runs supersedes the old one. A paused `ask` blocks the worker, so the only way to free it is to terminate it. The superseded request resolves as "superseded" and its reply is dropped.
+//   - Stop terminates the worker and resolves the run as "stopped". The next request starts a fresh worker.
 //   - Replies are matched by request id, so a stale reply is ignored.
-//   - Interactive ask uses a SharedArrayBuffer. It needs cross-origin isolation
-//     (scripts/serve-web.py sends the headers). Without it, `canInteract()` is
-//     false and an interactive run gets no input.
+//   - Interactive ask uses a SharedArrayBuffer. It needs cross-origin isolation (scripts/serve-web.py sends the headers). Without it, `canInteract()` is false and an interactive run gets no input.
 //
-// The channel layout must match runner.worker.js: Int32 control words at byte 0
-// (state, length), then UTF-8 answer bytes from byte 8.
+// The channel layout must match runner.worker.js: Int32 control words at byte 0 (state, length), then UTF-8 answer bytes from byte 8.
 import { localOutcome, toCheckOutcome, toRunOutcome } from "./outcome.js";
 
 const CTL_STATE = 0; // 0 waiting, 1 answered, 2 end of input
@@ -28,7 +22,8 @@ export function canInteract() {
   return typeof SharedArrayBuffer !== "undefined" && globalThis.crossOriginIsolated === true;
 }
 
-// createWorker: () => Worker. Injected so Node tests can supply a fake.
+// createWorker: () => Worker.
+// Injected so Node tests can supply a fake.
 export function createEngine({ createWorker }) {
   let worker = null;
   let pending = null; // { id, kind, source, resolve, onAsk, ctl, bytes, waitingAsk }
@@ -52,7 +47,8 @@ export function createEngine({ createWorker }) {
     worker = null;
   }
 
-  // Resolve the pending request. With terminate, the worker is killed too.
+  // Resolve the pending request.
+  // With terminate, the worker is killed too.
   function finish(outcome, terminate) {
     const current = pending;
     pending = null;
@@ -78,7 +74,8 @@ export function createEngine({ createWorker }) {
     finish(outcome, false);
   }
 
-  // Start a request. Any request already running is superseded first.
+  // Start a request.
+  // Any request already running is superseded first.
   function start(kind, source, options = {}) {
     if (pending) finish(localOutcome("superseded"), true);
     const id = nextId;
@@ -127,9 +124,9 @@ export function createEngine({ createWorker }) {
       return start("check", source);
     },
 
-    // Run a program. With interactive: true, each `ask` calls onAsk({ prompt,
-    // transcript }) and waits for answer() or endInput(). Otherwise the `ask`
-    // lines read `stdin` (one answer per line), and `ask` fails at the end.
+    // Run a program.
+    // With interactive: true, each `ask` calls onAsk({ prompt, transcript }) and waits for answer() or endInput().
+    // Otherwise the `ask` lines read `stdin` (one answer per line), and `ask` fails at the end.
     run(source, { interactive = false, onAsk, stdin = "" } = {}) {
       if (!interactive || !canInteract()) {
         return start("run", source, { message: { stdin } });
@@ -143,8 +140,8 @@ export function createEngine({ createWorker }) {
       });
     },
 
-    // Send the learner's reply to the waiting ask. Returns false if no ask is
-    // waiting or the reply is too long.
+    // Send the learner's reply to the waiting ask.
+    // Returns false if no ask is waiting or the reply is too long.
     answer(text) {
       if (!pending?.waitingAsk) return false;
       const encoded = encoder.encode(text);
@@ -162,8 +159,8 @@ export function createEngine({ createWorker }) {
       return true;
     },
 
-    // Stop the current request. The worker is terminated, not just ignored, so
-    // a runaway loop or a paused ask stops at once.
+    // Stop the current request.
+    // The worker is terminated, so a runaway loop or a paused ask stops at once.
     stop() {
       if (!pending) return false;
       finish(localOutcome("stopped"), true);

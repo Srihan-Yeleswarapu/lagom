@@ -1,9 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! Value-level comptime (16.2, D-33's M3 tier): `at compile time` regions run
-//! while compiling, their exported scalars are embedded in the program, a
-//! region failure fails the build, and runtime never repeats the work.
+//! Value-level comptime (16.2, D-33's M3 tier): `at compile time` regions run while compiling, their exported scalars are embedded in the program, a region failure fails the build, and runtime never repeats the work.
 
 use std::fs;
 use std::path::PathBuf;
@@ -57,9 +55,7 @@ say limit
     assert_eq!(text.trim(), "42", "the constant is embedded:\n{text}");
 }
 
-/// The region's work happens once, at compile time: a `say` in the function
-/// would print during evaluation, but the run's output must contain only the
-/// embedded constant.
+/// The region's work happens once, at compile time: a `say` in the function would print during evaluation, but the run's output must contain only the embedded constant.
 #[test]
 fn runtime_does_not_repeat_the_compile_time_work() {
     let src = r#"at compile time
@@ -112,8 +108,7 @@ fn a_compile_time_failure_fails_the_build() {
     assert!(!text.contains("should not run"), "{text}");
 }
 
-/// The constant pool carries lists and maps: the runtime reads the embedded
-/// aggregate by index/key without recomputing it.
+/// The constant pool carries lists and maps: the runtime reads the embedded aggregate by index/key without recomputing it.
 #[test]
 fn list_and_map_constants_are_embedded() {
     let src = r#"at compile time
@@ -130,8 +125,7 @@ say ages at "bo"
     assert_eq!(text.trim(), "2\n30", "{text}");
 }
 
-/// Structures are outside the constant pool; the refusal is coded and names
-/// the embeddable shapes.
+/// Structures are outside the constant pool; the refusal is coded and names the embeddable shapes.
 #[test]
 fn a_structure_export_is_refused() {
     let src = r#"structure point
@@ -150,8 +144,7 @@ say "x"
     assert!(text.contains("list, map, or pair"), "{text}");
 }
 
-/// An inferred return from a function without `returns` is permissive in the
-/// checker but has no concrete type to embed; the diagnostic names the fix.
+/// An inferred return from a function without `returns` is permissive in the checker but has no concrete type to embed; the diagnostic names the fix.
 #[test]
 fn an_unknown_export_type_is_diagnosed() {
     let src = r#"at compile time
@@ -171,8 +164,7 @@ say limit
     assert!(text.contains("returns"), "{text}");
 }
 
-/// The formatter keeps the region's header, functions, and body, and the
-/// output still checks (and therefore still evaluates) cleanly.
+/// The formatter keeps the region's header, functions, and body, and the output still checks (and therefore still evaluates) cleanly.
 #[test]
 fn fmt_preserves_the_compile_time_region() {
     let src = r#"at compile time

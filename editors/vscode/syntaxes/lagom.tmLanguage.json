@@ -33,7 +33,7 @@
   ],
   "repository": {
     "doc-comment": {
-      "comment": "A `##` doc comment line — the `lagom doc` payload.",
+      "comment": "A `##` doc comment line, the `lagom doc` payload.",
       "match": "##.*$",
       "name": "comment.line.double-number-sign.documentation.lagom"
     },
@@ -61,7 +61,7 @@
       "name": "constant.character.escape.lagom"
     },
     "interpolation": {
-      "comment": "A `{expr}` hole inside a string — the expression inside colouring as an expression, not as string text.",
+      "comment": "A `{expr}` hole inside a string: the expression inside colours as an expression, not as string text.",
       "name": "meta.interpolation.lagom",
       "begin": "\\{",
       "beginCaptures": {

@@ -1,10 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! Package identity and reproducibility harden the local registry: a name is
-//! letters/digits/`_`/`-`, a version is dotted numbers, the lock pins both the
-//! version and the pack's content address, and a workspace refuses two
-//! sources for one name.
+//! Package identity and reproducibility harden the local registry: a name is letters/digits/`_`/`-`, a version is dotted numbers, the lock pins both the version and the pack's content address, and a workspace refuses two sources for one name.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -80,8 +77,8 @@ fn dependency_names_cannot_escape_the_vendor_directory() {
     ));
     let _ = fs::remove_dir_all(&escaped);
     let app = project(&root);
-    // The old vulnerable join was `.lagom/../lagom_escaped`, i.e. this
-    // sentinel. It must survive: validation happens before any deletion.
+    // The old vulnerable join was `.lagom/../lagom_escaped`, i.e. this sentinel.
+    // It must survive: validation happens before any deletion.
     let sentinel = app.join("lagom_escaped");
     fs::create_dir_all(&sentinel).unwrap();
     fs::write(sentinel.join("keep.txt"), "keep").unwrap();
@@ -110,8 +107,7 @@ fn dependency_names_cannot_escape_the_vendor_directory() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// Names are identifiers, not TOML fragments: `=` or `#` must be refused
-/// before a manifest line is written or a lock key disappears.
+/// Names are identifiers, not TOML fragments: `=` or `#` must be refused before a manifest line is written or a lock key disappears.
 #[test]
 fn package_names_are_closed_over_identifiers() {
     let root = base("names");
@@ -156,8 +152,7 @@ fn publishing_rejects_a_traversing_name() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// Prereleases are refused at both ends: the resolver cannot order them, so
-/// silently accepting one would produce a dependency the build never sees.
+/// Prereleases are refused at both ends: the resolver cannot order them, so silently accepting one would produce a dependency the build never sees.
 #[test]
 fn prerelease_versions_are_refused_at_publish_and_add() {
     let root = base("prerelease");
@@ -182,10 +177,8 @@ fn prerelease_versions_are_refused_at_publish_and_add() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// The lock pins version and content. A local pack edited in place is
-/// repaired from the registry; a lock-built project keeps its locked version
-/// even when the manifest asks for another; and a registry that changes a
-/// published version is refused instead of silently substituting content.
+/// The lock pins version and content.
+/// A local pack edited in place is repaired from the registry; a lock-built project keeps its locked version even when the manifest asks for another; and a registry that changes a published version is refused instead of silently substituting content.
 #[test]
 fn the_lock_pins_the_version_and_pack_content() {
     let root = base("pinning");
@@ -209,8 +202,7 @@ fn the_lock_pins_the_version_and_pack_content() {
     let repaired = fs::read_to_string(consumer.join(".lagom/cards-0.1.0/cards.lagom")).unwrap();
     assert_eq!(repaired, CARDS_V1, "the pinned bytes must be restored");
 
-    // The lock is authoritative: asking for 0.2.0 in the manifest does not
-    // change a project whose lock says 0.1.0 (and 0.2.0 does not exist).
+    // The lock is authoritative: asking for 0.2.0 in the manifest does not change a project whose lock says 0.1.0 (and 0.2.0 does not exist).
     let manifest = fs::read_to_string(consumer.join("Lagom.toml"))
         .unwrap()
         .replace("cards = \"0.1.0\"", "cards = \"0.2.0\"");
@@ -222,8 +214,7 @@ fn the_lock_pins_the_version_and_pack_content() {
     assert!(consumer.join(".lagom/cards-0.1.0").is_dir());
     assert!(!consumer.join(".lagom/cards-0.2.0").exists());
 
-    // A registry that republishes different content under the same version
-    // no longer matches the lock, so the next fetch stops.
+    // A registry that republishes different content under the same version no longer matches the lock, so the next fetch stops.
     let index_path = registry.join("index/cards.json");
     let index = fs::read_to_string(&index_path).unwrap();
     let hash_start = index.find("sha256:").expect("index hash") + "sha256:".len();
@@ -244,8 +235,7 @@ fn the_lock_pins_the_version_and_pack_content() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// Two members naming one dependency with different sources cannot share a
-/// lock; `lagom add` refuses before it changes any manifest.
+/// Two members naming one dependency with different sources cannot share a lock; `lagom add` refuses before it changes any manifest.
 #[test]
 fn conflicting_workspace_sources_are_refused() {
     let root = base("conflict");
@@ -279,8 +269,7 @@ fn conflicting_workspace_sources_are_refused() {
     let manifest = fs::read_to_string(app.join("Lagom.toml")).unwrap();
     assert!(!manifest.contains("core ="), "{manifest}");
 
-    // Replacing this member's own `helper` row is checked against `extra`
-    // before the manifest is rewritten; the failed add leaves it intact.
+    // Replacing this member's own `helper` row is checked against `extra` before the manifest is rewritten; the failed add leaves it intact.
     let three = root.join("three");
     fs::create_dir_all(&three).unwrap();
     fs::write(three.join("Lagom.toml"), "[package]\nname = \"helper\"\n").unwrap();
@@ -295,8 +284,7 @@ fn conflicting_workspace_sources_are_refused() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// Audit recognizes every git transport the build recognizes, not only the
-/// explicit `git+` prefix.
+/// Audit recognizes every git transport the build recognizes, not only the explicit `git+` prefix.
 #[test]
 fn audit_flags_unpinned_raw_git_urls() {
     let root = base("audit_git");

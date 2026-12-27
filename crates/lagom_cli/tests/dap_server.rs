@@ -1,10 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom debug --dap` end to end, over real stdio: the initialize →
-//! launch → setBreakpoints → configurationDone conversation, stopped events,
-//! stack/scopes/variables, instruction stepping, streamed output, and a
-//! compile failure arriving as a DAP `output` event plus a non-zero exit.
+//! `lagom debug --dap` end to end, over real stdio: the initialize → launch → setBreakpoints → configurationDone conversation, stopped events, stack/scopes/variables, instruction stepping, streamed output, and a compile failure arriving as a DAP `output` event plus a non-zero exit.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read as _, Write as _};

@@ -1,4 +1,4 @@
-# Guessing game — an M0 validation program (00 §33.1).
+# Guessing game: an M0 validation program.
 #
 # The computer picks a secret number; you guess until you find it. Too low or
 # too high tells you which way to move. `random from 1 to 100` seeds the game;

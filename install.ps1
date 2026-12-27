@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Srihan Yeleswarapu.
-# Source available under the Lagom License (LICENSE.md) — installing Lagom
-# does not change its terms, and LICENSE.md travels inside the package.
+# Licensed under the Apache License, Version 2.0 (LICENSE.md) — installing
+# Lagom does not change its terms, and LICENSE.md travels inside the package.
 #
 # Lagom installer & uninstaller for Windows (10/11; macOS and Linux use install.sh).
 #
@@ -15,19 +15,13 @@
 #   .\install.ps1 -Dir C:\tools\lagom      install somewhere specific
 #   .\install.ps1 -Uninstall               remove it again (folder + PATH entry)
 #
-# This script ships as a release asset: `irm` it from a release page, or
-# download install.ps1 from the Assets list — no clone either way.
+# This script ships as a release asset: `irm` it from a release page, or download install.ps1 from the Assets list.
+# No clone either way.
 #
-# What it does: pick the package for this PC's chip, verify its sha256, unpack
-# to $HOME\.lagom, unblock it (an unsigned download carries the mark
-# SmartScreen argues about), sanity-check the binary, and add that one folder
-# to your *user* PATH — idempotently, never twice, no admin required.
-# What it never does: touch a cargo install (remove that with
-# `cargo uninstall lagom`), edit the machine-wide PATH, or write anywhere
-# outside the install folder, your user PATH value, and the temp folder.
+# What it does: pick the package for this PC's chip, verify its sha256, unpack to $HOME\.lagom, unblock it (an unsigned download carries the mark SmartScreen argues about), sanity-check the binary, and add that one folder to your user PATH, once and only once, with no admin rights.
+# What it never does: touch a cargo install (remove that with `cargo uninstall lagom`), edit the machine-wide PATH, or write anywhere outside the install folder, your user PATH value, and the temp folder.
 #
-# The install is exactly two things: a folder (lagom.exe + its bundled
-# lib\lagom runtime) and one PATH entry. -Uninstall removes both.
+# The install is two things: a folder (lagom.exe + its bundled lib\lagom runtime) and one PATH entry. -Uninstall removes both.
 
 param(
     [string] $Version = '',
@@ -39,9 +33,7 @@ $ErrorActionPreference = 'Stop'
 
 $Repo = 'Srihan-Yeleswarapu/lagom'
 
-# Windows PowerShell 5.1 can still offer TLS 1.0 to GitHub, which refuses it;
-# asking for 1.2 in addition to whatever is already enabled is what makes the
-# one-liner work on a stock Windows 10 machine.
+# Windows PowerShell 5.1 can still offer TLS 1.0 to GitHub, which refuses it; asking for 1.2 in addition to whatever is already enabled is what makes the one-liner work on a stock Windows 10 machine.
 try {
     [Net.ServicePointManager]::SecurityProtocol =
         [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -49,13 +41,11 @@ try {
 
 function Write-Step([string] $Message) { Write-Host "==> $Message" }
 
-# ---------------------------------------------------------------- user PATH
-# The user PATH lives in HKCU\Environment. It is read *unexpanded* and written
-# back as REG_EXPAND_SZ so an existing entry like %USERPROFILE%\bin keeps
-# expanding: [Environment]::SetEnvironmentVariable rewrites the value as
-# REG_SZ (which stops expansion) and `setx` truncates long values. Neither is
-# used — this is the same edit the "Edit environment variables for your
-# account" dialog makes.
+# User PATH
+# The user PATH lives in HKCU\Environment.
+# It is read unexpanded and written back as REG_EXPAND_SZ so an existing entry like %USERPROFILE%\bin keeps expanding: [Environment]::SetEnvironmentVariable rewrites the value as REG_SZ (which stops expansion) and `setx` truncates long values.
+# Neither is used.
+# This is the same edit the "Edit environment variables for your account" dialog makes.
 
 function Get-UserPathValue {
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
@@ -106,18 +96,15 @@ function Remove-UserPath([string] $Folder) {
     return 'removed'
 }
 
-# ------------------------------------------------------------------ package
+# Package
 function Get-PackageName {
-    # A 32-bit host hides the real chip in PROCESSOR_ARCHITEW6432, so it is
-    # read first: an ARM64 PC must never be handed a 32-bit guess.
+    # A 32-bit host hides the real chip in PROCESSOR_ARCHITEW6432, so it is read first: an ARM64 PC must never be handed a 32-bit guess.
     $arch = $env:PROCESSOR_ARCHITECTURE
     if ($env:PROCESSOR_ARCHITEW6432) { $arch = $env:PROCESSOR_ARCHITEW6432 }
     switch ($arch.ToUpperInvariant()) {
         'AMD64' { return 'lagom-Windows.zip' }
         'ARM64' {
-            # Windows on ARM runs x64 binaries under its own emulation; there
-            # is no native ARM64 Windows package yet (cranelift-object 0.122
-            # cannot emit its relocations), so the x64 build is the right one.
+            # Windows on ARM runs x64 binaries under its own emulation; there is no native ARM64 Windows package yet (cranelift-object 0.122 cannot emit its relocations), so the x64 build is the right one.
             Write-Host "note: this is an ARM64 PC - installing the x64 package, which runs under Windows' x64 emulation."
             return 'lagom-Windows.zip'
         }
@@ -140,15 +127,14 @@ function Resolve-LatestVersion {
 function Get-ReleaseAsset([string] $Name, [string] $OutFile) {
     $uri = "https://github.com/$Repo/releases/download/$Version/$Name"
     Write-Step "downloading $Version $Name"
-    # Windows PowerShell 5.1 needs -UseBasicParsing on hosts without the
-    # legacy IE engine; PowerShell 7 removed the need for it. Passing it only
-    # where it is required keeps one call correct on both.
+    # Windows PowerShell 5.1 needs -UseBasicParsing on hosts without the legacy IE engine; PowerShell 7 removed the need for it.
+    # Passing it only where it is required keeps one call correct on both.
     $params = @{ Uri = $uri; OutFile = $OutFile }
     if ($PSVersionTable.PSVersion.Major -lt 6) { $params['UseBasicParsing'] = $true }
     Invoke-WebRequest @params
 }
 
-# ----------------------------------------------------------------- uninstall
+# Uninstall
 if (-not $Dir) { $Dir = Join-Path $HOME '.lagom' }
 $Dir = [IO.Path]::GetFullPath($Dir)
 
@@ -170,7 +156,7 @@ if ($Uninstall) {
     return
 }
 
-# ------------------------------------------------------------------- install
+# Install
 if (-not $Version) { $Version = Resolve-LatestVersion }
 $package = Get-PackageName
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('lagom-' + [Guid]::NewGuid().ToString('N'))
@@ -200,8 +186,7 @@ try {
     Write-Step 'sha256 OK'
 
     New-Item -ItemType Directory -Path $Dir -Force | Out-Null
-    # Compress-Archive on the publishing side and Expand-Archive here are the
-    # pair Windows itself uses, so Explorer and this script read one layout.
+    # Compress-Archive on the publishing side and Expand-Archive here are the pair Windows itself uses, so Explorer and this script read one layout.
     Expand-Archive -LiteralPath $archive -DestinationPath $Dir -Force
     Get-ChildItem -LiteralPath $Dir -Recurse -File | ForEach-Object {
         try { Unblock-File -LiteralPath $_.FullName } catch { }

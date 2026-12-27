@@ -1,7 +1,6 @@
-// The reusable playground. It holds the editor, Check / Run / Stop / Reset, the
-// output panel (with the interactive transcript), and the problems panel. It
-// takes a configuration object and does not know whether it sits in a lesson
-// example, an exercise, or a practice page.
+// The reusable playground.
+// It holds the editor, Check / Run / Stop / Reset, the output panel (with the interactive transcript), and the problems panel.
+// It takes a configuration object and does not know whether it sits in a lesson example, an exercise, or a practice page.
 //
 // config (plain data):
 //   id          stable id. It keys the saved draft, so keep it stable.
@@ -14,12 +13,11 @@
 //   label       accessible name for the editor.
 //   saveDraft   true keeps the learner's edits in this browser.
 //
-// runtime: { engine, progress } from runtime.js.
-// onAttempt: called when the learner starts a run or a manual check.
+// runtime: { engine, progress } from runtime.js. onAttempt: called when the learner starts a run or a manual check.
 //
-// Problems update when the learner pauses typing. That automatic check waits
-// while the engine is busy, so it never interrupts a run. Ctrl/Cmd+Enter runs
-// the program, or checks in a check-only playground.
+// Problems update when the learner pauses typing.
+// That automatic check waits while the engine is busy, so it never interrupts a run.
+// Ctrl/Cmd+Enter runs the program, or checks in a check-only playground.
 import { createEditor } from "../vendor/editor.bundle.js";
 import { canInteract } from "./engine.js";
 import { h } from "./dom.js";
@@ -50,7 +48,7 @@ export function createPlayground(config, { engine, progress, onAttempt } = {}) {
   const savedDraft = persistDraft ? progress.getDraft(config.id) : null;
   const usingDraft = savedDraft !== null;
 
-  // ---- DOM ----
+  // DOM
   const status = h("p", { className: "pg-status", role: "status", tabindex: "-1" });
   const note = h("p", { className: "pg-note" }, usingDraft
     ? "Showing your saved edits. Reset to starter code to see the original."
@@ -119,7 +117,7 @@ export function createPlayground(config, { engine, progress, onAttempt } = {}) {
     onRun: () => (canRun ? runProgram() : runCheck()),
   });
 
-  // ---- Status and transcript ----
+  // Status and transcript
   function setStatus(text) {
     status.textContent = text;
   }
@@ -140,8 +138,7 @@ export function createPlayground(config, { engine, progress, onAttempt } = {}) {
     transcript.scrollTop = transcript.scrollHeight;
   }
 
-  // The output so far while an ask is pending: everything the worker sent before
-  // the last prompt, then the prompt itself.
+  // The output so far while an ask is pending: everything the worker sent before the last prompt, then the prompt itself.
   function liveOutput() {
     const last = asks.at(-1);
     if (!last) return [];
@@ -157,10 +154,9 @@ export function createPlayground(config, { engine, progress, onAttempt } = {}) {
     result.hidden = false;
   }
 
-  // ---- Problems ----
-  // Each diagnostic: text from the compiler (rendered, shown verbatim), with a
-  // button that moves the cursor to its start. The gutter and underline use the
-  // same offsets.
+  // Problems
+  // Each diagnostic: text from the compiler (rendered, shown verbatim), with a button that moves the cursor to its start.
+  // The gutter and underline use the same offsets.
   function showProblems(diagnostics, source) {
     editor.setDiagnostics(toEditorRanges(diagnostics, source.length));
     if (diagnostics.length === 0) {
@@ -177,7 +173,7 @@ export function createPlayground(config, { engine, progress, onAttempt } = {}) {
         h("pre", { className: "pg-rendered" }, d.rendered))));
   }
 
-  // ---- Check ----
+  // Check
   function scheduleCheck() {
     clearTimeout(checkTimer);
     checkTimer = setTimeout(() => runCheck({ auto: true }), CHECK_DELAY_MS);
@@ -195,9 +191,9 @@ export function createPlayground(config, { engine, progress, onAttempt } = {}) {
     }
     const source = editor.getText();
     const outcome = await engine.check(source);
-    // The engine has one worker, so another playground's check or run can
-    // replace this one. An automatic check tries again later. A manual one
-    // tells the learner.
+    // The engine has one worker, so another playground's check or run can replace this one.
+    // An automatic check tries again later.
+    // A manual one tells the learner.
     if (outcome.kind === "superseded") {
       if (auto) scheduleCheck();
       else setStatus("Replaced by a newer run. Check again.");
@@ -221,7 +217,7 @@ export function createPlayground(config, { engine, progress, onAttempt } = {}) {
     }
   }
 
-  // ---- Run ----
+  // Run
   async function runProgram() {
     if (ownsRun) return;
     onAttempt?.();
@@ -257,7 +253,7 @@ export function createPlayground(config, { engine, progress, onAttempt } = {}) {
     if (ownsRun) engine.stop();
   }
 
-  // ---- Ask ----
+  // Ask
   function showAsk({ prompt, transcript: before }) {
     asks.push({ prompt, transcript: before, answer: undefined });
     showTranscript(buildTranscript(liveOutput(), asks));
@@ -292,7 +288,7 @@ export function createPlayground(config, { engine, progress, onAttempt } = {}) {
     askForm.hidden = true;
   }
 
-  // ---- Editing, drafts, reset ----
+  // Editing, drafts, reset
   function handleEdit(text) {
     editor.setDiagnostics([]);
     problems.replaceChildren(h("li", { className: "pg-empty" }, "Problems update when you pause typing."));

@@ -1,6 +1,5 @@
-// Turns the worker's JSON into the outcome the UI shows. Compiler diagnostics
-// are converted to the canonical Diagnostic shape here, through diagnostics.js,
-// so no other code reads the compiler's wire fields.
+// Turns the worker's JSON into the outcome the UI shows.
+// Compiler diagnostics are converted to the canonical Diagnostic shape here, through diagnostics.js, so no other code reads the compiler's wire fields.
 //
 // Run kinds:
 //   completed      the program finished

@@ -4,15 +4,12 @@
 //   { id, description, kind: "compiles" }
 //       passes when the program has no compile errors
 //   { id, description, kind: "output", stdin?: string[], expect: string[] }
-//       passes when the program completes and its output lines equal `expect`
-//       exactly. `output` lists every line the compiler reports, including ask
-//       prompts (answers are not part of the output). Answers come from `stdin`.
+//       passes when the program completes and its output lines equal `expect` exactly. `output` lists every line the compiler reports, including ask prompts (answers are not part of the output). Answers come from `stdin`.
 //   { id, description, kind: "source", matches: string, flags?: string }
 //       passes when the source matches the regular expression
 //
-// `runner` is { check(source), run(source, { stdin }) }, where each returns a
-// canonical outcome (see outcome.js). Keeping it injectable lets Node tests run
-// the same checks as the browser does.
+// `runner` is { check(source), run(source, { stdin }) }, where each returns a canonical outcome (see outcome.js).
+// Keeping it injectable lets Node tests run the same checks as the browser does.
 
 export async function evaluateChecks(exercise, source, runner) {
   const results = [];
@@ -80,7 +77,8 @@ function sameLines(actual, expected) {
   return actual.length === expected.length && actual.every((line, i) => line === expected[i]);
 }
 
-// True when every check passed. An exercise with no checks is never complete.
+// True when every check passed.
+// An exercise with no checks is never complete.
 export function allPassed(results) {
   return results.length > 0 && results.every((result) => result.passed);
 }

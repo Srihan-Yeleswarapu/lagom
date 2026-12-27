@@ -1,11 +1,7 @@
-// The Lagom extension: the language server (`lagom lsp`) drives diagnostics,
-// hover, and go-to-definition, with layer-aware completions on the client.
-// The client here is hand-rolled (one file, no dependencies): a spawned
-// process speaking the JSON-RPC framing the server implements — the same
-// contract `scripts/lsp-smoke.py` pins and the Rust integration test keeps
-// honest. If the binary is missing or the server cannot start, the
-// extension degrades to `lagom check --json` diagnostics only, so a
-// textmate-only install still lints.
+// The Lagom extension: the language server (`lagom lsp`) drives diagnostics, hover, and go-to-definition, with layer-aware completions on the client.
+// The client here is hand-rolled (one file, no dependencies): a spawned process speaking the JSON-RPC framing the server implements.
+// That is the same contract `scripts/lsp-smoke.py` pins and the Rust integration test checks.
+// If the binary is missing or the server cannot start, the extension degrades to `lagom check --json` diagnostics only, so a textmate-only install still lints.
 
 const vscode = require("vscode");
 const child_process = require("child_process");
@@ -20,6 +16,11 @@ let LEGACY_COLLECTION = null;
 let client = null;
 let serverOutput = null;
 
+// The workspace root for spawned processes, or null when no folder is open.
+function workspaceRoot() {
+  return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? null;
+}
+
 function activate(context) {
   serverOutput = vscode.window.createOutputChannel("Lagom");
   context.subscriptions.push(
@@ -30,8 +31,7 @@ function activate(context) {
   // The server wins when it starts; otherwise the fallback stands in.
   tryStartClient(context);
 
-  // The debugger is the same binary: `lagom debug --dap` speaks DAP over
-  // stdio, and the launch configuration supplies `program`/`stopOnEntry`.
+  // The debugger is the same binary: `lagom debug --dap` speaks DAP over stdio, and the launch configuration supplies `program`/`stopOnEntry`.
   context.subscriptions.push(
     vscode.debug.registerDebugAdapterDescriptorFactory("lagom", {
       createDebugAdapterDescriptor() {
@@ -43,8 +43,7 @@ function activate(context) {
         });
       },
     }),
-    // The adapter's custom teaching event is the pane: each stop's changes
-    // go to the same Lagom output channel the diagnostics use.
+    // The adapter's custom teaching event is the pane: each stop's changes go to the same Lagom output channel the diagnostics use.
     vscode.debug.registerDebugAdapterTrackerFactory("lagom", {
       createDebugAdapterTracker() {
         return {
@@ -93,8 +92,7 @@ function activate(context) {
       },
     }),
     vscode.languages.registerRenameProvider("lagom", {
-      // The server validates the new name (word runs only, 7.0.3) and
-      // answers an error message for the editor's rename dialog.
+      // The server validates the new name (word runs only, 7.0.3) and answers an error message for the editor's rename dialog.
       provideRenameEdits(document, position, newName) {
         if (!client) throw new Error("the Lagom language server is not running.");
         return client
@@ -126,9 +124,8 @@ function activate(context) {
       "lagom",
       {
         provideCompletionItems() {
-          // The student layer, offered as words: built-ins first (they are
-          // the calls a beginner makes), then the type surface, then the
-          // keyword phrases. Never anything the student layer cannot say.
+          // The student layer, offered as words: built-ins first (they are the calls a beginner makes), then the type surface, then the keyword phrases.
+          // Never anything the student layer cannot say.
           return [
             ...completions.builtins.map((word) => item(word, vscode.CompletionItemKind.Function)),
             ...completions.types.map((word) => item(word, vscode.CompletionItemKind.TypeParameter)),
@@ -146,7 +143,7 @@ function activate(context) {
     return completion;
   }
 
-  // ---- the language-server client --------------------------------------
+  // The language-server client
 
   function tryStartClient(context) {
     const binary = vscode.workspace
@@ -159,7 +156,8 @@ function activate(context) {
     client = {
       request(method, params) {
         return new Promise((resolve, reject) => {
-          if (!ready) return reject(new Error("server not ready"));
+          // The bootstrap initializes before anything else is ready; every other request waits for that handshake.
+          if (!ready && method !== "initialize") return reject(new Error("server not ready"));
           const id = client.nextId++;
           client.pending.set(id, { resolve, reject });
           client.send({ jsonrpc: "2.0", id, method, params });
@@ -193,8 +191,7 @@ function activate(context) {
     client.child.on("error", onServerFailure);
     client.child.on("exit", onServerFailure);
 
-    // Bootstrap: initialize → initialized, then open every already-open
-    // document so the first diagnostics land without an explicit save.
+    // Bootstrap: initialize → initialized, then open every already-open document so the first diagnostics land without an explicit save.
     client
       .request("initialize", { capabilities: {} })
       .then(() => {
@@ -237,9 +234,7 @@ function activate(context) {
           synchronizedDocs.set(uri, doc.version);
           client.notify("textDocument/didChange", {
             textDocument: { uri, version: doc.version },
-            // Incremental sync with the smallest edit: common prefix and
-            // suffix give the single ranged change (everything typed is a
-            // splice, so the server re-parses only the final batch).
+            // Incremental sync with the smallest edit: common prefix and suffix give the single ranged change (everything typed is a splice, so the server re-parses only the final batch).
             contentChanges: [diffChange(lastSent.get(uri) ?? "", doc.getText())],
           });
           lastSent.set(uri, doc.getText());
@@ -299,10 +294,8 @@ function activate(context) {
     }
     let buffer = Buffer.alloc(0);
 
-    // The one ranged change from old to new text: shared prefix and suffix
-    // bound the edit; the middle is the whole difference. Positions are
-    // VS Code positions (0-based, UTF-16) — LSP's own units — so the
-    // conversion eats the code units, not the bytes.
+    // The one ranged change from old to new text: shared prefix and suffix bound the edit; the middle is the whole difference.
+    // Positions are VS Code positions (0-based, UTF-16), the same units LSP uses, so the conversion counts code units, not bytes.
     function diffChange(oldText, newText) {
       if (oldText === newText) return { text: "" };
       let start = 0;
@@ -393,7 +386,7 @@ function activate(context) {
   }
 
   function asLspPosition(position) {
-    // VS Code positions are 0-based UTF-16 — LSP's own units.
+    // VS Code positions are 0-based UTF-16, the same units LSP uses.
     return { line: position.line, character: position.character };
   }
 
@@ -449,9 +442,7 @@ function deactivate() {
   }
 }
 
-// ---------------------------------------------------------------------------
 // The diagnostics collection (one, shared by server and fallback)
-// ---------------------------------------------------------------------------
 
 function diagnosticsCollection() {
   if (!LEGACY_COLLECTION) {

@@ -1,10 +1,8 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! Cross-target codegen matrix (M3): `lagom build --target <triple>
-//! --emit-object` emits an object for the requested architecture and object
-//! format. Linking a runnable executable still requires a runtime built for
-//! that target, which this test does not pretend to do.
+//! Cross-target codegen matrix (M3): `lagom build --target <triple> --emit-object` emits an object for the requested architecture and object format.
+//! Linking a runnable executable still requires a runtime built for that target, which this test does not cover.
 
 use std::fs;
 use std::path::PathBuf;
@@ -117,10 +115,8 @@ fn aarch64_windows_is_refused_cleanly() {
     assert!(!text.contains("panicked"), "{text}");
 }
 
-/// A target's standard library decides whether a cross executable can be
-/// linked; skip honestly when it is not installed. `rustc --print
-/// target-libdir` succeeds and prints a path even for a target whose std was
-/// never installed, so the directory's `libstd` rlib is the real check.
+/// A target's standard library decides whether a cross executable can be linked; skip when it is not installed.
+/// `rustc --print target-libdir` succeeds and prints a path even for a target whose std was never installed, so the directory's `libstd` rlib is the real check.
 fn target_std_installed(triple: &str) -> bool {
     let Ok(out) = Command::new("rustc")
         .args(["--print", "target-libdir", "--target", triple])
@@ -142,13 +138,11 @@ fn target_std_installed(triple: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// A cross macOS executable links through the target's runtime and carries
-/// the requested architecture in its Mach-O header. It is not executed:
-/// this machine has no Rosetta.
+/// A cross macOS executable links through the target's runtime and carries the requested architecture in its Mach-O header.
+/// It is not executed: this machine has no Rosetta.
 #[test]
 fn darwin_cross_executable_links() {
-    // Linking a Mach-O needs Apple's linker, which only a macOS host has;
-    // having the target's std installed (for `cargo check`) is not enough.
+    // Linking a Mach-O needs Apple's linker, which only a macOS host has; having the target's std installed (for `cargo check`) is not enough.
     if !cfg!(target_os = "macos") {
         eprintln!("skipping: cross-linking Darwin needs a macOS host");
         return;
@@ -179,12 +173,10 @@ fn darwin_cross_executable_links() {
     assert_eq!(filetype, 2, "not an executable");
 }
 
-/// Whether this host can execute an x86_64 macOS binary without asking
-/// macOS to install anything. On Apple Silicon that means Rosetta's package
-/// receipt exists; asking `pkgutil` is inert, whereas probing with
-/// `arch -x86_64` makes macOS show the Rosetta installation prompt. The
-/// `oah` directory is not a reliable signal — it can exist with only the
-/// Linux translation files. An Intel Mac runs x86_64 natively.
+/// Whether this host can execute an x86_64 macOS binary without asking macOS to install anything.
+/// On Apple Silicon that means Rosetta's package receipt exists; asking `pkgutil` is inert, whereas probing with `arch -x86_64` makes macOS show the Rosetta installation prompt.
+/// The `oah` directory is not a reliable signal: it can exist with only the Linux translation files.
+/// An Intel Mac runs x86_64 natively.
 fn can_run_x86_64_macos() -> bool {
     if !cfg!(target_os = "macos") {
         return false;
@@ -202,9 +194,8 @@ fn can_run_x86_64_macos() -> bool {
     false
 }
 
-/// The full cross-compilation proof: build for x86_64 and execute it. Skips
-/// honestly on machines without the target std or a way to run an Intel
-/// binary (this arm64 Mac has no Rosetta installed).
+/// The full cross-compilation proof: build for x86_64 and execute it.
+/// Skips on machines without the target std or a way to run an Intel binary (this arm64 Mac has no Rosetta installed).
 #[test]
 fn darwin_cross_executable_runs_on_a_foreign_runner() {
     if !target_std_installed("x86_64-apple-darwin") || !can_run_x86_64_macos() {

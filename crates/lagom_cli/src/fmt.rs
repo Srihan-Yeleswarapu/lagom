@@ -1,23 +1,16 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The canonical formatter (00 §26.3): 4-space indentation, zero-config,
-//! lossless in meaning (the AST round-trips through parse → format → parse
-//! to the same AST modulo spans). Idempotent by construction: the output is
-//! produced by one deterministic walk.
+//! The canonical formatter (00 §26.3): 4-space indentation, zero-config, lossless in meaning (the AST round-trips through parse → format → parse to the same AST modulo spans).
+//! Idempotent by construction: the output is produced by one deterministic walk.
 
 use lagom_ast::*;
 
 const INDENT: &str = "    ";
 
-/// Re-escape text for a string literal (7.7's escape set): `"`, `\\`, and
-/// the interpolation braces are escapable, so any of them in the value must
-/// print escaped or the formatted file would not reparse to the same AST
-/// (the formatter's lossless contract). `\n` is string content (G-5's
-/// verbatim form), so it prints as itself. A CR prints as the `\r` escape:
-/// a raw CR is invisible line-glue next to the verbatim newline it precedes
-/// (M2's HTTP headers are written `\r\n`, and the formatted form must show
-/// where the header ends).
+/// Re-escape text for a string literal (7.7's escape set): `"`, `\\`, and the interpolation braces are escapable, so any of them in the value must print escaped or the formatted file would not reparse to the same AST (the formatter's lossless contract).
+/// `\n` is string content (G-5's verbatim form), so it prints as itself.
+/// A CR prints as the `\r` escape: a raw CR is invisible line-glue next to the verbatim newline it precedes (M2's HTTP headers are written `\r\n`, and the formatted form must show where the header ends).
 fn escape_text(out: &mut String, s: &str) {
     for ch in s.chars() {
         match ch {
@@ -71,10 +64,7 @@ fn format_item(out: &mut String, item: &Item) {
         }
         Item::Class(c) => {
             // `class name ⏎ INDENT { has … | can <name> … block }` (10.2).
-            // Methods re-render from their receiver-first function form; the
-            // receiver parameter (`myself`) is synthesis machinery, not
-            // source, so the clause lines re-emit from the body's leading
-            // clauses while the receiver param itself is skipped.
+            // Methods re-render from their receiver-first function form; the receiver parameter (`myself`) is synthesis machinery, not source, so the clause lines re-emit from the body's leading clauses while the receiver param itself is skipped.
             out.push_str(&format!("class {}", c.name.display()));
             if let Some(base) = &c.extends {
                 out.push_str(&format!(" extends {}", base.display()));
@@ -86,8 +76,7 @@ fn format_item(out: &mut String, item: &Item) {
             out.push('\n');
             for field in &c.fields {
                 if field.shared {
-                    // 14.4: the guard clause is mandatory on a shared field,
-                    // so the formatter always restores both halves.
+                    // 14.4: the guard clause is mandatory on a shared field, so the formatter always restores both halves.
                     out.push_str(&format!(
                         "{INDENT}has shared {} of type {} guarded by a lock\n",
                         field.name.display(),
@@ -106,9 +95,7 @@ fn format_item(out: &mut String, item: &Item) {
                 format_body_without_receiver(out, m);
             }
             if let Some(d) = &c.deinit {
-                // 10.4: the finalizer re-renders from its receiver-first
-                // form; the body has no clauses of its own (no takes /
-                // returns / can fail on a finalizer).
+                // 10.4: the finalizer re-renders from its receiver-first form; the body has no clauses of its own (no takes /returns / can fail on a finalizer).
                 out.push_str(&format!(
                     "{INDENT}before last reference disappears\n"
                 ));
@@ -116,8 +103,8 @@ fn format_item(out: &mut String, item: &Item) {
             }
         }
         Item::Interface(i) => {
-            // `interface name ⏎ INDENT { can <name> [body] }` (10.6). A
-            // requirement line has no body; a default re-renders its body.
+            // `interface name ⏎ INDENT { can <name> [body] }` (10.6).
+            // A requirement line has no body; a default re-renders its body.
             out.push_str(&format!("interface {}\n", i.name.display()));
             for (mname, body) in &i.methods {
                 out.push_str(&format!("{INDENT}can {}\n", mname.display()));
@@ -127,8 +114,7 @@ fn format_item(out: &mut String, item: &Item) {
             }
         }
         Item::TypeAlias(a) => {
-            // One canonical line: the article spelling is uniform, the target
-            // type renders in its 7.10 word style.
+            // One canonical line: the article spelling is uniform, the target type renders in its 7.10 word style.
             out.push_str(&format!(
                 "a type called {} is a {}\n",
                 a.name.display(),
@@ -164,9 +150,8 @@ fn format_item(out: &mut String, item: &Item) {
             }
         }
         Item::Comptime(c) => {
-            // 16.2: header, then the region's functions and statements one
-            // indent deeper. Rendering to a buffer keeps their own nested
-            // indentation relative.
+            // 16.2: header, then the region's functions and statements one indent deeper.
+            // Rendering to a buffer keeps their own nested indentation relative.
             out.push_str("at compile time\n");
             let mut inner = String::new();
             for f in &c.functions {
@@ -196,9 +181,8 @@ fn format_item(out: &mut String, item: &Item) {
     }
 }
 
-/// 9.6's transfer-mode prefix. The article agrees with the mode word
-/// (`an owned …`, `a borrowed …`), not with the type, which is why it is
-/// part of the mode rather than left to the type printer.
+/// 9.6's transfer-mode prefix.
+/// The article agrees with the mode word (`an owned …`, `a borrowed …`), not with the type, which is why it is part of the mode rather than left to the type printer.
 fn param_mode_prefix(mode: lagom_ast::ParamMode) -> &'static str {
     match mode {
         lagom_ast::ParamMode::Owned => "an owned ",
@@ -208,8 +192,7 @@ fn param_mode_prefix(mode: lagom_ast::ParamMode) -> &'static str {
 }
 
 fn format_body_without_receiver(out: &mut String, m: &FunctionDecl) {
-    // Method bodies re-render from the receiver-first lowering (R-2): skip
-    // the leading receiver param (`myself`), print any further clauses.
+    // Method bodies re-render from the receiver-first lowering (R-2): skip the leading receiver param (`myself`), print any further clauses.
     for p in m.params.iter().skip(1) {
         if matches!(p.ty, TypeExpr::Inferred) {
             out.push_str(&format!("{INDENT}{INDENT}takes {}\n", p.name.display()));
@@ -305,8 +288,7 @@ fn format_stmt_indented(out: &mut String, s: &Stmt, depth: usize) {
                 if i == 0 {
                     out.push_str("if ");
                 } else {
-                    // A continuation header line carries its own pad: the
-                    // caller only indents the statement's first line.
+                    // A continuation header line carries its own pad: the caller only indents the statement's first line.
                     out.push_str(&format!("{}otherwise if ", INDENT.repeat(depth)));
                 }
                 format_expr(out, cond, 0, depth);
@@ -416,15 +398,11 @@ fn format_stmt_indented(out: &mut String, s: &Stmt, depth: usize) {
                 format_block(out, block, depth + 2);
             }
         }
-        // 18.1: the justification is part of the region's contract, so the
-        // formatter re-emits it in its quoted form (the `because` line is
-        // what the checker reads, and a lossy formatter would eat it).
+        // 18.1: the justification is part of the region's contract, so the formatter re-emits it in its quoted form (the `because` line is what the checker reads, and a lossy formatter would eat it).
         Stmt::Unsafe { because, body, .. } => {
             match because {
                 Some(reason) => {
-                    // The documented style is words, not a quoted literal
-                    // (18.1's example and every demo section): the reason is
-                    // a one-line justification, re-emitted verbatim.
+                    // The documented style is words, not a quoted literal (18.1's example and every demo section): the reason is a one-line justification, re-emitted verbatim.
                     out.push_str("unsafe because ");
                     out.push_str(reason);
                     out.push('\n');
@@ -442,8 +420,7 @@ fn format_stmt_indented(out: &mut String, s: &Stmt, depth: usize) {
             format_expr(out, expr, 0, depth);
             out.push('\n');
         }
-        // 14.2: the spawn's body prints as an indented block; the `keep
-        // going` suffix prints on its own line at the spawn's depth.
+        // 14.2: the spawn's body prints as an indented block; the `keep going` suffix prints on its own line at the spawn's depth.
         Stmt::StartTask { body, keep_going, .. } => {
             out.push_str("start a task\n");
             format_block(out, body, depth + 1);
@@ -476,8 +453,8 @@ fn format_pattern(out: &mut String, p: &Pattern) {
             for (fname, sub) in fields {
                 out.push_str(" with ");
                 out.push_str(&fname.display());
-                // `with radius r` (field + binding) vs `with radius` (the
-                // binding is the field) — print the pair only when they differ.
+                // `with radius r` (field + binding) vs `with radius` (the binding is the field).
+                // Print the pair only when they differ.
                 match sub {
                     Pattern::Name { name: binding } if binding.words == fname.words => {}
                     other => {
@@ -497,8 +474,7 @@ fn format_pattern(out: &mut String, p: &Pattern) {
             out.push_str(" and ");
             format_pattern(out, second);
         }
-        // The parser never produces a wildcard pattern (`otherwise` carries
-        // the catch-all arm); print the word that would mean the same thing.
+        // The parser never produces a wildcard pattern (`otherwise` carries the catch-all arm); print the word that would mean the same thing.
         Pattern::Wildcard => out.push_str("otherwise"),
     }
 }
@@ -519,8 +495,7 @@ fn format_target(out: &mut String, t: &Target) {
 }
 
 /// Expression printing with minimal parentheses (the precedence ladder of 7.3).
-/// `depth` is the enclosing block's depth: multi-line expressions (block
-/// lambdas) indent their bodies one level under their header line.
+/// `depth` is the enclosing block's depth: multi-line expressions (block lambdas) indent their bodies one level under their header line.
 pub fn format_expr(out: &mut String, e: &Expr, parent_prec: u8, depth: usize) {
     let prec = expr_prec(e);
     let needs_parens = prec < parent_prec;
@@ -653,8 +628,7 @@ fn format_expr_inner(out: &mut String, e: &Expr, depth: usize) {
             }
         }
         Expr::VariantLit { name, fields, .. } => {
-            // Variant construction (7.12) prints exactly like construction
-            // (`a circle with radius 5`); sema resolved the name.
+            // Variant construction (7.12) prints exactly like construction (`a circle with radius 5`); sema resolved the name.
             out.push_str(&format!("a {}", name.display()));
             for (i, (fname, val)) in fields.iter().enumerate() {
                 out.push_str(if i == 0 { " with " } else { " and " });
@@ -738,8 +712,7 @@ fn binop_text(op: BinOp) -> &'static str {
         BinOp::Add => "+",
         BinOp::Sub => "-",
         BinOp::Mul => "*",
-        // The canonical spelling is the word (D-7: the two division concepts
-        // are taught through the words; `/` is the alias).
+        // The canonical spelling is the word (D-7: the two division concepts are taught through the words; `/` is the alias).
         BinOp::Div => "divided by",
         BinOp::DivEvenly => "divided evenly by",
         BinOp::Rem => "remainder of",
@@ -758,8 +731,7 @@ fn binop_text(op: BinOp) -> &'static str {
 mod tests {
     use super::*;
 
-    /// fmt's own contract (module doc): parse → format → parse is the same
-    /// AST modulo spans, and the output reparses without diagnostics.
+    /// fmt's own contract (module doc): parse → format → parse is the same AST modulo spans, and the output reparses without diagnostics.
     fn assert_roundtrips(src: &str) {
         let (p1, diags) = lagom_parser::parse(src);
         assert!(diags.is_empty(), "source must parse: {diags:?}");
@@ -770,9 +742,7 @@ mod tests {
         assert_eq!(formatted, again, "fmt must be idempotent");
     }
 
-    /// A `"` inside a string must print escaped, or the formatted file does
-    /// not reparse (audit 2026-09-13: csv_parser's `split part and "\""`
-    /// formatted to `"""` and died at parse).
+    /// A `"` inside a string must print escaped, or the formatted file does not reparse (audit 2026-09-13: csv_parser's `split part and "\""` formatted to `"""` and died at parse).
     #[test]
     fn text_literals_reparse_after_format() {
         assert_roundtrips("make s equal to \"say \\\"hi\\\" now\"\n");
@@ -780,10 +750,310 @@ mod tests {
         assert_roundtrips("make u equal to \"tab\tinside\"\n");
     }
 
-    /// Nested `otherwise` headers carry their own indentation (the caller
-    /// pads only the statement's first line) — audit 2026-09-13.
+    /// Nested `otherwise` headers carry their own indentation (the caller pads only the statement's first line).
+    /// Audit note, 2026-09-13.
     #[test]
     fn nested_otherwise_stays_indented() {
         assert_roundtrips("if true\n    say \"a\"\notherwise\n    if false\n        say \"b\"\n    otherwise\n        say \"c\"\n");
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use lagom_diagnostics::Span;
+
+    fn roundtrip(src: &str) -> String {
+        let (p1, diags) = lagom_parser::parse(src);
+        assert!(diags.is_empty(), "source must parse: {diags:?}\n{src}");
+        let formatted = format(&p1);
+        let (p2, diags2) = lagom_parser::parse(&formatted);
+        assert!(
+            diags2.is_empty(),
+            "formatted output must reparse: {diags2:?}\n{formatted}"
+        );
+        assert_eq!(formatted, format(&p2), "fmt must be idempotent\n{formatted}");
+        formatted
+    }
+
+    fn exact(src: &str, want: &str) {
+        let (p, diags) = lagom_parser::parse(src);
+        assert!(diags.is_empty(), "source must parse: {diags:?}\n{src}");
+        assert_eq!(format(&p), want);
+    }
+
+    #[test]
+    fn roundtrips_use_and_alias_declarations() {
+        roundtrip("use files\nuse math for square root, floor\na type called score is a number\n");
+        roundtrip("a type called scores is a list of score\na type called lookup is a map from text to number\n");
+        roundtrip("a type called pair score is a pair of text and number\na type called maybe score is a score or nothing\n");
+    }
+
+    #[test]
+    fn roundtrips_structures_and_kinds() {
+        roundtrip("structure player\n    has name of type text\n    has score of type number\n");
+        roundtrip("kind shape\n    is a blank\n    is a circle with radius of type number\n");
+        roundtrip("kind box\n    is a blank\n    is a square with side of type number\n");
+    }
+
+    #[test]
+    fn roundtrips_functions_and_capabilities() {
+        roundtrip("function greet\n    takes text called name\n    returns text\n    gives back \"Hello, {name}\"\n");
+        roundtrip("function maybe\n    takes number called n\n    returns text?\n    gives back nothing\n");
+        roundtrip("function risky\n    takes number called n\n    can fail\n    gives back n\n");
+        roundtrip("export function lagom add\n    takes a C number called a\n    takes a C number called b\n    returns a C number\n    gives back a + b\n");
+        roundtrip("function consume input\n    takes an owned buffer called input\n    takes a borrowed text called label\n    gives back label\n");
+    }
+
+    #[test]
+    fn roundtrips_class_surface() {
+        let src = "class base\n    has id of type number\n\nclass counter extends base does printable and serializable\n    has count of type number\n    has shared total of type number guarded by a lock\n    can bump\n        increase count of myself by 1\n    can compare to\n        takes number called other\n        returns boolean\n        gives back (count of myself) is equal to other\n    can give next\n        returns a number or nothing\n        gives back nothing\n    before last reference disappears\n        say \"gone\"\n";
+        let formatted = roundtrip(src);
+        assert!(formatted.contains("class counter extends base does printable, serializable"), "{formatted}");
+        assert!(formatted.contains("has shared total of type number guarded by a lock"), "{formatted}");
+        assert!(formatted.contains("    can compare to\n"), "{formatted}");
+        assert!(formatted.contains("    before last reference disappears\n"), "{formatted}");
+    }
+
+    #[test]
+    fn roundtrips_interfaces_with_requirements_and_defaults() {
+        let src = "interface drawable\n    can draw\n    can label\n        returns text\n        gives back \"shape\"\n";
+        let formatted = roundtrip(src);
+        assert!(formatted.contains("    can draw\n"), "{formatted}");
+        assert!(formatted.contains("        returns text\n"), "{formatted}");
+    }
+
+    #[test]
+    fn roundtrips_test_blocks_and_checks() {
+        roundtrip("test \"addition adds\"\n    check that 1 + 1 is equal to 2\n");
+        roundtrip("test \"property\"\n    try many random n from 1 to 10, m from 2 to 5\n        check that n is at most 10\n");
+        roundtrip("test \"sampled\"\n    try 20 random n from 1 to 3\n        check that n is at least 1\n");
+    }
+
+    #[test]
+    fn roundtrips_c_library_and_comptime_regions() {
+        let c_lib = "from the C library \"libc\"\n    function c absolute\n        is called \"labs\"\n        takes a C number called n\n        returns a C number\n";
+        let formatted = roundtrip(c_lib);
+        assert!(formatted.contains("is called \"labs\""), "{formatted}");
+        let comptime = "at compile time\n    function triple\n        takes number called n\n        returns number\n        gives back n * 3\n\n    make limit equal to triple 14\n";
+        let formatted = roundtrip(comptime);
+        assert!(formatted.starts_with("at compile time\n    function triple\n"), "{formatted}");
+    }
+
+    #[test]
+    fn roundtrips_every_make_variant() {
+        roundtrip("make score equal to 10\nmake changing total equal to 0\n");
+        roundtrip("make best equal to 0 of type number\n");
+        roundtrip("make names equal to a list of \"a\", \"b\" of type a list of text\n");
+        roundtrip("make lookup equal to a map from \"a\" to 1, \"b\" to 2\n");
+    }
+
+    #[test]
+    fn roundtrips_set_and_change_targets() {
+        roundtrip("make changing things equal to a list of 1, 2\nset things at 1 to 5\n");
+        roundtrip("make changing p equal to a point with x 1 and y 2\nset x of p to 9\nincrease x of p by 1\ndecrease y of p by 2\n");
+        roundtrip("make changing grid equal to a map from \"a\" to 1\nset grid at \"a\" to 2\n");
+    }
+
+    #[test]
+    fn roundtrips_if_chains_and_otherwise() {
+        let src = "if a is equal to 1\n    say \"one\"\notherwise if a is equal to 2\n    say \"two\"\notherwise\n    say \"many\"\n";
+        let formatted = roundtrip(src);
+        assert!(formatted.contains("otherwise if a is equal to 2\n"), "{formatted}");
+        assert!(formatted.ends_with("otherwise\n    say \"many\"\n"), "{formatted}");
+    }
+
+    #[test]
+    fn roundtrips_all_repeat_forms() {
+        roundtrip("repeat 3 times\n    say 1\n");
+        roundtrip("repeat 3 times using i\n    say i\n");
+        roundtrip("make changing n equal to 2\nrepeat while n is greater than 0\n    decrease n by 1\n");
+        roundtrip("repeat for each item in a list of 1, 2\n    say item\n");
+        roundtrip("repeat for each item, position in a list of 1, 2\n    say position\n");
+        roundtrip("repeat 5 times\n    if true\n        next\n    stop\n");
+    }
+
+    #[test]
+    fn roundtrips_returns_failures_and_checks() {
+        roundtrip("function f\n    gives back 1\n");
+        roundtrip("function f\n    can fail\n    fail with \"boom\"\n    gives back 1\n");
+        roundtrip("check that 2 + 2 is equal to 4\n");
+    }
+
+    #[test]
+    fn roundtrips_every_attempt_tail() {
+        roundtrip("attempt risky\n");
+        roundtrip("attempt risky and pass the problem on\n");
+        let formatted = roundtrip("attempt risky if it fails then\n    say problem\notherwise\n    say result\n");
+        assert!(formatted.contains(" if it fails then\n    say problem\n"), "{formatted}");
+        let formatted = roundtrip("attempt risky as caught\n    say caught\notherwise\n    say \"ok\"\n");
+        assert!(formatted.contains(" as caught\n"), "{formatted}");
+    }
+
+    #[test]
+    fn roundtrips_match_with_all_pattern_forms() {
+        let src = "match s\n    when blank\n        say \"empty\"\n    when a circle with radius r\n        say r\n    when something with value v\n        say v\n    when a pair of left and right\n        say left\n    when 0\n        say \"zero\"\n    when 1.5\n        say \"half\"\n    when \"quit\"\n        say \"bye\"\n    when true\n        say \"yes\"\n    when nothing\n        say \"none\"\n    otherwise\n        say \"other\"\n";
+        let formatted = roundtrip(src);
+        assert!(formatted.contains("when a circle with radius r\n"), "{formatted}");
+        assert!(formatted.contains("when something with value v\n"), "{formatted}");
+        assert!(formatted.contains("when a pair of left and right\n"), "{formatted}");
+        assert!(formatted.contains("when nothing\n"), "{formatted}");
+    }
+
+    #[test]
+    fn roundtrips_tasks_unsafe_and_within_regions() {
+        let src = "make c equal to a channel of number\nstart a task\n    send 1 to c\nstart a task\n    say \"work\"\nwait for all tasks\nunsafe because calling libc\n    say \"inside\"\nwithin owning\n    say \"region\"\n";
+        let formatted = roundtrip(src);
+        assert!(formatted.contains("start a task\n"), "{formatted}");
+        assert!(formatted.contains("unsafe because calling libc\n    say \"inside\"\n"), "{formatted}");
+        assert!(formatted.contains("wait for all tasks\n"), "{formatted}");
+        assert!(formatted.contains("within owning\n    say \"region\"\n"), "{formatted}");
+    }
+
+    #[test]
+    fn roundtrips_literals_and_collections() {
+        roundtrip("say 1\nsay 1.5\nsay true\nsay false\nsay nothing\nsay \"text\"\n");
+        roundtrip("make xs equal to a list of 1, 2, 3\n");
+        roundtrip("make m equal to a map from \"a\" to 1, \"b\" to 2\n");
+        roundtrip("make p equal to a pair of 1 and \"two\"\n");
+        roundtrip("make ch equal to a channel of number\n");
+    }
+
+    #[test]
+    fn roundtrips_structures_variants_objects_and_options() {
+        roundtrip("structure point\n    has x of type number\n    has y of type number\nmake p equal to a point with x 1 and y 2\n");
+        roundtrip("kind shape\n    is a circle with radius of type number\nmake c equal to a circle with radius 3\n");
+        roundtrip("class counter\n    has count of type number\nmake c equal to a new counter with count 0\n");
+        roundtrip("make opt equal to something with value 5\n");
+    }
+
+    #[test]
+    fn roundtrips_interpolation_and_escaping() {
+        let src = r#"make name equal to "bo"
+make note equal to "hi {name}, {1 + 2} \"q\" \\ {brace}"
+"#;
+        let formatted = roundtrip(src);
+        assert!(formatted.contains(r#""hi {name}, {1 + 2} \"q\" \\ {brace}""#), "{formatted}");
+    }
+
+    #[test]
+    fn roundtrips_calls_with_every_suffix() {
+        roundtrip("say hello\n");
+        roundtrip("say divide 10 and 2\n");
+        roundtrip("say square root of 16\n");
+        roundtrip("make x equal to map a list of 1, 2 using double\n");
+        roundtrip("make kept equal to keep a list of 1, 2 where it is greater than 1\n");
+        roundtrip("make built equal to build with name \"bo\" and age 3\n");
+        roundtrip("make picked equal to pick from 1 to 10\n");
+        roundtrip("make leading equal to first of a list of 1, 2\n");
+    }
+
+    #[test]
+    fn roundtrips_lambdas_block_and_inline() {
+        let block = roundtrip("make twice equal to a function taking f\n    gives back f of f of 3\n");
+        assert!(block.contains("    gives back f of f of 3\n"), "{block}");
+    }
+
+    #[test]
+    fn exact_precedence_keeps_only_required_parentheses() {
+        exact("say 1 plus 2 times 3\n", "say 1 + 2 * 3\n");
+        exact("say (1 plus 2) times 3\n", "say (1 + 2) * 3\n");
+        exact("say 10 minus 3 minus 2\n", "say 10 - 3 - 2\n");
+        exact("say 10 minus (3 minus 2)\n", "say 10 - (3 - 2)\n");
+        exact("make b equal to true or false and false\n", "make b equal to true or false and false\n");
+        exact("make b equal to (true or false) and false\n", "make b equal to (true or false) and false\n");
+        exact("make b equal to not (true and false)\n", "make b equal to not (true and false)\n");
+        exact("make b equal to not true and false\n", "make b equal to not true and false\n");
+        exact("make x equal to (attempt risky) plus 1\n", "make x equal to (attempt risky) + 1\n");
+    }
+
+    #[test]
+    fn exact_bitwise_precedence_across_ladders() {
+        exact("make x equal to 1 plus 2 plus 3\n", "make x equal to 1 + 2 + 3\n");
+        exact("make x equal to 1 times 2 plus 3 times 4\n", "make x equal to 1 * 2 + 3 * 4\n");
+        exact("make x equal to (1 times 2) plus 3\n", "make x equal to (1 * 2) + 3\n");
+        exact("make x equal to 17 divided by 4\n", "make x equal to 17 divided by 4\n");
+        exact("make x equal to 17 divided evenly by 4\n", "make x equal to 17 divided evenly by 4\n");
+        exact("make x equal to 17 remainder of 5\n", "make x equal to 17 remainder of 5\n");
+        exact("make b equal to (3 is greater than 2) and (4 is less than 5)\n", "make b equal to (3 is greater than 2) and (4 is less than 5)\n");
+    }
+
+    #[test]
+    fn exact_unary_and_call_formatting() {
+        exact("make x equal to -5\n", "make x equal to -5\n");
+        exact("make x equal to -(1 plus 2)\n", "make x equal to -(1 + 2)\n");
+        exact("make x equal to -1 times 2\n", "make x equal to -1 * 2\n");
+        exact("say compact a list of 1, 2\n", "say compact a list of 1, 2\n");
+        exact("make raised equal to map xs using double\n", "make raised equal to map xs using double\n");
+    }
+
+    #[test]
+    fn format_expr_parenthesizes_by_parent_precedence() {
+        let inner = Expr::Binary {
+            op: BinOp::Add,
+            left: Box::new(Expr::Int { value: 1, span: Span::default() }),
+            right: Box::new(Expr::Int { value: 2, span: Span::default() }),
+            span: Span::default(),
+        };
+        let mut out = String::new();
+        format_expr(&mut out, &inner, 0, 0);
+        assert_eq!(out, "1 + 2");
+        let mut out = String::new();
+        format_expr(&mut out, &inner, 5, 0);
+        assert_eq!(out, "1 + 2");
+        let mut out = String::new();
+        format_expr(&mut out, &inner, 6, 0);
+        assert_eq!(out, "(1 + 2)");
+    }
+
+    #[test]
+    fn format_expr_covers_leaf_and_compound_forms() {
+        let leaves = [
+            (Expr::Int { value: 7, span: Span::default() }, "7"),
+            (Expr::Float { value: 2.5, span: Span::default() }, "2.5"),
+            (Expr::Bool { value: true, span: Span::default() }, "true"),
+            (Expr::Nothing { span: Span::default() }, "nothing"),
+            (Expr::Name {
+                name: Name { words: vec!["top".into(), "score".into()], span: Span::default() },
+                span: Span::default(),
+            }, "top score"),
+            (Expr::Text { value: "a\"b".into(), span: Span::default() }, "\"a\\\"b\""),
+        ];
+        for (expr, want) in leaves {
+            let mut out = String::new();
+            format_expr(&mut out, &expr, 0, 0);
+            assert_eq!(out, want);
+        }
+    }
+
+    #[test]
+    fn fmt_preserves_parameter_modes_and_capabilities() {
+        let formatted = roundtrip("function f\n    takes an owned buffer called input\n    takes a borrowed text called label\n    returns boolean\n    can fail\n    gives back true\n");
+        assert!(formatted.contains("takes an owned buffer called input"), "{formatted}");
+        assert!(formatted.contains("takes a borrowed text called label"), "{formatted}");
+        assert!(formatted.contains("can fail\n"), "{formatted}");
+    }
+
+    #[test]
+    fn format_output_uses_four_space_indentation_throughout() {
+        let src = "function f\n  takes number called n\n  if n is greater than 0\n    repeat 2 times\n      say n\n";
+        let formatted = roundtrip(src);
+        assert!(formatted.contains("    takes number called n\n"), "{formatted}");
+        assert!(formatted.contains("    if n is greater than 0\n"), "{formatted}");
+        assert!(formatted.contains("        repeat 2 times\n"), "{formatted}");
+        assert!(formatted.contains("            say n\n"), "{formatted}");
+    }
+
+    #[test]
+    fn empty_program_formats_to_empty() {
+        let (p, diags) = lagom_parser::parse("");
+        assert!(diags.is_empty());
+        assert_eq!(format(&p), "");
+    }
+
+    #[test]
+    fn multiple_items_are_separated_by_blank_lines() {
+        let formatted = roundtrip("make a equal to 1\nmake b equal to 2\n");
+        assert_eq!(formatted, "make a equal to 1\n\nmake b equal to 2\n");
     }
 }

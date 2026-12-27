@@ -1,8 +1,8 @@
-# Calculator — an M0 validation program (00 §33.1).
+# Calculator: an M0 validation program (00 §33.1).
 #
 # Asks for two numbers and an operation, then shows the result. Text input
-# is parsed with `number from` (can fail) and handled with `attempt` — a
-# wrong answer is a teaching moment, never a crash.
+# is parsed with `number from` (can fail) and handled with `attempt`, so a
+# wrong answer gives a message instead of a crash.
 
 use math for square root
 

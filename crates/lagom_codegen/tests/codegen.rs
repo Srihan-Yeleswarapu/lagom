@@ -1,12 +1,9 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! Code-generation tests (22.3, one-IR-many-backends): every M0 language
-//! area must lower through LIR into a Cranelift object without error, in
-//! both dev and release modes.
+//! Code-generation tests (22.3, one-IR-many-backends): every M0 language area must lower through LIR into a Cranelift object without error, in both dev and release modes.
 //!
-//! Behavioral end-to-end coverage lives in the driver integration tests;
-//! here we pin the backend contract itself.
+//! Behavioral end-to-end coverage lives in the driver integration tests; here we pin the backend contract itself.
 
 use lagom_codegen::compile;
 use lagom_lir::LirProgram;
@@ -40,9 +37,7 @@ fn assert_compiles(src: &str) {
     assert!(!object.is_empty());
 }
 
-// ---------------------------------------------------------------------------
 // Every M0 language area, area by area
-// ---------------------------------------------------------------------------
 
 #[test]
 fn arithmetic_and_variables() {
@@ -105,9 +100,8 @@ fn module_imports_and_builtins() {
     assert_compiles("use math for square root, floor\n\nsay square root of 81\nsay floor of 2.5\n");
 }
 
-// S-12/D-32: `test` blocks are interpreter-only at M0 — LIR/native codegen
-// never sees them. `lagom build` on a program with tests must still compile
-// (tests are simply not in the binary).
+// S-12/D-32: `test` blocks are interpreter-only at M0, so LIR/native codegen never sees them.
+// `lagom build` on a program with tests must still compile (tests are simply not in the binary).
 #[test]
 fn test_blocks_are_excluded_from_native_code() {
     assert_compiles(
@@ -115,8 +109,7 @@ fn test_blocks_are_excluded_from_native_code() {
     );
 }
 
-// A library (functions, no top-level statements) builds a binary whose
-// `lagom_main` initializes the runtime and exits 0.
+// A library (functions, no top-level statements) builds a binary whose `lagom_main` initializes the runtime and exits 0.
 #[test]
 fn library_without_script_builds() {
     assert_compiles(

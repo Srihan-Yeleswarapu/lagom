@@ -1,14 +1,10 @@
 // The one place where compiler diagnostics become the UI's Diagnostic shape.
 //
-// Position conventions (documented here because they decide where highlights
-// land):
+// Position conventions (documented here because they decide where highlights land):
 //   line    1-based. Lines are separated by "\n".
-//   column  1-based, counted in Unicode scalar values (code points) within the
-//           line. The compiler reports this unit. So an emoji is one column,
-//           not the two UTF-16 code units JavaScript sees.
+//   column  1-based, counted in Unicode scalar values (code points) within the line. The compiler reports this unit. So an emoji is one column, not the two UTF-16 code units JavaScript sees.
 //   end     the compiler's end position is exclusive, and so is ours.
-//   offset  0-based UTF-16 code-unit index into the editor text. CodeMirror
-//           uses this unit, so the conversion happens here, once.
+//   offset  0-based UTF-16 code-unit index into the editor text. CodeMirror uses this unit, so the conversion happens here, once.
 //
 // Canonical Diagnostic:
 //   {
@@ -36,8 +32,7 @@ export function lineStarts(source) {
 }
 
 // Convert a 1-based line and 1-based scalar column into a UTF-16 offset.
-// Out-of-range positions are clamped to the line's end, or to the end of the
-// source, so a stale diagnostic never throws.
+// Out-of-range positions are clamped to the line's end, or to the end of the source, so a stale diagnostic never throws.
 export function positionToOffset(source, starts, line, column) {
   const index = Math.min(Math.max(line, 1), starts.length) - 1;
   let offset = starts[index];
@@ -57,7 +52,8 @@ function toPosition(source, starts, line, column) {
   };
 }
 
-// Convert one compiler diagnostic. `wire` is the object from lagom_web's JSON.
+// Convert one compiler diagnostic.
+// `wire` is the object from lagom_web's JSON.
 export function fromWireDiagnostic(source, starts, wire) {
   const start = toPosition(source, starts, wire.line, wire.column);
   const end =
@@ -77,15 +73,16 @@ export function fromWireDiagnostic(source, starts, wire) {
   };
 }
 
-// Convert a list of compiler diagnostics. Missing or non-array input becomes [].
+// Convert a list of compiler diagnostics.
+// Missing or non-array input becomes [].
 export function fromWireDiagnostics(source, wire) {
   if (!Array.isArray(wire)) return [];
   const starts = lineStarts(source);
   return wire.map((item) => fromWireDiagnostic(source, starts, item));
 }
 
-// Editor ranges for CodeMirror: { from, to, severity, message }. A diagnostic
-// without an end gets a one-character range at its start.
+// Editor ranges for CodeMirror: { from, to, severity, message }.
+// A diagnostic without an end gets a one-character range at its start.
 export function toEditorRanges(diagnostics, sourceLength) {
   return diagnostics.map((d) => {
     const from = Math.min(d.start.offset, sourceLength);

@@ -1,34 +1,23 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom uninstall` — remove an installed copy of the compiler (doc 09,
-//! the tooling story: an install story owes its users the reverse steps).
+//! `lagom uninstall`: remove an installed copy of the compiler (doc 09; an install story owes its users the reverse steps).
 //!
-//! The release page's install is exactly two things: unpack a folder
-//! (`lagom` + its bundled `lib/lagom` runtime, anywhere the user chose)
-//! and optionally append a PATH line to a shell rc file. Uninstall
-//! therefore deletes that folder and — with `--rc` — removes the PATH
-//! line from the rc files it is found in. Nothing else is ever touched:
-//! no `~/.cargo` (a `cargo install` copy is cargo's to remove via
-//! `cargo uninstall lagom`), and a folder holding `Cargo.toml` is
-//! reported and skipped — a source checkout was not installed by the
-//! release page and must not be deleted from inside it.
+//! The release page's install is two things: unpack a folder (`lagom` plus its bundled `lib/lagom` runtime, anywhere the user chose), and optionally append a PATH line to a shell rc file.
+//! Uninstall deletes that folder and, with `--rc`, removes the PATH line from the rc files that contain it.
+//! Nothing else is touched: not `~/.cargo` (a `cargo install` copy is removed with `cargo uninstall lagom`), and a folder holding `Cargo.toml` is reported and skipped, since a source checkout was not installed by the release page and must not be deleted from inside it.
 //!
-//! The copy the user is running is usually the copy being removed (it is
-//! the one on their PATH). The running executable file is attempted last
-//! and reported if the OS refuses (Windows locks a running exe) — the
-//! honest "one file left" ending, never a silent failure.
+//! The copy the user is running is usually the copy being removed (it is the one on their PATH).
+//! The running executable is attempted last and reported if the OS refuses (Windows locks a running exe).
+//! That leaves one file behind and says so, rather than failing silently.
 //!
-//! `lagom uninstall` alone only *plans* (prints, deletes nothing) — the
-//! same shape as the compiler's own teaching diagnostics: show what, say
-//! why, act only when asked.
+//! `lagom uninstall` alone only plans (prints, deletes nothing), the same shape as the compiler's own teaching diagnostics: show what, say why, act only when asked.
 
 use std::path::{Path, PathBuf};
 
 use super::args::{has_flag, CliError, CliResult};
 
-/// Everything one plan step covers: where it is, whether it still exists,
-/// and why it will (or will not) be touched.
+/// Everything one plan step covers: where it is, whether it still exists, and why it will (or will not) be touched.
 struct PlanStep {
     label: &'static str,
     path: Option<PathBuf>,
@@ -51,8 +40,8 @@ impl PlanStep {
         }
     }
 
-    /// The shell startup files that currently contain a PATH line putting a
-    /// `lagom` folder on PATH. Missing files are simply absent.
+    /// The shell startup files that currently contain a PATH line putting a `lagom` folder on PATH.
+    /// Missing files are simply absent.
     fn rc_files() -> Vec<PathBuf> {
         let Some(home) = home_dir() else {
             return Vec::new();
@@ -78,8 +67,8 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Why a folder must not be deleted by this tool. Returns `None` for the
-/// normal package layout — a `lagom` binary next to a bundled `lib/lagom`.
+/// Why a folder must not be deleted by this tool.
+/// Returns `None` for the normal package layout: a `lagom` binary next to a bundled `lib/lagom`.
 fn refuse_reason(path: &Path) -> Option<String> {
     if path.parent().is_none() || path == Path::new("/") {
         return Some(
@@ -116,8 +105,7 @@ fn refuse_reason(path: &Path) -> Option<String> {
     None
 }
 
-/// The lines of `text` that put a `lagom` folder on PATH (the exact line the
-/// install page appends, or a hand-written variant pointing at `lagom`).
+/// The lines of `text` that put a `lagom` folder on PATH (the exact line the install page appends, or a hand-written variant pointing at `lagom`).
 fn rc_lines_installing_lagom(text: &str) -> impl Iterator<Item = usize> + '_ {
     text.lines()
         .enumerate()
@@ -128,9 +116,8 @@ fn rc_lines_installing_lagom(text: &str) -> impl Iterator<Item = usize> + '_ {
         .map(|(i, _)| i)
 }
 
-/// Delete `target` recursively. A file in `protect` (the running executable)
-/// is attempted and, if the OS refuses (a running exe on Windows), recorded
-/// as a leftover instead of failing the whole removal.
+/// Delete `target` recursively.
+/// A file in `protect` (the running executable) is attempted and, if the OS refuses (a running exe on Windows), recorded as a leftover instead of failing the whole removal.
 /// Returns (files removed, files left behind).
 fn remove_tree(target: &Path, protect: &[PathBuf]) -> Result<(usize, Vec<PathBuf>), String> {
     let mut removed = 0usize;
@@ -161,24 +148,20 @@ fn remove_tree(target: &Path, protect: &[PathBuf]) -> Result<(usize, Vec<PathBuf
             removed += 1;
         }
     }
-    // The folder itself goes too when everything inside it did (ignored
-    // when something remained — e.g. a protected running exe on Windows).
+    // The folder itself goes too when everything inside it did (ignored when something remained, e.g. a protected running exe on Windows).
     let _ = std::fs::remove_dir(target);
     Ok((removed, leftovers))
 }
 
 /// `lagom uninstall [--rc] [--yes]`
 ///
-/// No flags: print the plan, touch nothing. `--yes`: execute it —
-/// remove the install folder(s) and, with `--rc`, strip the PATH lines
-/// from the shell rc files that mention them.
+/// No flags: print the plan, touch nothing.
+/// `--yes`: execute it, removing the install folder(s) and, with `--rc`, stripping the PATH lines from the shell rc files that mention them.
 pub fn cmd_uninstall(rest: &[String]) -> CliResult {
     let with_rc = has_flag(rest, "--rc");
     let apply = has_flag(rest, "--yes");
 
-    // Candidates: the folder the running binary comes from (the one a PATH
-    // install actually uses), then the two conventional unpack spots from
-    // the release page's own examples.
+    // Candidates: the folder the running binary comes from (the one a PATH install actually uses), then the two conventional unpack spots from the release page's own examples.
     let mut steps: Vec<PlanStep> = Vec::new();
     if let Some(dir) = std::env::current_exe()
         .ok()
@@ -309,4 +292,134 @@ pub fn cmd_uninstall(rest: &[String]) -> CliResult {
         println!("Delete them (and the now-empty folder) once this command has exited.");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "lagom_uninst_cov_{tag}_{}_{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn refuse_reason_refuses_filesystem_roots() {
+        let reason = refuse_reason(Path::new("/")).unwrap();
+        assert!(reason.contains("filesystem root"), "{reason}");
+    }
+
+    #[test]
+    fn refuse_reason_refuses_source_checkouts() {
+        let dir = tmpdir("source");
+        std::fs::write(dir.join("Cargo.toml"), "[package]\n").unwrap();
+        let reason = refuse_reason(&dir).unwrap();
+        assert!(reason.contains("source checkout"), "{reason}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refuse_reason_refuses_every_cargo_cache_shape() {
+        let dir = tmpdir("cache");
+        let cache = dir.join("target");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("CACHEDIR.TAG"), "tag").unwrap();
+        assert!(refuse_reason(&cache).unwrap().contains("cargo build cache"));
+        // A child of a tagged directory is also refused.
+        let child = cache.join("debug");
+        std::fs::create_dir_all(&child).unwrap();
+        assert!(refuse_reason(&child).unwrap().contains("cargo build cache"));
+        std::fs::remove_file(cache.join("CACHEDIR.TAG")).unwrap();
+        std::fs::create_dir_all(cache.join(".fingerprint")).unwrap();
+        assert!(refuse_reason(&cache).unwrap().contains("cargo build cache"));
+        std::fs::remove_dir_all(cache.join(".fingerprint")).unwrap();
+        std::fs::create_dir_all(cache.join("incremental")).unwrap();
+        assert!(refuse_reason(&cache).unwrap().contains("cargo build cache"));
+        std::fs::remove_dir_all(cache.join("incremental")).unwrap();
+        std::fs::write(cache.join(".cargo-lock"), "").unwrap();
+        assert!(refuse_reason(&cache).unwrap().contains("cargo build cache"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refuse_reason_refuses_toolchain_directories() {
+        let dir = tmpdir("toolchain");
+        std::fs::write(dir.join("cargo"), "bin").unwrap();
+        assert!(refuse_reason(&dir).unwrap().contains("cargo/rust toolchain"));
+        let dir2 = tmpdir("toolchain_exe");
+        std::fs::write(dir2.join("cargo.exe"), "bin").unwrap();
+        assert!(refuse_reason(&dir2).unwrap().contains("cargo/rust toolchain"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn refuse_reason_accepts_a_normal_package_layout() {
+        let dir = tmpdir("package");
+        assert_eq!(refuse_reason(&dir), None);
+        std::fs::create_dir_all(dir.join("lib").join("lagom")).unwrap();
+        std::fs::write(dir.join("lagom"), "binary").unwrap();
+        assert_eq!(refuse_reason(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rc_lines_installing_lagom_matches_lagom_path_lines_case_insensitively() {
+        let text = "export PATH=\"$HOME/.local/bin:$PATH\"\nalias ll='ls -la'\nexport PATH=\"$HOME/LAGOM:$PATH\"\n# LAGOM comment\nset -gx PATH $HOME/lagom/bin $PATH\n";
+        assert_eq!(rc_lines_installing_lagom(text).collect::<Vec<_>>(), vec![2, 4]);
+        assert_eq!(
+            rc_lines_installing_lagom("plain line\nJUST LAGOM\nONLY PATH\n")
+                .collect::<Vec<_>>(),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            rc_lines_installing_lagom("").collect::<Vec<_>>(),
+            Vec::<usize>::new()
+        );
+    }
+
+    #[test]
+    fn plan_step_for_folder_explains_missing_and_refused_folders() {
+        let missing = std::env::temp_dir().join(format!("lagom_uninst_missing_{}", std::process::id()));
+        let step = PlanStep::for_folder("copy", missing);
+        assert!(step.skip_reason.unwrap().contains("not found"));
+        let dir = tmpdir("planrefuse");
+        std::fs::write(dir.join("Cargo.toml"), "").unwrap();
+        let step = PlanStep::for_folder("copy", dir.clone());
+        assert!(step.skip_reason.unwrap().contains("source checkout"));
+        std::fs::remove_file(dir.join("Cargo.toml")).unwrap();
+        let step = PlanStep::for_folder("copy", dir.clone());
+        assert_eq!(step.skip_reason, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_tree_deletes_nested_files_and_counts_them() {
+        let dir = tmpdir("removetree");
+        std::fs::create_dir_all(dir.join("lib").join("lagom")).unwrap();
+        std::fs::write(dir.join("lagom"), "bin").unwrap();
+        std::fs::write(dir.join("lib").join("lagom").join("stamp"), "s").unwrap();
+        std::fs::write(dir.join("readme"), "r").unwrap();
+        let protect = vec![dir.join("lagom")];
+        let (removed, leftovers) = remove_tree(&dir, &protect).unwrap();
+        assert_eq!(removed, 3);
+        assert!(leftovers.is_empty());
+        assert!(!dir.exists(), "the folder itself is removed once empty");
+    }
+
+    #[test]
+    fn remove_tree_reports_a_missing_folder() {
+        let missing = std::env::temp_dir().join(format!("lagom_uninst_absent_{}", std::process::id()));
+        let err = remove_tree(&missing, &[]).unwrap_err();
+        assert!(err.contains("lagom_uninst_absent"), "{err}");
+    }
 }

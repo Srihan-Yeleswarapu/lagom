@@ -1,11 +1,10 @@
-// Builds DOM with createElement and text nodes. Nothing here parses HTML, so
-// lesson text and compiler output can never inject markup.
+// Builds DOM with createElement and text nodes.
+// Nothing here parses HTML, so lesson text and compiler output can never inject markup.
 //
 //   h("p", { className: "lead", onclick: fn }, "text", childNode, null)
 //
-// Props: className; text (sets textContent); dataset (object); on<event>
-// (a function, added as a listener). Other props become attributes: true sets
-// a boolean attribute, while false, null and undefined leave it off.
+// Props: className; text (sets textContent); dataset (object); on<event> (a function, added as a listener).
+// Other props become attributes: true sets a boolean attribute, while false, null and undefined leave it off.
 // Children: strings and nodes. null, false and undefined are skipped.
 export function h(tag, props = {}, ...children) {
   const node = document.createElement(tag);

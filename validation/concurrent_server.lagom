@@ -1,11 +1,11 @@
-# Concurrent server — an M3 validation project (docs/10-roadmap.md, M3 gate:
+# Concurrent server: an M3 validation project (docs/10-roadmap.md, M3 gate:
 # "a concurrent web server passes validation").
 #
 # Two simultaneous clients are accepted one task per connection, and every
 # completed exchange is counted through a shared field: the tally is touched
 # only by its own methods, which is where the guard is held for the whole
 # method body (14.4). Networking fails as errors (13.1/S-10), so every
-# operation rides `attempt`.
+# operation uses `attempt`.
 #
 # This file is skipped by the differential corpus sweep (it needs coordinated
 # peer clients); crates/lagom_driver/tests/concurrent_server.rs runs it.

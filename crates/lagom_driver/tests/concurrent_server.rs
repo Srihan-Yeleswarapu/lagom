@@ -1,19 +1,14 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
-// Source available under the Lagom License (LICENSE.md).
+// Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The M3 gate (docs/10-roadmap.md): "a concurrent web server passes
-//! validation". `validation/concurrent_server.lagom` accepts two *simultaneous*
-//! clients, one task per connection, and counts every completed exchange
-//! through a `shared` field touched only by its class's methods (14.4).
+//! The M3 gate (docs/10-roadmap.md): "a concurrent web server passes validation".
+//! `validation/concurrent_server.lagom` accepts two simultaneous clients, one task per connection, and counts every completed exchange through a `shared` field touched only by its class's methods (14.4).
 //!
-//! The server announces `listening` once the listener is bound; this harness
-//! waits for that line and only then starts both clients together, so the
-//! two connections really are pending at the same time. Each client must see
-//! the HTTP response and the server must report the guarded tally as 2.
+//! The server announces `listening` once the listener is bound; this harness waits for that line and only then starts both clients together, so the two connections really are pending at the same time.
+//! Each client must see the HTTP response and the server must report the guarded tally as 2.
 //!
-//! What this proves is behavior under simultaneous clients, not overlapping
-//! execution: v0.1 tasks run at the join, in spawn order (14.2's v0.1
-//! resolution). The gate's semantics are recorded in the M3 slice report.
+//! What this proves is behavior under simultaneous clients, not overlapping execution: v0.1 tasks run at the join, in spawn order (14.2's v0.1 resolution).
+//! The gate's semantics are recorded in the M3 slice report.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -48,8 +43,7 @@ fn build(name: &str, src: &str) -> PathBuf {
         .unwrap_or_else(|e| panic!("building `{name}` failed: {e:?}"))
 }
 
-/// Run one client to completion, bounded so a broken server cannot hang the
-/// suite; returns combined stdout+stderr.
+/// Run one client to completion, bounded so a broken server cannot hang the suite; returns combined stdout+stderr.
 fn run_client(exe: &Path) -> String {
     let mut child = Command::new(exe)
         .stdin(Stdio::null())
@@ -106,8 +100,7 @@ fn two_simultaneous_clients_are_served_and_counted() {
         .spawn()
         .expect("spawn the server");
 
-    // Readiness: the server's own first line, bounded so a bind failure
-    // reports itself instead of hanging the suite.
+    // Readiness: the server's own first line, bounded so a bind failure reports itself instead of hanging the suite.
     let (tx, rx) = mpsc::channel::<String>();
     let stdout = server.stdout.take().expect("server stdout pipe");
     let reader = std::thread::spawn(move || {

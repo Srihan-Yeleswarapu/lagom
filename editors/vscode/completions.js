@@ -1,9 +1,7 @@
-// The student layer's completions: what a beginner may say. The lists are
-// word lists only (no snippets here — snippets live in snippets/lagom.json);
-// the extension test keeps these in set-parity with web/src /
-// lagom-lexical.js, the same one source of truth the grammar is pinned to.
-// The student layer cannot say `unsafe` — so none of these lists contain
-// it, and no completion will ever suggest it.
+// The student layer's completions: what a beginner may say.
+// The lists are word lists only (snippets live in snippets/lagom.json).
+// The extension test keeps these in set-parity with web/src/lagom-lexical.js, the same source of truth the grammar is pinned to.
+// The student layer cannot say `unsafe`, so none of these lists contain it, and no completion suggests it.
 "use strict";
 
 const BUILTINS = [
@@ -131,8 +129,8 @@ module.exports = {
   builtins: BUILTINS,
   types: TYPES,
   keywords: KEYWORDS,
-  // Completion triggers: any word character the student is inside — the
-  // provider fires per keystroke and VS Code filters with the typed word.
+  // Completion triggers: any word character the student is inside.
+  // The provider fires per keystroke and VS Code filters with the typed word.
   triggerCharacters: ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
     "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z"],
 };

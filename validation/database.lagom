@@ -1,4 +1,4 @@
-# Database — the M4 "GUI-free database-in-Lagom" feasibility spike.
+# Database: the M4 "GUI-free database-in-Lagom" feasibility spike.
 #
 # A small persistent key-value store written in the frozen student surface:
 # a map holds the rows, a text file holds them between runs, and a script
@@ -246,7 +246,7 @@ otherwise
               say "empty keys are not allowed"
             otherwise
               # Rebuild without the key: the frozen map surface has no remove,
-              # and an O(n) rebuild is honest for this spike.
+              # and an O(n) rebuild is fine for this spike.
               make changing fresh equal to a map from "" to ""
               make changing found equal to false
               repeat for each entry in data

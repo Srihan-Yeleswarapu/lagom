@@ -1,8 +1,8 @@
 # Lagom Syntax Demo Catalog
 
-This is a reference catalog of Lagom's documented surface syntax. **Every section has five commands, each followed by the full terminal transcript of what running it prints.**
+This catalog lists Lagom's documented surface syntax. Every section has five commands, each with the full terminal transcript of what running it prints.
 
-The snippets are examples, not one program: copy the commands you want into a `.lagom` file and run them, rather than compiling this entire Markdown document as one program. Some forms are planned for later milestones and are labeled accordingly.
+The snippets are separate examples. Copy the commands you want into a `.lagom` file and run them. Do not compile this whole Markdown document as one program. Some forms are planned for later milestones and are labeled accordingly.
 
 ## Running a command
 
@@ -22,19 +22,19 @@ Terminal transcript:
 lagom run greet.lagom
 ```
 
-The transcript shown in each section is the **standard output** the program produces when it runs. `check that` failures also write a failure line; successful checks produce no printed line unless the example also says something.
+The transcript in each section is the standard output the program prints when it runs. `check that` failures also write a failure line. Successful checks print nothing unless the example says otherwise.
 
 ## Status legend
 
-- **M0** — current student-layer syntax represented by the compiler and validation programs.
-- **M1+** — documented syntax planned for a later milestone.
-- **Expert** — documented low-level syntax for advanced systems programming.
-- **Lexical** — source-writing syntax such as comments, names, and indentation.
-- **(planned)** — appended to a section title, this marks documented syntax the
+- M0: current student-layer syntax represented by the compiler and validation programs.
+- M1+: documented syntax planned for a later milestone.
+- Expert: documented low-level syntax for advanced systems programming.
+- Lexical: source-writing syntax such as comments, names, and indentation.
+- (planned): appended to a section title, this marks documented syntax the
   compiler does not implement yet. `scripts/check_demo.py` counts and lists these
-  sections in its summary instead of executing them — never a silent pass, never a
-  silent skip. Remove the marker when the syntax lands; the gate then executes the
-  section and its transcript must match the real binary.
+  sections in its summary instead of executing them, and says so in the output.
+  Remove the marker when the syntax lands; the gate then
+  executes the section and its transcript must match the real binary.
 
 ---
 
@@ -548,7 +548,7 @@ Ana
 
 `ask` reads text and optionally displays a prompt.
 
-These examples show the output **after** the user enters the prompted value.
+These examples show the output after the user enters the prompted value.
 
 ### Command 1
 
@@ -2691,7 +2691,7 @@ $ lagom run list3.lagom
 ```
 
 (There is no empty-list literal; `split` builds lists at runtime. Splitting
-`a,,b` on `,` gives three fields — the empty middle field is kept.)
+`a,,b` on `,` gives three fields; the empty middle field is kept.)
 
 ### Command 4
 
@@ -2715,7 +2715,7 @@ say first of mixed values
 ```
 
 The list keeps one item type: `7` promotes to decimal, and `"seven"` is a
-text that cannot share the list — mixing it in is a compile error that
+text that cannot share the list. Mixing it in is a compile error that
 names the two clashing types.
 
 Terminal transcript:
@@ -4916,7 +4916,7 @@ $ lagom run pos4.lagom
 <varies>
 ```
 
-(The value changes on every run — any number from 1 to 100.)
+(The value changes on every run: any number from 1 to 100.)
 
 ### Command 5
 
@@ -8775,6 +8775,6 @@ Hello, Ada!
 
 ## Notes
 
-- The transcripts above show the **printed output** a `.lagom` program emits when run with `lagom run`. They are examples, not a single program.
-- Some sections are labeled **M1+** or **Expert**: those forms are documented syntax planned for later milestones or for advanced systems programming.
+- The transcripts above show the printed output a `.lagom` program emits when run with `lagom run`. They are examples, not a single program.
+- Some sections are labeled M1+ or Expert: those forms are documented syntax planned for later milestones or for advanced systems programming.
 - When a command can print nothing, the transcript shows no printed lines after the `lagom run` command. When an optional value is absent, the printed word is `nothing`.
