@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startState, token } from "../src/lagom-lexical.js";
 
-// The subset of CodeMirror's StringStream that the tokenizer uses.
+// minimal StringStream stand-in
 class FakeStream {
   constructor(string) {
     this.string = string;
@@ -64,7 +64,6 @@ function tokenize(line) {
   return tokens;
 }
 
-// Only the tokens that carry a highlight, as [type, text] pairs.
 function styled(line) {
   return tokenize(line)
     .filter((t) => t.type !== null)

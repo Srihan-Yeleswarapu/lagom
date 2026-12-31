@@ -2,7 +2,6 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { allPassed, evaluateChecks } from "../src/checks.js";
 
-// A runner that records what it was asked to run.
 function fakeRunner({ compiles = true, outcome } = {}) {
   const runs = [];
   return {

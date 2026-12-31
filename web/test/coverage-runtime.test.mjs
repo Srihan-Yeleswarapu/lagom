@@ -2,9 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { PROGRESS_KEY } from "../src/progress.js";
 
-// runtime.js builds a page-wide engine and progress store at import time.
-// Each test imports a fresh copy with a cache-busting query so the browser
-// globals (window, Worker) it reads can be controlled for that copy only.
+// each test imports a fresh runtime copy (cache-busting query) to control browser globals per copy
 
 class MemoryStorage {
   constructor() {
@@ -80,7 +78,6 @@ test("runtime reads window.localStorage when it is available", async () => {
     assert.ok(stored, "progress is written to the browser's storage");
     assert.equal(JSON.parse(stored).lessons["basics.print"].visited, true);
     const fresh = await import("../src/runtime.js?with-storage-2");
-    // A new page import on the same storage sees the saved progress.
     assert.equal(fresh.progress.get("basics.print").visited, true);
   });
 });

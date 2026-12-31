@@ -1,11 +1,7 @@
 /* Learn Lagom. One stylesheet for every page.
 
-   Layout follows the W3Schools tutorial pages:
-   - a dark header with the site name and links
-   - a dark topic bar that scrolls sideways on small screens
-   - a grey lesson menu on the left (always open on wide screens, a disclosure on narrow ones)
-   - a reading column with large Previous / Next buttons above and below
-   - examples and exercises as bordered "Try it" playgrounds, with the editor and the output side by side on wide screens and stacked on phones */
+   Layout: dark header, scrollable topic bar, left lesson menu,
+   reading column with Previous / Next, and playgrounds. */
 
 :root {
   --ink: #1a1a1a;
@@ -104,7 +100,7 @@ canvas {
   border-bottom-color: var(--accent);
 }
 
-/* GitHub link (top right of every page) */
+/* GitHub link */
 
 .github-link {
   display: flex;
@@ -207,7 +203,7 @@ canvas {
   color: var(--muted);
 }
 
-/* Topic bar (scrolls sideways when it is too narrow) */
+/* Topic bar */
 
 .topic-bar {
   background: var(--topic-bar);
@@ -406,7 +402,7 @@ main h2 {
   white-space: nowrap;
 }
 
-/* Previous / Next (large, like W3Schools) */
+/* Previous / Next */
 
 .pager {
   display: flex;
@@ -492,7 +488,7 @@ main h2 {
   max-width: 100%;
 }
 
-/* Exercises stand out as a bordered card with a green edge. */
+/* Exercises */
 .exercise {
   padding: 16px 20px;
   background: #fbfcfd;
@@ -670,7 +666,7 @@ button:disabled {
   max-width: 100%;
 }
 
-/* The dark code bar, like the W3Schools editor toolbar. The .pg-toolbar prefix on each button rule beats the generic button styles. */
+/* Playground toolbar; .pg-toolbar prefix beats generic button styles */
 .pg-toolbar {
   display: flex;
   flex-wrap: wrap;
@@ -916,7 +912,7 @@ button:disabled {
   overflow-wrap: anywhere;
 }
 
-/* Course outline (home page) */
+/* Course outline */
 
 .page-head {
   margin-bottom: 8px;
@@ -1318,7 +1314,7 @@ button:disabled {
   }
 }
 
-/* Wide screens: menu always visible, editor and output side by side */
+/* Wide screens */
 
 @media (min-width: 700px) {
   .pg-panels {

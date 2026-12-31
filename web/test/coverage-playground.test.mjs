@@ -124,9 +124,6 @@ function transcriptClasses(transcript) {
   return transcript.children.map((child) => child.className);
 }
 
-// ---------------------------------------------------------------------------
-// Structure, configuration, and the editor wiring
-// ---------------------------------------------------------------------------
 
 test("the playground builds its panels, buttons, and editor from the config", () => {
   const p = setup({ label: "My playground", heightHint: 14 });
@@ -245,9 +242,6 @@ test("a saved draft opens in the editor with a note, and Reset restores the star
   assert.equal(p.status.textContent, "Reset to the starter code.");
 });
 
-// ---------------------------------------------------------------------------
-// Automatic and manual checks
-// ---------------------------------------------------------------------------
 
 test("the automatic check waits for the typing pause, then shows diagnostics", async () => {
   const p = setup();
@@ -397,9 +391,6 @@ test("an automatic check that is superseded or sees a change stays quiet", async
   assert.equal(p.problems.children[0].textContent, "Problems update when you pause typing.");
 });
 
-// ---------------------------------------------------------------------------
-// Running
-// ---------------------------------------------------------------------------
 
 test("running shows output, the result, and the status, and disables the controls while busy", async () => {
   const p = setup();
@@ -562,9 +553,6 @@ test("Stop stops only a run this playground started", async () => {
   assert.equal(p.engine.stops, 1);
 });
 
-// ---------------------------------------------------------------------------
-// Interactive ask
-// ---------------------------------------------------------------------------
 
 test("an ask pauses the run, shows the prompt, and sending an answer resumes it", async () => {
   const p = setup({ inputMode: "ask", heightHint: 4 });
@@ -715,9 +703,6 @@ test("without cross-origin isolation an interactive run explains that typed inpu
   }
 });
 
-// ---------------------------------------------------------------------------
-// Editing, drafts, Reset
-// ---------------------------------------------------------------------------
 
 test("editing clears diagnostics, shows the typing hint, and schedules a check", () => {
   const p = setup();

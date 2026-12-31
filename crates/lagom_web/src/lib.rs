@@ -1,25 +1,14 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The browser face of the Lagom compiler and teaching interpreter.
-//!
-//! Everything here runs in-process: `check` and `run` take Lagom source as a string and never touch the network.
-//! The pipeline is the same one `lagom_driver` runs for `lagom run --trace` (parse → check → HIR → MIR → verify → interpreter, dev mode so LOM failure reports are produced).
-//! The driver itself is not used because it links the native Cranelift backend, which has no meaning on `wasm32-unknown-unknown`.
-//!
-//! Both entry points return a JSON document as a string; `web/runner.worker.js` parses it and the `web/src` modules render it.
-//!
-//! There is no `compile(source) -> { bytes, diagnostics }` entry point.
-//! The module produces no bytecode or Wasm.
-//! It runs programs on the interpreter, because the native backend (Cranelift) cannot target `wasm32-unknown-unknown`.
-//! The API only takes and returns strings, so the module needs no serialization glue, and the same functions are unit-tested natively.
+//! The browser face of the Lagom compiler and teaching interpreter (wasm).
+//! `check` and `run` take Lagom source and return JSON; no native backend here.
 
 use lagom_diagnostics::{Diagnostic, Severity, SourceFile, Span, Verbosity};
 use lagom_mir::MirProgram;
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
-/// The file name used in diagnostics for code typed into the browser editor.
 const FILE_NAME: &str = "main.lagom";
 
 #[derive(Serialize)]
@@ -28,13 +17,10 @@ struct DiagnosticJson {
     code: String,
     severity: &'static str,
     message: String,
-    /// 1-based line and column of the span start.
     line: usize,
     column: usize,
-    /// 1-based line and column of the span end (exclusive).
     end_line: usize,
     end_column: usize,
-    /// The student-mode teaching rendering (what / where / why / fix).
     rendered: String,
     explanation: Option<String>,
     fix: Option<String>,
@@ -52,15 +38,11 @@ struct CheckJson {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RunJson {
-    /// `completed` | `failed` | `panicked` | `compile-error`.
+    // completed | failed | panicked | compile-error
     status: &'static str,
-    /// Every line the program printed with `say` (and `ask` prompts), in order.
     output: Vec<String>,
-    /// The failure message for `failed` / `panicked`.
     message: Option<String>,
-    /// The LOM failure report (dev build) for `failed` / `panicked`.
     report: Option<String>,
-    /// Compile-time diagnostics (errors for `compile-error`, warnings otherwise).
     diagnostics: Vec<DiagnosticJson>,
 }
 
@@ -95,12 +77,10 @@ fn to_json(file: &SourceFile, d: &Diagnostic) -> DiagnosticJson {
     }
 }
 
-/// Run the front end.
-/// On success returns the MIR and the non-fatal diagnostics (warnings); on failure returns the errors.
-/// Mirrors `lagom_driver::pipeline`.
+/// Front end: parse -> check -> HIR -> MIR (mirrors `lagom_driver::pipeline`).
 fn compile(src: &str) -> Result<(MirProgram, Vec<Diagnostic>), Vec<Diagnostic>> {
     let (program, parse_diags) = lagom_parser::parse(src);
-    // The parser only emits errors, so any diagnostic stops the pipeline.
+    // parser only emits errors, so any diagnostic stops here
     if !parse_diags.is_empty() {
         return Err(parse_diags);
     }
@@ -136,10 +116,7 @@ fn to_json_string<T: Serialize>(value: &T) -> String {
     serde_json::to_string(value).expect("serializing plain structs cannot fail")
 }
 
-/// Type-check a program without running it.
-///
-/// Returns JSON: `{ ok: boolean, diagnostics: [...] }`.
-/// `ok` is false when any error was found; warnings alone keep it true.
+/// Returns JSON `{ ok, diagnostics }`; warnings keep ok true.
 #[wasm_bindgen]
 pub fn check(source: &str) -> String {
     let json = match compile(source) {
@@ -155,12 +132,7 @@ pub fn check(source: &str) -> String {
     to_json_string(&json)
 }
 
-/// Compile and run a program on the Lagom interpreter.
-///
-/// `stdin` is the text the program's `ask` statements read, one answer per line.
-/// The browser cannot block a wasm call on user input, so the answers are supplied up front; an `ask` with no answer left fails with a clear message.
-///
-/// Returns JSON: `{ status, output, message, report, diagnostics }`.
+/// Run with up-front stdin answers; returns status/output JSON.
 #[wasm_bindgen]
 pub fn run(source: &str, stdin: &str) -> String {
     let lines = stdin.lines().map(str::to_string).collect();
@@ -169,19 +141,12 @@ pub fn run(source: &str, stdin: &str) -> String {
 
 #[wasm_bindgen]
 extern "C" {
-    /// Provided by the page's worker (`web/runner.worker.js`).
-    /// Shows `prompt`, blocks until the user answers, and returns the answer, or `null` at end of input.
-    /// `transcript` is the program output so far.
+    /// Ask the page for one answer; `None` at end of input.
     #[wasm_bindgen(js_name = lagomAskLine)]
     fn js_ask_line(prompt: &str, transcript: &str) -> Option<String>;
 }
 
-/// Compile and run a program, pausing on each `ask` to get the answer from the page.
-///
-/// The browser worker blocks inside this call (`Atomics.wait`) while the user types an answer, so each `ask` pauses the program until it is answered.
-/// An `ask` after the user says "no more input" fails with `end of input`.
-///
-/// Returns the same JSON shape as [`run`].
+/// Run interactively; the worker blocks on each `ask` until answered.
 #[wasm_bindgen]
 pub fn run_interactive(source: &str) -> String {
     let hook: lagom_interp::AskHook = Box::new(|prompt, transcript| {
@@ -191,8 +156,7 @@ pub fn run_interactive(source: &str) -> String {
     to_json_string(&execute(source, Vec::new(), Some(hook)))
 }
 
-/// Shared run path.
-/// `stdin` answers are used first; then `ask_hook`, if given.
+// stdin answers first, then ask_hook
 fn execute(source: &str, stdin: Vec<String>, ask_hook: Option<lagom_interp::AskHook>) -> RunJson {
     match compile(source) {
         Err(errors) => RunJson {
@@ -287,7 +251,7 @@ mod tests {
         assert!(!bad["diagnostics"].as_array().unwrap().is_empty());
     }
 
-    /// A hook that answers from a queue, like the page does, and records each (prompt, transcript) pair it was asked with.
+    // answers from a queue and records each (prompt, transcript len)
     fn scripted(answers: Vec<&'static str>, seen: std::rc::Rc<std::cell::RefCell<Vec<String>>>) -> lagom_interp::AskHook {
         let mut queue: std::collections::VecDeque<&'static str> = answers.into();
         Box::new(move |prompt, transcript| {
@@ -302,7 +266,6 @@ mod tests {
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let v = serde_json::to_value(execute(src, Vec::new(), Some(scripted(vec!["2", "3"], seen.clone())))).unwrap();
         assert_eq!(v["status"], "completed", "{v}");
-        // `ask` gives text, so `plus` joins the two answers: "2" then "3".
         assert_eq!(v["output"].as_array().unwrap().last().unwrap(), "sum is 23");
         assert_eq!(seen.borrow().len(), 2);
     }
@@ -352,7 +315,7 @@ mod coverage_tests {
         ks.join(",")
     }
 
-    // check(): document shape, diagnostics, spans, warnings
+    // check()
 
     #[test]
     fn check_valid_program_has_exact_json_shape() {
@@ -589,7 +552,7 @@ mod coverage_tests {
         }
     }
 
-    // run(): completed, failed, panicked, compile-error
+    // run()
 
     #[test]
     fn run_completed_program_has_exact_json_shape() {
@@ -916,7 +879,7 @@ mod coverage_tests {
         assert_eq!(diags[0]["column"], 6);
     }
 
-    // execute(): interactive ask hooks and stdin precedence
+    // execute()
 
     fn recording_hook(
         answers: Vec<&'static str>,
@@ -1135,7 +1098,7 @@ mod coverage_tests {
         assert_eq!(via_execute, parse(&run(src, "")));
     }
 
-    // internal JSON helpers
+    // JSON helpers
 
     #[test]
     fn severity_name_maps_each_severity() {
@@ -1283,7 +1246,7 @@ mod coverage_tests {
         assert_eq!(d["notes"], json!(["n1"]));
     }
 
-    // compile(): stage ordering, warning retention, and entry detection
+    // compile()
 
     #[test]
     fn compile_returns_mir_on_clean_program() {

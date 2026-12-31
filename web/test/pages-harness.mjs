@@ -1,5 +1,4 @@
-// Shared stand-ins for the browser page modules: DOM, browser globals, timers, workers, and content.
-// Importing this file has no side effects.
+// Shared browser stand-ins for page tests: DOM, globals, timers, workers, content.
 import { registerHooks } from "node:module";
 import { DRAFTS_KEY, PROGRESS_KEY } from "../src/progress.js";
 
@@ -8,7 +7,6 @@ const REAL_CLEAR_TIMEOUT = globalThis.clearTimeout;
 const REAL_CREATE_OBJECT_URL = URL.createObjectURL;
 const REAL_REVOKE_OBJECT_URL = URL.revokeObjectURL;
 
-// A small DOM stand-in covering the properties and selectors the pages use.
 export class FakeNode {
   constructor(tag) {
     this.tagName = String(tag).toLowerCase();
@@ -307,7 +305,7 @@ export class FakeWorker {
   }
 }
 
-// The worker replies used by pages whose playgrounds run or check code.
+// worker replies for pages that run or check code
 export const workerReply = {
   checkOk: (diagnostics = []) => (message) =>
     message.type === "check"
@@ -413,9 +411,6 @@ export function installPageGlobals({
   };
 }
 
-// ---------------------------------------------------------------------------
-// Content fixtures
-// ---------------------------------------------------------------------------
 
 export const tinyCourse = {
   title: "Tiny Course",
@@ -506,9 +501,6 @@ export function makeFetch({
   return { fetchMock, requests };
 }
 
-// ---------------------------------------------------------------------------
-// Module stubs
-// ---------------------------------------------------------------------------
 
 const EDITOR_STUB_URL =
   "data:text/javascript," +
@@ -518,7 +510,7 @@ const EDITOR_STUB_URL =
 
 let pageStubsRegistered = false;
 
-// Redirects the bundled CodeMirror editor to globalThis.__fakeEditor, so page modules run in Node.
+// redirects the editor bundle to __fakeEditor for Node
 export function registerPageStubs() {
   if (pageStubsRegistered) return;
   pageStubsRegistered = true;
@@ -532,7 +524,6 @@ export function registerPageStubs() {
   });
 }
 
-// A fake editor factory for the page tests: globalThis.__fakeEditor.create(options).
 export function installFakeEditor() {
   const created = [];
   const factory = {
@@ -710,7 +701,7 @@ const CM_URLS = Object.fromEntries(
   ]),
 );
 
-// Redirects the CodeMirror packages so editor.js can run its logic in Node.
+// redirects CodeMirror packages for Node
 export function registerCodeMirrorStubs() {
   if (cmStubsRegistered) return;
   cmStubsRegistered = true;

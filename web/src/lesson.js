@@ -1,18 +1,5 @@
-// The lesson page.
-// The lesson id comes from the URL (/lesson/<id>), and its JSON file is fetched as static content.
-// Blocks in the lesson body:
-//   { type: "p", text }                             a paragraph
-//   { type: "list", items }                         a bullet list
-//   { type: "note", text }                          a highlighted aside
-//   { type: "code", title?, language?, code }       a read-only sample, with Copy
-//   { type: "example", title, code, inputMode?, expected }
-//                                                   a playground plus expected output
-//   { type: "exercise", id, title?, prompt, starter, runMode?, inputMode?, checks }
-//                                                   see exercise.js
-// Opening the page marks the lesson visited.
-// Running code marks it attempted.
-// A reading-only lesson (no exercises) completes with "Mark complete".
-// A lesson with exercises completes when all of them do.
+// The lesson page (/lesson/<id>). Body blocks: p, list, note, code, example, exercise.
+// Opening marks visited, running marks attempted; reading-only lessons complete via "Mark complete", exercises when all checks pass.
 import { loadCourse, loadLesson, neighbours, lessonHref, flattenOutline } from "./content.js";
 import { h } from "./dom.js";
 import { engine, runner, progress } from "./runtime.js";
@@ -80,7 +67,7 @@ function render(course, lesson, { prev, next }) {
         id: examplePlaygroundId(lesson.id, index),
         initialCode: block.code,
         editable: true,
-        // An example demonstrates working code; only exercises have answers to check, so the Check button stays out of examples.
+        // examples only run; checks belong to exercises
         runMode: "run",
         inputMode: block.inputMode ?? "none",
         heightHint: Math.min(Math.max(lines, 3), 14),
@@ -97,9 +84,7 @@ function render(course, lesson, { prev, next }) {
     );
   }
 
-  // A read-only sample.
-  // Its language names a terminal, a plain text file, or default Lagom source.
-  // Nothing here is compiled: the sample may show a C header, a tool command, or a program the browser cannot link.
+  // read-only sample: language picks the label; nothing here is compiled
   function renderCode(block) {
     const language = block.language ?? "lagom";
     const label = block.title ?? (language === "sh" ? "Terminal" : language === "text" ? "Text" : "Lagom");
@@ -154,12 +139,10 @@ function render(course, lesson, { prev, next }) {
   resetButton.addEventListener("click", () => {
     if (!window.confirm("Clear this lesson's progress and saved code? Starter code will come back.")) return;
     resetLessonProgress(progress, lesson);
-    // Reloading rebuilds every playground from its starter code.
+    // reload rebuilds playgrounds from starter code
     location.reload();
   });
 
-  // Previous and Next.
-  // The same links appear above and below the lesson.
   const pager = () =>
     h(
       "nav",

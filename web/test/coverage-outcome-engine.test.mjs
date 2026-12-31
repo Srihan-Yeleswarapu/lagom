@@ -4,9 +4,6 @@ import { RUN_LABELS, localOutcome, toCheckOutcome, toRunOutcome } from "../src/o
 import { MAX_ANSWER_BYTES, canInteract, createEngine } from "../src/engine.js";
 import { allPassed, evaluateChecks } from "../src/checks.js";
 
-// ---------------------------------------------------------------------------
-// outcome.js
-// ---------------------------------------------------------------------------
 
 test("RUN_LABELS covers every run status exactly", () => {
   assert.deepEqual(
@@ -52,7 +49,6 @@ test("toCheckOutcome is ok only when result.ok is true and no diagnostic is an e
   assert.equal(warningOnly.diagnostics.length, 1);
   assert.equal(warningOnly.diagnostics[0].severity, "warning");
 
-  // ok says true, but an error diagnostic still makes the check fail.
   const contradictory = toCheckOutcome("x", {
     ok: true,
     diagnostics: [{ severity: "error", line: 1, column: 1, message: "bad" }],
@@ -123,9 +119,6 @@ test("toRunOutcome converts wire diagnostics with offsets", () => {
   assert.equal(outcome.diagnostics[0].start.offset, 4);
 });
 
-// ---------------------------------------------------------------------------
-// engine.js
-// ---------------------------------------------------------------------------
 
 class FakeWorker {
   static created = [];
@@ -211,7 +204,6 @@ test("busy and waitingForInput reflect the pending request", async () => {
   assert.equal(engine.waitingForInput, false);
   const w = FakeWorker.created[0];
   await isolated(async () => {
-    // A non-interactive run never enters the waiting-for-input state.
     w.reply({ id: 1, ok: true, result: { status: "completed", output: [] } });
   });
   await pending;
@@ -293,7 +285,6 @@ test("a throwing postMessage resolves as an error and terminates the worker", as
   assert.equal(FakeWorker.created[0].terminated, true);
   assert.equal(engine.busy, false);
 
-  // A thrown non-Error value is stringified directly.
   const engine2 = setup({ throwOnPost: "raw failure" });
   const outcome2 = await engine2.check("x");
   assert.equal(outcome2.kind, "error");
@@ -358,7 +349,6 @@ test("an ask notification calls onAsk and marks the engine as waiting for input"
     w.reply({ id: 1, type: "ask", prompt: "Name? ", transcript: "one\ntwo" });
     assert.equal(engine.waitingForInput, true);
     assert.deepEqual(seen, [{ prompt: "Name? ", transcript: "one\ntwo" }]);
-    // end the run so the promise settles cleanly
     engine.endInput();
     w.reply({ id: 1, ok: true, result: { status: "panicked", output: [], message: "end of input" } });
     const outcome = await pending;
@@ -426,7 +416,6 @@ test("an answer of exactly MAX_ANSWER_BYTES is accepted, one more byte is refuse
     assert.equal(Atomics.load(ctl, 1), MAX_ANSWER_BYTES);
     assert.equal(engine.waitingForInput, false);
 
-    // A second ask on the same run: multibyte text at the byte boundary.
     w.reply({ id: 1, type: "ask", prompt: "? ", transcript: "" });
     assert.equal(engine.answer("é".repeat(MAX_ANSWER_BYTES / 2)), true, "exactly 4096 bytes");
     assert.equal(Atomics.load(ctl, 1), MAX_ANSWER_BYTES);
@@ -471,7 +460,6 @@ test("stop resolves stopped, kills the worker, and a member stop without work re
   assert.equal(engine.busy, false);
   assert.equal(engine.stop(), false);
 
-  // stop after a completed request has nothing to stop; destroy still cleans the worker up.
   engine.check("y");
   const w2 = FakeWorker.created[1];
   w2.reply({ id: 2, ok: true, result: { ok: true, diagnostics: [] } });
@@ -518,13 +506,9 @@ test("a superseded request never receives its late compiler reply", async () => 
   w1.reply({ id: 1, ok: true, result: { ok: true, diagnostics: [] } });
   assert.equal(engine.busy, true);
   w2.reply({ id: 2, ok: true, result: { ok: false, diagnostics: [{ severity: "error", line: 1, column: 1, message: "e" }] } });
-  // the second promise is not stored here; destroy cleanly ends nothing pending.
   engine.destroy();
 });
 
-// ---------------------------------------------------------------------------
-// checks.js
-// ---------------------------------------------------------------------------
 
 function fakeRunner({ compiles = true, checkOutcome = null, runOutcome = null } = {}) {
   const runs = [];

@@ -5,7 +5,6 @@ import { mountSearch } from "../src/search.js";
 import { progress } from "../src/runtime.js";
 import { mountSidebar, mountTopicBar, progressNote, showLoadError } from "../src/chrome.js";
 
-// A small DOM stand-in for the pieces the page modules use.
 class FakeNode {
   constructor(tag) {
     this.tagName = String(tag).toLowerCase();
@@ -188,9 +187,6 @@ async function withGlobal(name, value, fn) {
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-// ---------------------------------------------------------------------------
-// dom.js: h()
-// ---------------------------------------------------------------------------
 
 test("h creates an element and applies class, text, dataset, and attributes", async () => {
   await withDom({}, () => {
@@ -272,7 +268,6 @@ test("h appends strings, numbers, nodes, and flattened arrays, and skips falsy c
     assert.equal(node.children[3].textContent, "");
     assert.equal(node.children[4].textContent, "b");
     assert.equal(node.children[5].textContent, "c");
-    // A nested array is flattened one level; it becomes a text node.
     const nested = h("div", {}, [["x"]]);
     assert.equal(nested.children.length, 1);
     assert.equal(nested.children[0].tagName, "#text");
@@ -295,9 +290,6 @@ test("h works with omitted or null props and never parses child text as HTML", a
   });
 });
 
-// ---------------------------------------------------------------------------
-// search.js: mountSearch
-// ---------------------------------------------------------------------------
 
 const searchCourseData = {
   title: "Tiny",
@@ -412,7 +404,6 @@ test("typing loads lessons once, shows matches with links and topic names", asyn
     assert.equal(second.children[0].href, "/lesson/b");
     assert.equal(second.children[0].textContent, "Banana");
 
-    // A second query reuses the cached lessons.
     input.value = "banana";
     await input.dispatch("input");
     assert.equal(harness.requests.length, 3, "lessons are not fetched again");
@@ -518,9 +509,6 @@ test("clicking outside the search closes results, clicking inside keeps them", a
   });
 });
 
-// ---------------------------------------------------------------------------
-// chrome.js
-// ---------------------------------------------------------------------------
 
 test("progressNote says where progress lives and adds a warning only when not persistent", async () => {
   await withDom({}, () => {
@@ -575,7 +563,6 @@ test("mountTopicBar links each topic to its first lesson and marks the active on
     assert.equal(links[1].textContent, "Two");
     assert.equal(links[1].getAttribute("aria-current"), "page");
 
-    // With no active topic every tab is unmarked.
     mountTopicBar(course, null);
     const linksAgain = bar.children[0].children.map((li) => li.children[0]);
     assert.ok(linksAgain.every((link) => link.getAttribute("aria-current") === null));

@@ -1,6 +1,4 @@
-// The reference page (/reference).
-// Every reserved word, type and command in one place, read from content/reference.json.
-// There is no playground here: this page is for looking things up while a lesson is open in another tab.
+// The reference page (/reference), rendered from content/reference.json.
 import { h } from "./dom.js";
 import { loadCourse } from "./content.js";
 import { mountTopicBar, showLoadError } from "./chrome.js";

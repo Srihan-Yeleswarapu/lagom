@@ -24,8 +24,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         ".mjs": "text/javascript",
     }
 
-    # Lesson and practice URLs are served by one HTML shell each.
-    # The page reads its own id from location.pathname.
+    # Lesson and practice URLs share one HTML shell; the page reads its id from location.pathname.
     def translate_path(self, path):
         clean = urllib.parse.urlsplit(path).path.rstrip("/") or "/"
         if clean == "/practice":

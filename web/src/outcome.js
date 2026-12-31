@@ -1,15 +1,4 @@
-// Turns the worker's JSON into the outcome the UI shows.
-// Compiler diagnostics are converted to the canonical Diagnostic shape here, through diagnostics.js, so no other code reads the compiler's wire fields.
-//
-// Run kinds:
-//   completed      the program finished
-//   compile-error  it did not compile; see diagnostics
-//   panicked       it started, then hit a runtime error (for example, end of input)
-//   failed         it stopped on a Lagom-level failure (`fail with`)
-//   stopped        the learner pressed Stop
-//   superseded     a newer request replaced it (ignore it)
-//   error          the compiler itself could not run (worker or wasm error)
-// Check kinds: "ok" (no errors; warnings allowed) and "errors".
+// Converts worker JSON into UI outcomes; diagnostics go through diagnostics.js.
 import { fromWireDiagnostics } from "./diagnostics.js";
 
 export const RUN_LABELS = {
@@ -46,7 +35,6 @@ export function toRunOutcome(source, result) {
   };
 }
 
-// Outcomes the engine makes itself, without a compiler result.
 export function localOutcome(kind, message = null) {
   return {
     kind,

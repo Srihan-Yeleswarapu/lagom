@@ -7,7 +7,6 @@ import { compilerCheck, compilerRun } from "./compiler.mjs";
 import { toCheckOutcome, toRunOutcome } from "../src/outcome.js";
 import { allPassed, evaluateChecks } from "../src/checks.js";
 
-// The real compiler, through the same outcome conversion the browser uses.
 const runner = {
   check: async (source) => toCheckOutcome(source, compilerCheck(source)),
   run: async (source, { stdin }) => toRunOutcome(source, compilerRun(source, stdin)),

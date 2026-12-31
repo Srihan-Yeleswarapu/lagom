@@ -1,11 +1,5 @@
-// An exercise: a prompt, a playground seeded with the starter code, and a list of checks.
-// "Check my answer" runs every check against the learner's code.
-// When all of them pass, the exercise is recorded as completed.
-// That stays even if the learner later edits the code into a failing state.
-// The lesson's "Clear progress" removes it.
-//
-// Checks run through the shared engine, and starting a run supersedes the one in progress.
-// So a check never starts while the engine is busy, and it never cuts another playground's run short.
+// An exercise: a prompt, playground, and checks. Passing all checks records completion,
+// which stays until the lesson's "Clear progress". Checks wait for the shared engine to be idle.
 import { createPlayground } from "./playground.js";
 import { evaluateChecks, allPassed } from "./checks.js";
 import { h } from "./dom.js";

@@ -1,11 +1,5 @@
-// Lagom's lexical shape, as a line-by-line tokenizer.
-// The rules mirror crates/lagom_lexer: `#` starts a comment, `##` a doc comment; strings are "..." with `{expr}` interpolation; keyword phrases are matched longest first.
-//
-// This file has no DOM or CodeMirror imports, so the node tests can drive it with a small fake stream. lagom-language.js wraps it for CodeMirror.
-//
-// Highlighting is a v1 tokenizer, not a grammar.
-// It colours keywords exactly as the lexer sees them, so ordinary words such as `set` or `with` get the keyword colour too.
-// Names of variables and functions are not coloured separately.
+// Lagom tokenizer for CodeMirror; mirrors crates/lagom_lexer and avoids DOM imports so node tests can drive it.
+// It colours keywords as the lexer sees them, not as a full grammar.
 
 export const TYPE_PHRASES = [
   "number",
@@ -23,8 +17,7 @@ export const LITERAL_WORDS = ["true", "false", "nothing"];
 export const BUILTIN_WORDS = [
   "say",
   "ask",
-  // Tasks & channels (14.2) and M2's network built-ins.
-  // `lagom words` lists them, so the highlighter colours them the way the compiler sees them: callable built-ins, not reserved words.
+  // built-ins (`lagom words`), not reserved words
   "send",
   "receive",
   "open listener",
@@ -136,9 +129,8 @@ function escapeRegExp(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-// Longest phrase first, so `is not equal to` wins over `is`.
-// Words inside a phrase may be separated by spaces or tabs.
-// Exported so the VS Code extension's test can regenerate the grammar's phrase sets from this one source of truth (editors/vscode/test).
+// longest phrase first so `is not equal to` wins over `is`; spaces/tabs allowed between words.
+// exported for the VS Code extension test.
 export function alternation(phrases) {
   return [...phrases]
     .sort((a, b) => b.length - a.length)
@@ -146,7 +138,6 @@ export function alternation(phrases) {
     .join("|");
 }
 
-// Anchored at the current position, with a trailing word boundary.
 const TYPE_RE = new RegExp(`^(?:${alternation(TYPE_PHRASES)})(?!\\w)`);
 const LITERAL_RE = new RegExp(`^(?:${alternation(LITERAL_WORDS)})(?!\\w)`);
 const BUILTIN_RE = new RegExp(`^(?:${alternation(BUILTIN_WORDS)})(?!\\w)`);
@@ -164,8 +155,6 @@ export function copyState(state) {
   return { inString: state.inString };
 }
 
-// Token names: "doc", "comment", "string", "interp", "number", "typeName", "atom", "keyword", "builtin", or null for plain text.
-// The names are close to the CodeMirror tag names used in lagom-language.js.
 export function token(stream, state) {
   if (stream.sol()) state.inString = false;
 
@@ -175,7 +164,7 @@ export function token(stream, state) {
       state.inString = false;
       return "string";
     }
-    // Always consume something so the stream makes progress, even on a lone backslash at the end of a line.
+    // consume something on a lone trailing backslash so the stream advances
     if (!stream.match(STRING_TEXT_RE)) stream.next();
     return "string";
   }
@@ -194,8 +183,7 @@ export function token(stream, state) {
   }
   if (stream.eatSpace()) return null;
 
-  // Keywords start only at a word boundary.
-  // An identifier is consumed whole below, so `answer` never matches the keyword `a` in its middle.
+  // keywords match only at a word boundary; identifiers are consumed whole
   const previous = stream.pos > 0 ? stream.string.charAt(stream.pos - 1) : "";
   const atWordStart = !/\w/.test(previous);
   if (atWordStart) {
@@ -211,5 +199,4 @@ export function token(stream, state) {
   return null;
 }
 
-// Exposed for tests: the regular expressions are part of the rule set.
 export const PATTERNS = { TYPE_RE, LITERAL_RE, BUILTIN_RE, KEYWORD_RE, NUMBER_RE };

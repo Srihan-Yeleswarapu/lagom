@@ -1,10 +1,5 @@
 #!/usr/bin/env bash
-# Build the Lagom compiler + interpreter for the browser.
-#
-# Output: web/pkg/lagom_web.js and lagom_web_bg.wasm (ES module, --target web).
-# Requirements:
-#   - rustup target add wasm32-unknown-unknown
-#   - cargo install wasm-bindgen-cli --version 0.2.129   (must match the wasm-bindgen version pinned in crates/lagom_web/Cargo.toml)
+# Build the browser build into web/pkg (needs wasm32-unknown-unknown and wasm-bindgen-cli 0.2.129).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

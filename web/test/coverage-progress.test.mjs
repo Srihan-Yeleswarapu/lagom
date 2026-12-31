@@ -46,7 +46,6 @@ test("STATUS_LABELS names every status and statusOf picks the highest state", ()
   assert.equal(statusOf({ visited: true, attempted: true, completed: true }), "completed");
   assert.equal(statusOf({ visited: true, completed: true }), "completed");
   assert.equal(statusOf({ attempted: true, completed: true }), "completed");
-  // Higher flags alone still win.
   assert.equal(statusOf({ attempted: true }), "attempted");
   assert.equal(statusOf({ completed: true }), "completed");
 });
@@ -223,11 +222,8 @@ test("importing flags is a strict OR and normalizes the three known flags", () =
     format: "lagom-progress",
     version: 1,
     lessons: {
-      // existing visited survives; incoming attempted/completed are added.
       a: { visited: false, attempted: true, completed: true, extra: 9 },
-      // existing attempted survives; incoming false flags do not remove it.
       b: { visited: false, attempted: false, completed: false },
-      // non-boolean truthy values are not treated as true.
       c: { visited: "yes", attempted: 1, completed: null },
     },
     drafts: {},

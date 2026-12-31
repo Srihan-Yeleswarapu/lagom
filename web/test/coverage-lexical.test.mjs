@@ -15,7 +15,7 @@ import {
   token,
 } from "../src/lagom-lexical.js";
 
-// The subset of CodeMirror's StringStream that the tokenizer uses.
+// minimal StringStream stand-in
 class FakeStream {
   constructor(string) {
     this.string = string;
@@ -197,7 +197,6 @@ test("longest keyword phrase wins at a position", () => {
 });
 
 test("a phrase that fails its lookahead falls back to a shorter keyword", () => {
-  // "is equal to" does not match, but the bare keyword "is" does.
   assert.deepEqual(styled("is equal tomorrow"), [["keyword", "is"]]);
   assert.deepEqual(styled("otherwise iffy"), [["keyword", "otherwise"]]);
   assert.deepEqual(styled("check thatbox"), [["keyword", "check"]]);

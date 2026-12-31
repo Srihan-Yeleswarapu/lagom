@@ -1,16 +1,10 @@
-// Lesson search in the header.
-// It matches lesson titles, objectives and topic titles.
-// Every word of the query must match one of those fields.
-// Lesson bodies are not searched, so results stay quick and predictable.
+// Header lesson search over titles, objectives, and topics; every query word must match.
 import { h } from "./dom.js";
 import { flattenOutline, lessonHref, loadAllLessons, loadCourse } from "./content.js";
 
 const MAX_RESULTS = 8;
 
-// Matching lessons for a query, best first.
-// A word found in the title counts double, and a word found in the objective or topic counts once.
-// Ties keep outline order.
-// The function is pure, so the Node tests can run it.
+// matches sorted best first: title hits score 2, objective/topic hits score 1; ties keep outline order
 export function searchLessons(course, lessons, query, limit = MAX_RESULTS) {
   const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   if (words.length === 0) return [];
@@ -30,8 +24,7 @@ export function searchLessons(course, lessons, query, limit = MAX_RESULTS) {
   return hits.sort((a, b) => b.score - a.score).slice(0, limit);
 }
 
-// Puts the search box into #site-search.
-// Lesson text loads the first time the learner types, so pages that never search do not fetch every lesson.
+// mounts #site-search; lesson text loads on first keystroke
 export function mountSearch() {
   const host = document.querySelector("#site-search");
   if (!host) return;
@@ -112,7 +105,6 @@ export function mountSearch() {
     }
   });
 
-  // Clicking anywhere else closes the results.
   document.addEventListener("click", (event) => {
     if (!host.contains(event.target)) hide();
   });

@@ -1,8 +1,5 @@
-// The one CodeMirror entry point. esbuild bundles this file into web/vendor/editor.bundle.js, so the site needs no CDN or node_modules at runtime.
-//
-// The editor knows nothing about Lagom's compiler.
-// It takes plain { from, to, severity, message } ranges as UTF-16 offsets.
-// The diagnostics adapter in diagnostics.js produces those ranges.
+// CodeMirror entry point, bundled into web/vendor/editor.bundle.js.
+// Takes plain { from, to, severity, message } ranges as UTF-16 offsets from diagnostics.js.
 import { Annotation, EditorState } from "@codemirror/state";
 import {
   EditorView,
@@ -17,7 +14,7 @@ import { lintGutter, setDiagnostics } from "@codemirror/lint";
 import { tags } from "@lezer/highlight";
 import { lagomLanguage } from "./lagom-language.js";
 
-// Marks edits made by the page itself (setText), so they do not count as the learner typing. onChange is not called for them.
+// marks page edits (setText) so onChange ignores them
 const external = Annotation.define();
 
 const highlightStyle = HighlightStyle.define([
@@ -32,15 +29,8 @@ const highlightStyle = HighlightStyle.define([
   { tag: tags.docComment, color: "#4b5563", fontStyle: "italic" },
 ]);
 
-// Options:
-//   parent      element to mount into
-//   doc         initial text
-//   editable    false makes the text read-only but still selectable
-//   label       accessible name for the text area
-//   onChange    called with the new text after each edit
-//   onRun       called on Mod-Enter (Ctrl+Enter, or Cmd+Enter on a Mac)
-//
-// Tab moves focus out of the editor rather than inserting a tab, so keyboard users are never trapped.
+// options: parent, doc, editable, label, onChange, onRun (Mod-Enter).
+// Tab moves focus out instead of inserting a tab.
 export function createEditor({ parent, doc, editable, label, onChange, onRun }) {
   const runKeymap = keymap.of([
     {
@@ -83,15 +73,13 @@ export function createEditor({ parent, doc, editable, label, onChange, onRun }) 
 
   return {
     getText: () => view.state.doc.toString(),
-    // Replace the whole text.
-    // Does not call onChange, so programmatic resets do not count as edits.
+    // replaces the text without firing onChange
     setText(text) {
       view.dispatch({
         changes: { from: 0, to: view.state.doc.length, insert: text },
         annotations: external.of(true),
       });
     },
-    // ranges: [{ from, to, severity: "error" | "warning" | "info", message }]
     setDiagnostics(ranges) {
       const length = view.state.doc.length;
       const clean = ranges.map((range) => {
@@ -101,7 +89,6 @@ export function createEditor({ parent, doc, editable, label, onChange, onRun }) 
       });
       view.dispatch(setDiagnostics(view.state, clean));
     },
-    // Move the caret to an offset and scroll it into view.
     jumpTo(offset) {
       const at = Math.min(Math.max(0, offset), view.state.doc.length);
       view.dispatch({ selection: { anchor: at }, scrollIntoView: true });

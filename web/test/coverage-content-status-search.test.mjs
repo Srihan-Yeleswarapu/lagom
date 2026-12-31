@@ -59,9 +59,6 @@ async function withGlobal(name, value, fn) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// content.js: pure outline helpers
-// ---------------------------------------------------------------------------
 
 const outlineCourse = {
   title: "Course",
@@ -101,9 +98,6 @@ test("lessonHref encodes ids safely into a path", () => {
   assert.equal(lessonHref(""), "/lesson/");
 });
 
-// ---------------------------------------------------------------------------
-// content.js: fetch loaders
-// ---------------------------------------------------------------------------
 
 test("loadCourse and loadLesson fetch the right absolute URLs and return parsed JSON", async () => {
   const requested = [];
@@ -180,9 +174,6 @@ test("loadAllLessons propagates a lesson load failure", async () => {
   );
 });
 
-// ---------------------------------------------------------------------------
-// Shipped content invariants
-// ---------------------------------------------------------------------------
 
 const allBlocks = (type) =>
   Object.entries(lessons).flatMap(([id, lesson]) =>
@@ -347,9 +338,6 @@ test("the reference has unique sections and well-formed two-column rows", () => 
   }
 });
 
-// ---------------------------------------------------------------------------
-// status.js
-// ---------------------------------------------------------------------------
 
 test("exercisesOf returns only exercise blocks, in body order", () => {
   const ex1 = { type: "exercise", id: "e1" };
@@ -450,9 +438,6 @@ test("resetLessonProgress clears the lesson flags, its exercises, and only its d
   assert.equal(progress.getDraft("other"), "keep me");
 });
 
-// ---------------------------------------------------------------------------
-// search.js
-// ---------------------------------------------------------------------------
 
 const searchCourse = {
   title: "Search Course",
@@ -493,15 +478,12 @@ test("every query word must match, and words from different fields combine", () 
     { id: "a", title: "Apple", topicTitle: "Topic Alpha", score: 3 },
   ]);
   assert.deepEqual(searchLessons(searchCourse, searchLessonsData, "apple banana"), [
-    // "banana" is in the title (2) and "apple" is in the objective (1).
     { id: "b", title: "Banana", topicTitle: "Topic Alpha", score: 3 },
   ]);
   assert.deepEqual(searchLessons(searchCourse, searchLessonsData, "apple zebra"), []);
 });
 
 test("a word can match both the title and the rest, so both points count", () => {
-  // b has "apple" only in the objective, c too; a has it in its title.
-  // "apple apple" doubles every match because duplicate words are scored separately.
   assert.deepEqual(searchLessons(searchCourse, searchLessonsData, "apple apple"), [
     { id: "a", title: "Apple", topicTitle: "Topic Alpha", score: 4 },
     { id: "b", title: "Banana", topicTitle: "Topic Alpha", score: 2 },
@@ -516,7 +498,6 @@ test("equal scores keep outline order and a missing lesson is skipped", () => {
   );
   const onlyC = searchLessons(searchCourse, searchLessonsData, "beta");
   assert.deepEqual(onlyC.map((hit) => hit.id), ["c"]);
-  // "missing" is in the outline but has no lesson object, so it never appears.
   assert.equal(searchLessons(searchCourse, searchLessonsData, "missing").length, 0);
 });
 
@@ -558,9 +539,6 @@ test("the real course search follows the same rules", () => {
   }
 });
 
-// ---------------------------------------------------------------------------
-// transcript.js
-// ---------------------------------------------------------------------------
 
 test("an empty output with no asks is an empty transcript", () => {
   assert.deepEqual(buildTranscript([]), []);

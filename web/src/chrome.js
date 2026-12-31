@@ -5,8 +5,6 @@ import { lessonFlags } from "./status.js";
 import { statusOf } from "./progress.js";
 import { progress } from "./runtime.js";
 
-// Says where progress lives.
-// The learner should know it is local and can be lost.
 export function progressNote(progress) {
   return h(
     "p",
@@ -24,10 +22,7 @@ export function showLoadError(container, error) {
   );
 }
 
-// The row of topic tabs under the header (like W3Schools' category bar).
-// Each tab opens the first lesson of its topic.
-// The topic that holds the current page is marked with aria-current.
-// Pass null on the outline page.
+// topic tabs under the header; active topic gets aria-current
 export function mountTopicBar(course, activeTopicId) {
   const bar = document.querySelector("#topic-bar");
   if (!bar) return;
@@ -54,8 +49,7 @@ export function mountTopicBar(course, activeTopicId) {
   );
 }
 
-// The lesson list shown beside every page.
-// Each lesson shows its state, and the lesson open now is marked with aria-current.
+// sidebar lesson list with each lesson's state
 function sidebarTopics(course, lessons, activeId) {
   return course.topics.map((topic) =>
     h(
@@ -87,10 +81,8 @@ function sidebarTopics(course, lessons, activeId) {
   );
 }
 
-// Keeps the lesson being read in view.
-// Every lesson link is a full page load, so the sidebar would otherwise jump back to the top on each click.
-// The lesson before the active one is put at the top of the sidebar, with the active lesson (the green highlighted one) directly below it, as close to where the reader was as the list allows.
-// Runs once after the lessons load, so later refreshes never move a list the reader has scrolled by hand.
+// full page loads reset the sidebar scroll, so place the previous lesson at the top.
+// runs once after load; later refreshes leave the scroll alone.
 function scrollToActive(aside, details) {
   if (!details.open) return;
   const current = details.querySelector('.side-link[aria-current="page"]');
@@ -98,7 +90,7 @@ function scrollToActive(aside, details) {
   const rows = Array.from(details.querySelectorAll(".side-lesson"));
   const index = rows.findIndex((row) => row.contains(current));
   if (index < 0) return;
-  // Where an element sits in the sidebar's own scroll space, so the answer does not depend on where the sidebar is scrolled right now.
+  // element position in the sidebar's scroll space
   const topOf = (element) =>
     element.getBoundingClientRect().top - aside.getBoundingClientRect().top + aside.scrollTop;
   const hasPrevious = index > 0;
@@ -107,9 +99,7 @@ function scrollToActive(aside, details) {
   aside.scrollTop = Math.max(0, topOf(anchor) - gap);
 }
 
-// Fills the sidebar and returns refresh(), which redraws the lesson states after progress changes.
-// On narrow screens the list is a disclosure that starts closed.
-// On wide screens it is always open.
+// fills the sidebar, returns refresh(); narrow screens start collapsed
 export function mountSidebar(course, activeId) {
   const aside = document.querySelector("#sidebar");
   if (!aside) return () => {};

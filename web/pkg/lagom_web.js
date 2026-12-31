@@ -1,10 +1,7 @@
 /* @ts-self-types="./lagom_web.d.ts" */
 
 /**
- * Type-check a program without running it.
- *
- * Returns JSON: `{ ok: boolean, diagnostics: [...] }`. `ok` is false when any
- * error was found; warnings alone keep it true.
+ * Returns JSON `{ ok, diagnostics }`; warnings keep ok true.
  * @param {string} source
  * @returns {string}
  */
@@ -24,13 +21,7 @@ export function check(source) {
 }
 
 /**
- * Compile and run a program on the Lagom interpreter.
- *
- * `stdin` is the text the program's `ask` statements read, one answer per
- * line. The browser cannot block a wasm call on user input, so the answers are
- * supplied up front; an `ask` with no answer left fails with a clear message.
- *
- * Returns JSON: `{ status, output, message, report, diagnostics }`.
+ * Run with up-front stdin answers; returns status/output JSON.
  * @param {string} source
  * @param {string} stdin
  * @returns {string}
@@ -53,14 +44,7 @@ export function run(source, stdin) {
 }
 
 /**
- * Compile and run a program, pausing on each `ask` to get the answer from the
- * page.
- *
- * The browser worker blocks inside this call (`Atomics.wait`) while the user
- * types an answer, so each `ask` pauses the program until it is answered. An
- * `ask` after the user says "no more input" fails with `end of input`.
- *
- * Returns the same JSON shape as [`run`].
+ * Run interactively; the worker blocks on each `ask` until answered.
  * @param {string} source
  * @returns {string}
  */
@@ -81,7 +65,7 @@ export function run_interactive(source) {
 function __wbg_get_imports() {
     const import0 = {
         __proto__: null,
-        __wbg_lagomAskLine_3c6f52dac1aaa170: function(arg0, arg1, arg2, arg3, arg4) {
+        __wbg_lagomAskLine_164449b121b7bece: function(arg0, arg1, arg2, arg3, arg4) {
             const ret = lagomAskLine(getStringFromWasm0(arg1, arg2), getStringFromWasm0(arg3, arg4));
             var ptr1 = isLikeNone(ret) ? 0 : passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             var len1 = WASM_VECTOR_LEN;
