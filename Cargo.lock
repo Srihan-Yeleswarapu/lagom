@@ -278,6 +278,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "lagom_batteries"
+version = "0.3.0"
+
+[[package]]
 name = "lagom_cli"
 version = "0.3.0"
 dependencies = [
@@ -351,6 +355,7 @@ dependencies = [
 name = "lagom_interp"
 version = "0.3.0"
 dependencies = [
+ "lagom_batteries",
  "lagom_diagnostics",
  "lagom_hir",
  "lagom_mir",
@@ -411,6 +416,7 @@ dependencies = [
 name = "lagom_rt"
 version = "0.3.0"
 dependencies = [
+ "lagom_batteries",
  "lagom_mir",
 ]
 

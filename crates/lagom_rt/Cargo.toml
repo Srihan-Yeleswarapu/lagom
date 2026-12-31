@@ -9,3 +9,4 @@ crate-type = ["rlib", "staticlib"]
 
 [dependencies]
 lagom_mir.workspace = true
+lagom_batteries.workspace = true

@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 libc.workspace = true
 lagom_mir.workspace = true
+lagom_batteries.workspace = true
 lagom_diagnostics.workspace = true
 lagom_sema.workspace = true
 

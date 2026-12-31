@@ -1,16 +1,15 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The Lagom interpreter (M0): the reference executor over MIR.
-//!
-//! Spec anchor: doc 08 (the interpreter is the M0 execution backend), 00 §19.1 (script model), §22.2 (the semantic core), §26.5 (the LOM ring: dev builds record events; the failure report names the failing value's origin), docs/13 S-9/G-2 (the one formatting place), G-4 (check-failure rendering), D-34 (option printing).
-//!
-//! Design points, each pinned by a test:
-//! - Determinism (§26.5's replay story): `random` is drawn from an injected, seeded RNG; `ask` from injected stdin; output goes to an injected sink. Execution is a pure function of (program, inputs, seed).
-//! - The error model is the CFG, not an exception: `Term::Fail` routes to its named pad (or leaves the function). Instruction-level failures (failing `Call`, `Convert`, index errors) route to the executing block's `pad_on_fail` (or leave the function). Unwinding is explicit and follows the precomputed edges; there is no hidden control flow (13.1).
-//! - Traps are crashes, not errors (13.1): integer overflow (the i64-checked-arithmetic rule) and division by zero abort with the panic format. They are not catchable.
-//! - LOM in dev mode: every `Event*` instruction records into a bounded `EventRing` (the pass's budget). On unhandled failure the runtime renders `failure_report` v1 from doc 09: "a passing dev build explains nothing extra".
+//! The Lagom interpreter: reference executor over MIR.
+//! Runs are deterministic (injected rng, stdin, output); errors follow MIR pads, traps abort.
 
+use lagom_batteries::{
+    environment_variable, environment_variables, format_csv_rows, format_utc_millis,
+    parse_csv_text,
+};
+#[cfg(not(target_family = "wasm"))]
+use lagom_batteries::{current_time_millis, monotonic_time_millis};
 use lagom_diagnostics::Span;
 use lagom_sema::Type;
 use lagom_mir::{
@@ -25,7 +24,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-// Values (the M0 runtime set, S-1/S-13)
+// values
 
 #[derive(Debug, Clone)]
 pub enum Value {
@@ -33,40 +32,29 @@ pub enum Value {
     Decimal(f64),
     Text(String),
     Boolean(bool),
-    /// The option sentinel (8.5, D-34).
     Nothing,
-    /// Lists and maps are runtime-managed values at M0 (ARC arrives with M1's reference types).
-    /// M0 programs cannot observe binding-level aliasing: every mutation goes through a named place, and a place has one base binding.
     List(Vec<Value>),
-    /// Insertion-ordered key/value pairs (S-9 prints in insertion order).
+    /// Insertion-ordered pairs (S-9 prints in insertion order).
     Map(Vec<(Value, Value)>),
     Pair(Box<Value>, Box<Value>),
-    /// A structure value, fields in declaration order.
-    /// A variant value (7.12) is the same shape named by its variant.
     Struct { name: String, fields: Vec<Value> },
-    /// A class instance (10.2), an ARC'd reference (9.3): every copy of the binding shares the same `RefCell` field storage, so `set`/`increase` through any alias mutate the one object, and equality is identity (R-6: two distinct objects with equal fields are never `equal to`).
-    /// The second cell is the finalizer hook (10.4).
-    /// When the LAST `Rc` to this storage drops, the hook queues the object for its class's `before last reference disappears` body.
-    /// The VM runs that body, never the drop itself.
-    /// `None` on finalizer receivers: a cleanup body must not re-arm its own hook.
+    /// Class instance: shared RefCell fields; equality is identity (R-6).
+    /// The hook queues the finalizer when the last handle drops (10.4).
     Object {
         name: String,
         fields: std::rc::Rc<std::cell::RefCell<Vec<Value>>>,
         on_drop: Option<std::rc::Rc<DropHook>>,
     },
-    /// A closure value (11.1): the synthetic function's name plus the captured values.
-    /// Both backends use the same shape.
     Closure { function: String, captures: Vec<Value> },
-    /// A typed channel (14.3): a FIFO queue of messages.
-    /// Copies of the binding share the queue (the ARC'd shape): send appends, receive dequeues, and the queue itself is the synchronization.
     Channel(std::rc::Rc<std::cell::RefCell<Vec<Value>>>),
+    /// Raw pointer: index into the memory table (18.3).
+    RawPointer(usize),
+    AtomicNumber(std::sync::Arc<std::sync::atomic::AtomicI64>),
+    AtomicBoolean(std::sync::Arc<std::sync::atomic::AtomicBool>),
 }
 
-/// 10.4: the finalizer hook shared by every handle to one object.
-/// The hook holds a second `Rc` to the field storage (never to a `Value`, which would cycle and leak).
-/// When the last object handle drops, the hook is still holding the storage alive.
-/// It fires and queues `(class, storage)` for the VM: the class's `before last reference disappears` body runs at the next drain point, with the fields still readable.
-/// The body itself is an ordinary receiver-first function (`deinit <class>`); R-20.3's cannot-fail rule is enforced by the checker, so the drain never handles a failure.
+/// Finalizer hook shared by every handle: holds the fields alive after the last handle drops.
+/// It queues the object for its `deinit` body at the next drain; receivers get no hook.
 #[derive(Debug)]
 pub struct DropHook {
     name: String,
@@ -81,18 +69,32 @@ impl Drop for DropHook {
     }
 }
 
-// Objects whose last reference dropped mid-run queue here (the `Drop` impl runs without a VM handle, so the queue is thread-local); the VM adopts the queue at its next drain point and runs each object's finalizer.
+// Objects whose last handle dropped, queued for the next VM drain.
 thread_local! {
     static PENDING_DEINIT:
         RefCell<Vec<(u64, String, std::rc::Rc<std::cell::RefCell<Vec<Value>>>)>> =
         const { RefCell::new(Vec::new()) };
 }
 
-/// Interp instance ids (see `Interp::id`).
 static NEXT_INTERP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// The default random seed.
-/// `wasm32-unknown-unknown` has no clock (`SystemTime::now` panics there), so the browser build falls back to a fixed seed.
+/// Fresh seed for recording runs (`lagom run --trace --record`, `lagom replay`).
+pub fn default_seed() -> u64 {
+    clock_seed()
+}
+
+/// Profiling timer; wasm has no clock, so tasks skip timing there.
+#[cfg(target_family = "wasm")]
+fn profiling_instant() -> Option<std::time::Instant> {
+    None
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn profiling_instant() -> Option<std::time::Instant> {
+    Some(std::time::Instant::now())
+}
+
+/// Clock seed; wasm has no clock, so the browser falls back to a fixed seed.
 fn clock_seed() -> u64 {
     #[cfg(target_family = "wasm")]
     {
@@ -108,7 +110,7 @@ fn clock_seed() -> u64 {
 }
 
 impl Value {
-    /// S-9 (one formatting place, shared by `say`, interpolation, and `text from`): numbers without a decimal point, decimals shortest-roundtrip (docs/13 G-2), text raw, booleans `true`/`false`, lists `[a, b, c]`, maps `{k: v}`, options value-or-`nothing` (D-34).
+    /// S-9: the one value formatter (numbers, decimals, text, lists, maps, options).
     pub fn format(&self) -> String {
         match self {
             Value::Number(n) => n.to_string(),
@@ -132,24 +134,59 @@ impl Value {
                 let inner: Vec<String> = fields.iter().map(Value::format).collect();
                 format!("{}({})", name, inner.join(", "))
             }
-            // S-9's class rendering: the indefinite article marks the value as a reference object, not a struct: `a counter(5)`.
+            // objects print with an article: `a counter(5)`
             Value::Object { name, fields, .. } => {
                 let inner: Vec<String> = fields.borrow().iter().map(Value::format).collect();
                 format!("a {}({})", name, inner.join(", "))
             }
             Value::Closure { .. } => "a function".to_string(),
-            // 14.3: a channel prints as the messages it still holds.
-            // The student sees the queue, not an opaque handle.
+            // channel prints its queued messages (14.3)
             Value::Channel(q) => {
                 let inner: Vec<String> = q.borrow().iter().map(Value::format).collect();
                 format!("a channel holding [{}]", inner.join(", "))
             }
+            Value::RawPointer(_) => "a raw pointer".to_string(),
+            Value::AtomicNumber(n) => n.load(std::sync::atomic::Ordering::SeqCst).to_string(),
+            Value::AtomicBoolean(b) => (if b.load(std::sync::atomic::Ordering::SeqCst) { "true" } else { "false" }).to_string(),
         }
     }
 }
 
-/// G-2: decimals print shortest-roundtrip (Rust's `{}` for f64 already is).
-/// Non-finite results render in words, so a student never sees a bare `NaN`.
+/// Copy a value for the REPL/comptime snapshot without keeping finalizer hooks alive.
+/// Object views share fields and skip `on_drop`, so the last real handle still queues its finalizer.
+fn snapshot_without_finalizer(v: &Value) -> Value {
+    match v {
+        Value::Object { name, fields, .. } => Value::Object {
+            name: name.clone(),
+            fields: fields.clone(),
+            on_drop: None,
+        },
+        Value::List(items) => {
+            Value::List(items.iter().map(snapshot_without_finalizer).collect())
+        }
+        Value::Map(entries) => Value::Map(
+            entries
+                .iter()
+                .map(|(k, val)| (snapshot_without_finalizer(k), snapshot_without_finalizer(val)))
+                .collect(),
+        ),
+        Value::Pair(a, b) => Value::Pair(
+            Box::new(snapshot_without_finalizer(a)),
+            Box::new(snapshot_without_finalizer(b)),
+        ),
+        Value::Struct { name, fields } => Value::Struct {
+            name: name.clone(),
+            fields: fields.iter().map(snapshot_without_finalizer).collect(),
+        },
+        Value::Closure { function, captures } => Value::Closure {
+            function: function.clone(),
+            captures: captures.iter().map(snapshot_without_finalizer).collect(),
+        },
+        other => other.clone(),
+    }
+}
+
+/// Shortest roundtrip; non-finite values print in words (G-2).
 fn format_decimal(d: f64) -> String {
     if d.is_nan() {
         return "not a number".to_string();
@@ -161,10 +198,8 @@ fn format_decimal(d: f64) -> String {
 }
 
 // Panics: crashes, not errors (13.1).
-// Not catchable; they abort the run.
 
-/// An unrecoverable runtime failure (13.1's panic class: assertion failures, overflow traps, impossible conditions).
-/// Distinct from the `fail with` error model, which is a value flowing to a pad.
+/// An unrecoverable runtime crash (13.1), not a `fail with` error value.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Trap {
     pub message: String,
@@ -172,7 +207,6 @@ pub struct Trap {
 }
 
 impl Trap {
-    /// The teaching-panic format: what went wrong, with the line.
     fn render(&self, src: &str) -> String {
         let line = lagom_mir::line_of(src, self.span.start);
         let mut out = String::new();
@@ -181,28 +215,18 @@ impl Trap {
     }
 }
 
-/// How a function's execution ended.
 enum Exit {
-    /// `gives back value`.
-    /// `Nothing` for fall-out of a script/test body.
     Return(Value),
-    /// `fail with` / a failing instruction reached a `catch: None` boundary: the error flows to the caller's innermost pad (13.1).
     Fail(String),
-    /// A panic: aborts everything (not catchable).
     Trap(Trap),
-    /// `lagom debug`'s `quit`: stop the run without a failure.
-    /// The debugger is the only installer of a hook, so a normal run never sees this.
     DebugStop,
 }
 
-/// The debugger's hook into the interpreter (§26 tooling, M3).
-/// `wants` is consulted before every instruction (cheap, no snapshot); `pause` is called only when it answers true and receives the frame's named locals.
-/// Returning false from `pause` stops the run with an ordinary completed outcome.
+/// Debugger hook: `wants` runs before each instruction; `pause` gets the frame locals.
+/// Returning false from `pause` stops the run with a completed outcome.
 pub trait DebugHook {
     fn wants(&mut self, function: &str, span: Span) -> bool;
     fn pause(&mut self, function: &str, span: Span, locals: &[(String, String)]) -> bool;
-    /// A pause inside a task body.
-    /// The default keeps the ordinary frame behavior; frontends override it to name the spawning function.
     fn pause_task(
         &mut self,
         function: &str,
@@ -215,29 +239,21 @@ pub trait DebugHook {
     }
 }
 
-// The host: injected IO + deterministic randomness
+// host: injected IO and rng
 
-/// Where `say` output goes, where `ask` input comes from, and the seed for `random`.
-/// All are injected, so runs are testable, deterministic, and replayable (§26.5's replay story: strict evaluation + fixed seed).
+/// Injected IO and rng seed: runs are deterministic and replayable.
 pub struct Host {
-    /// Answer lines consumed one at a time by `ask`.
     pub stdin: Vec<String>,
-    /// Everything `say` printed, in order.
     pub stdout: Vec<String>,
-    /// A live tap for each line just printed, before the run ends (the DAP adapter turns these into `output` events while the program runs).
-    /// `stdout` remains the full transcript; a run without a tap behaves exactly as before.
+    /// Live tap for each printed line (DAP output events).
     pub on_output: Option<Box<dyn FnMut(&str)>>,
-    /// The working directory for file operations (§19.1's `files` module).
-    /// Tests point it at a temp dir; the CLI leaves it at the process cwd.
+    /// Working directory for file ops; tests point it at a temp dir.
     pub workdir: std::path::PathBuf,
-    /// Supplies an answer when `stdin` has run out: called with the prompt and the output so far, returns `None` for end of input.
-    /// The browser playground uses this to pause on each `ask` until the user types.
-    /// `None` means `ask` fails with "end of input" as soon as `stdin` is empty.
+    /// Answer hook when stdin runs out; `None` means `ask` fails with end of input.
     pub ask_hook: Option<AskHook>,
     rng: u64,
 }
 
-/// See [`Host::ask_hook`].
 pub type AskHook = Box<dyn FnMut(&str, &[String]) -> Option<String>>;
 
 impl Host {
@@ -245,12 +261,10 @@ impl Host {
         Host { stdin, stdout: Vec::new(), on_output: None, workdir: std::env::current_dir().unwrap_or_default(), ask_hook: None, rng: 0x2545_F491_4F6C_DD1D }
     }
 
-    /// A fixed seed, for replay-determinism tests.
     pub fn with_seed(stdin: Vec<String>, seed: u64) -> Host {
         Host { stdin, stdout: Vec::new(), on_output: None, workdir: std::env::current_dir().unwrap_or_default(), ask_hook: None, rng: seed | 1 }
     }
 
-    /// A host pinned to a working directory (file-op tests, validation projects running in a sandbox dir).
     pub fn with_workdir(stdin: Vec<String>, dir: std::path::PathBuf) -> Host {
         Host { stdin, stdout: Vec::new(), on_output: None, workdir: dir, ask_hook: None, rng: 0x2545_F491_4F6C_DD1D }
     }
@@ -258,7 +272,6 @@ impl Host {
 
 
     fn next_random(&mut self) -> u64 {
-        // xorshift64*: deterministic, full-period, portable.
         let mut x = self.rng;
         x ^= x >> 12;
         x ^= x << 25;
@@ -268,36 +281,28 @@ impl Host {
     }
 }
 
-// The interpreter
 
-/// The result of running a whole program.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RunOutcome {
-    /// The script completed.
     Completed,
-    /// An unhandled failure left the program: the message plus, in dev builds, the rendered LOM report (the 90/10 payoff).
+    /// Unhandled failure: message, plus the dev LOM report.
     Failed { message: String, report: Option<String> },
-    /// A panic (13.1): a crash, rendered with its line, plus the LOM report in dev builds (26.5: any unhandled failure explains itself).
+    /// Panic: message with line, plus the dev LOM report.
     Panicked { message: String, report: Option<String> },
 }
 
-/// The result of one `test` block (S-12).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TestOutcome {
     pub name: String,
     pub passed: bool,
-    /// Why it failed: the failure message or the rendered panic.
     pub message: Option<String>,
-    /// The LOM failure report for a failed test (dev builds, 26.5): what the program was doing and where each value came from.
     pub report: Option<String>,
 }
 
-/// The fixed budget for task-run records (26.5: observability never grows without bound).
-/// The profile reports what was omitted.
+/// Cap on recorded task runs for `lagom profile`.
 pub const TASK_RUN_BUDGET: usize = 256;
 
-/// One completed `start a task` body, for `lagom profile`'s per-task view.
-/// Durations are wall-clock and include the task body's own function calls; `failed` records a task failure even when `keep going` consumed it.
+/// One completed task run: wall-clock duration, and whether it failed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaskRun {
     pub function: String,
@@ -305,17 +310,13 @@ pub struct TaskRun {
     pub failed: bool,
 }
 
-/// The fixed budget for distinct functions in the profile's inclusive-time table.
-/// At most this many user functions are named; the profile reports any omitted names rather than hiding truncation.
+/// Cap on named functions in the profile's inclusive-time table.
 pub const FUNCTION_TIME_BUDGET: usize = 256;
 
-/// The fixed budget for distinct functions in the profile's call-count table.
-/// Counts themselves are exact; names beyond this budget are counted as omitted calls so the profile can say its view is incomplete.
+/// Cap on named functions in the call-count table; counts stay exact.
 pub const FUNCTION_CALL_BUDGET: usize = 256;
 
-/// Inclusive wall-clock time spent in one called function across a profiled run.
-/// `elapsed` includes callees and excludes the entry frame (`main`), matching the call-count rows.
-/// A recursive function's time is counted in every active call, so this table is not additive.
+/// Inclusive time for one function; recursive calls count in each active frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FunctionTime {
     pub function: String,
@@ -323,71 +324,115 @@ pub struct FunctionTime {
     pub runs: u64,
 }
 
-pub struct Interp {
-    pub host: Host,
-    /// The LOM ring.
-    /// Present only in dev builds (release records nothing: the probes are stripped by the instrument pass).
-    ring: Option<EventRing>,
-    /// Whether LOM probes exist in this program (dev).
-    /// This drives capture.
-    dev: bool,
-    /// M2 sockets: this run's open listeners and connections (handles are numbers; the `NetOp` arm looks them up here).
-    /// One registry per run: a REPL re-run starts fresh, like everything else the run owns.
-    net: NetRegistry,
-    /// Structure field names in declaration order: `FieldGet`/`FieldSet` resolve by name against this (MIR carries field names; the declaration order lives in the program table).
-    struct_fields: HashMap<String, Vec<String>>,
-    /// The entry frame's final named locals (`(name, type word, printed value)` in declaration order), captured when the script body returns.
-    /// This is the REPL's teaching data (26.4: inferred types shown after each line); compiler temporaries (`%…`) are excluded.
-    /// Values are kept in their printed form so the snapshot never roots a class object: a rooted object's last reference would never disappear and its finalizer would never run.
-    /// Empty outside a run.
-    entry_scope: Vec<(String, Type, String)>,
-    /// The same final bindings' actual values (26.4's REPL shows the printed form; comptime needs the value itself to embed it).
-    entry_values: Vec<(String, Value)>,
-    /// 10.4 finalizers: class name → the `deinit <class>` function.
-    deinits: HashMap<String, String>,
-    /// 17.2: foreign display name → its library/symbol/signature.
-    /// Calls to these names execute through `ffi` instead of `call_user`.
-    foreign: HashMap<String, MirForeign>,
-    /// 12.3/10.6 body-side dispatch: interface name → (class → implementing callee).
-    /// A call to `iface <I> <m>` looks up the receiver's runtime class here: the vtable for "the concrete type is not known".
-    iface_dispatch: HashMap<String, HashMap<String, String>>,
-    /// This instance's id: drop-hook queue entries carry the id of the run that created their object, and a drain adopts only its own.
-    /// Entries from an already-discarded run (the REPL re-runs per submit) die with it instead of firing inside some later session.
-    id: u64,
-    /// 14.2 structured tasks: the tasks this function has spawned, in spawn order, as `(closure, keep_going)`.
-    /// Per-run (a script or test body is one region at a time); the join consumes the queue.
-    /// Tasks spawned by different functions of one run share the queue, and the join at the innermost region drains what that region spawned.
-    tasks: Vec<(Value, bool, String)>,
-    /// The spawning function and synthetic body of the task currently being run, if any.
-    /// The debugger uses them to label only the task's own frame, not helpers it calls; execution ignores both.
-    task_owner: Option<String>,
-    task_body: Option<String>,
-    /// `lagom debug`'s breakpoint/step hook; `None` for every other run.
-    debug: Option<Box<dyn DebugHook>>,
-    /// Completed task bodies in execution order, for `lagom profile`'s per-task view, capped at [`TASK_RUN_BUDGET`].
-    /// Purely observational: recording never changes task semantics.
-    task_runs: Vec<TaskRun>,
-    /// Task runs omitted after the budget was exhausted.
-    task_runs_dropped: usize,
-    /// Whether this run records per-function wall-clock time.
-    /// Off for ordinary dev/debug runs (no clock read per call); `lagom profile` turns it on before the run starts.
-    profile: bool,
-    /// Inclusive function time for `lagom profile`, in first-call order.
-    function_times: Vec<FunctionTime>,
-    /// Calls not timed because the [`FUNCTION_TIME_BUDGET`] name table was already full.
-    function_times_dropped: usize,
-    /// Exact called-function counts when profiling; independent of the bounded LOM ring, whose oldest events are evicted on long runs.
-    function_calls: Vec<(String, u64)>,
-    /// Calls not counted because the [`FUNCTION_CALL_BUDGET`] name table was already full.
-    function_calls_dropped: usize,
-    /// Active called functions, outermost first (the entry frame `main` is implicit).
-    /// Failure events snapshot it for the report's call chain.
-    call_stack: Vec<String>,
+/// A heap-managed value kind for `lagom profile`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllocKind {
+    Text,
+    List,
+    Map,
+    Pair,
+    Structure,
+    Object,
+    Closure,
+    Channel,
 }
 
-/// The interpreter's net registry: open listeners and connections by handle.
-/// Mirrors the runtime's `NetTable` exactly (same default messages, same read chunking).
-/// Differential parity is a test.
+impl AllocKind {
+    pub const ALL: [AllocKind; 8] = [
+        AllocKind::Text,
+        AllocKind::List,
+        AllocKind::Map,
+        AllocKind::Pair,
+        AllocKind::Structure,
+        AllocKind::Object,
+        AllocKind::Closure,
+        AllocKind::Channel,
+    ];
+    pub const COUNT: usize = 8;
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AllocKind::Text => "text",
+            AllocKind::List => "list",
+            AllocKind::Map => "map",
+            AllocKind::Pair => "pair",
+            AllocKind::Structure => "structure",
+            AllocKind::Object => "object",
+            AllocKind::Closure => "closure",
+            AllocKind::Channel => "channel",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        AllocKind::ALL.iter().position(|k| *k == self).expect("every kind is in ALL")
+    }
+}
+
+/// Cap on named functions in the allocation table; totals stay exact.
+pub const ALLOC_FUNCTION_BUDGET: usize = 256;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionAllocs {
+    pub function: String,
+    pub total: u64,
+    pub by_kind: [u64; AllocKind::COUNT],
+}
+
+pub struct Interp {
+    pub host: Host,
+    /// The LOM ring; dev builds only.
+    ring: Option<EventRing>,
+    /// Whether LOM probes exist (dev builds).
+    dev: bool,
+    /// Open listeners and connections for this run; handles are numbers.
+    net: NetRegistry,
+    /// Structure field names in declaration order.
+    struct_fields: HashMap<String, Vec<String>>,
+    /// The entry frame's final named locals for the REPL (26.4); printed values only.
+    /// Printed form avoids rooting objects, so finalizers still run.
+    entry_scope: Vec<(String, Type, String)>,
+    /// Final bindings as actual values (for comptime).
+    entry_values: Vec<(String, Value)>,
+    deinits: HashMap<String, String>,
+    /// Foreign display name -> library/symbol/signature (17.2).
+    foreign: HashMap<String, MirForeign>,
+    /// Body-side dispatch: interface -> (class -> implementing callee).
+    iface_dispatch: HashMap<String, HashMap<String, String>>,
+    /// Run id: drop-queue entries only fire in the run that created them.
+    id: u64,
+    /// Spawned tasks in spawn order: (closure, keep_going), drained at the join.
+    tasks: Vec<(Value, bool, String)>,
+    /// Spawning function and body of the running task, for debugger labels.
+    task_owner: Option<String>,
+    task_body: Option<String>,
+    debug: Option<Box<dyn DebugHook>>,
+    /// Completed task runs in order, capped at TASK_RUN_BUDGET.
+    task_runs: Vec<TaskRun>,
+    task_runs_dropped: usize,
+    /// Record per-function wall-clock time (off unless profiling).
+    profile: bool,
+    function_times: Vec<FunctionTime>,
+    function_times_dropped: usize,
+    /// Exact call counts when profiling (independent of the LOM ring).
+    function_calls: Vec<(String, u64)>,
+    function_calls_dropped: usize,
+    alloc_totals: [u64; AllocKind::COUNT],
+    alloc_functions: Vec<FunctionAllocs>,
+    alloc_functions_dropped: u64,
+    /// Active called functions, outermost first; snapshotted in failure reports.
+    call_stack: Vec<String>,
+    /// Raw allocations by id (18.3).
+    memory: Vec<MemoryBlock>,
+    /// Block ids per open arena region, innermost last (9.8).
+    arena_frames: Vec<Vec<usize>>,
+}
+
+struct MemoryBlock {
+    bytes: Vec<u8>,
+    alive: bool,
+}
+
+/// Open listeners and connections; mirrors the runtime net table.
 #[derive(Default)]
 struct NetRegistry {
     next: u64,
@@ -396,13 +441,13 @@ struct NetRegistry {
 }
 
 impl Interp {
-    /// A dev-build interpreter: instruments the program (the named pass, 26.5) and captures events into a bounded ring.
+    /// Dev interpreter: instruments the program and records into the LOM ring.
     pub fn dev(prog: &mut MirProgram) -> Interp {
         instrument(prog, LomConfig::DEV);
         Interp::from_program(prog, true)
     }
 
-    /// A release-build interpreter: instruments (to strip, idempotently) and records nothing: release builds are silent (the release-identity invariant, §26.5).
+    /// Release interpreter: strips probes, records nothing (§26.5).
     pub fn release(prog: &mut MirProgram) -> Interp {
         instrument(prog, LomConfig::RELEASE);
         Interp::from_program(prog, false)
@@ -426,8 +471,7 @@ impl Interp {
             })
             .collect();
         let ring = if dev { Some(EventRing::new(256)) } else { None };
-        // Default runs vary: the seed comes from the clock (two runs of the same program play differently).
-        // Replay-determinism is explicit: assign a `Host::with_seed` host (26.5's fixed-seed replay).
+        // default runs seed from the clock; Host::with_seed pins it
         Interp {
             host: Host::with_seed(Vec::new(), clock_seed()),
             ring,
@@ -456,7 +500,12 @@ impl Interp {
             function_times_dropped: 0,
             function_calls: Vec::new(),
             function_calls_dropped: 0,
+            alloc_totals: [0; AllocKind::COUNT],
+            alloc_functions: Vec::new(),
+            alloc_functions_dropped: 0,
             call_stack: Vec::new(),
+            memory: Vec::new(),
+            arena_frames: Vec::new(),
         }
     }
 
@@ -468,67 +517,103 @@ impl Interp {
         self.ring.as_ref()
     }
 
-    /// Completed task bodies in execution order (wall-clock durations).
     pub fn task_runs(&self) -> &[TaskRun] {
         &self.task_runs
     }
 
-    /// Task runs omitted after [`TASK_RUN_BUDGET`] was reached.
     pub fn task_runs_dropped(&self) -> usize {
         self.task_runs_dropped
     }
 
-    /// Enable per-function inclusive-time recording.
-    /// Must be set before `run`; ordinary dev and debug runs leave it off.
+    /// Enable per-function time recording before `run`.
     pub fn set_profile(&mut self, on: bool) {
         self.profile = on;
     }
 
-    /// Whether this run has the profiler's exact counters enabled.
     pub fn is_profiled(&self) -> bool {
         self.profile
     }
 
-    /// Exact per-function call counts in first-call order.
-    /// Only populated when [`Interp::set_profile`] was enabled before the run.
+    /// Exact call counts, first-call order (profiling runs only).
     pub fn function_calls(&self) -> &[(String, u64)] {
         &self.function_calls
     }
 
-    /// Calls not counted because [`FUNCTION_CALL_BUDGET`] names were already recorded.
     pub fn function_calls_dropped(&self) -> usize {
         self.function_calls_dropped
     }
 
-    /// Inclusive per-function time in first-call order.
     pub fn function_times(&self) -> &[FunctionTime] {
         &self.function_times
     }
 
-    /// Calls not timed because the [`FUNCTION_TIME_BUDGET`] name table was already full.
     pub fn function_times_dropped(&self) -> usize {
         self.function_times_dropped
     }
 
-    /// Install the debugger hook (`lagom debug`).
-    /// The hook sees every instruction before it executes; anything else runs untouched.
+    /// Value-construction counts per kind, in ALL order.
+    pub fn allocation_totals(&self) -> [u64; AllocKind::COUNT] {
+        self.alloc_totals
+    }
+
+    /// Value constructions per function, first-allocation order.
+    pub fn allocation_functions(&self) -> &[FunctionAllocs] {
+        &self.alloc_functions
+    }
+
+    pub fn allocation_functions_dropped(&self) -> u64 {
+        self.alloc_functions_dropped
+    }
+
+    /// Count one value construction for `lagom profile`.
+    fn note_alloc(&mut self, kind: AllocKind) {
+        if !self.profile {
+            return;
+        }
+        self.alloc_totals[kind.index()] += 1;
+        let function = self
+            .call_stack
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "main".to_string());
+        if let Some(row) = self.alloc_functions.iter_mut().find(|row| row.function == function) {
+            row.total += 1;
+            row.by_kind[kind.index()] += 1;
+        } else if self.alloc_functions.len() < ALLOC_FUNCTION_BUDGET {
+            let mut by_kind = [0; AllocKind::COUNT];
+            by_kind[kind.index()] = 1;
+            self.alloc_functions.push(FunctionAllocs {
+                function,
+                total: 1,
+                by_kind,
+            });
+        } else {
+            self.alloc_functions_dropped += 1;
+        }
+    }
+
+    fn note_allocs(&mut self, kind: AllocKind, count: usize) {
+        for _ in 0..count {
+            self.note_alloc(kind);
+        }
+    }
+
+    /// Install the debugger hook; it sees every instruction before it runs.
     pub fn set_debug(&mut self, hook: Box<dyn DebugHook>) {
         self.debug = Some(hook);
     }
 
-    /// The entry frame's final named locals, `(name, type, printed value)`, filled by the last `run` of a program with a script body (26.4's REPL data).
-    /// Printed, not live: see the field docs.
+    /// Entry frame's final locals as printed text (REPL data, 26.4).
     pub fn entry_scope(&self) -> &[(String, Type, String)] {
         &self.entry_scope
     }
 
-    /// The entry frame's final named bindings as values (used by comptime to embed what the region computed).
+    /// Final bindings as values (comptime).
     pub fn entry_values(&self) -> &[(String, Value)] {
         &self.entry_values
     }
 
-    /// Run the script body (§19.1) to completion, or to the first unhandled failure/panic.
-    /// `src` turns spans into line numbers for the panic format and the failure report.
+    /// Run the script body to completion or first unhandled failure; `src` maps spans to lines.
     pub fn run(&mut self, prog: &MirProgram, src: &str) -> RunOutcome {
         let functions: HashMap<&str, &MirFunction> = prog
             .items
@@ -539,7 +624,7 @@ impl Interp {
             })
             .collect();
 
-        // Only a non-empty script lowers to a `Main` item, and it is always the entry, so "no Main" simply means nothing to run.
+        // no Main item means the program has no top-level statements
         let main = prog
             .items
             .iter()
@@ -550,10 +635,13 @@ impl Interp {
         let Some(main) = main else {
             return RunOutcome::Completed;
         };
-        let outcome = self.call_function(main, &[], &functions);
-        // 10.4: the program's last drop sweep.
-        // Whether the body completed, failed, or trapped, every object still held by the entry frame drops as it unwinds and its finalizer runs here.
-        // End-of-program cleanup is deterministic and never skipped.
+        // drop any returned value before the final sweep, so a top-level object's
+        // last handle queues its finalizer here
+        let outcome = match self.call_function(main, &[], &functions) {
+            Err(Exit::Return(_)) => Ok(()),
+            other => other,
+        };
+        // final drop sweep: queued finalizers run here, whatever the outcome (10.4)
         self.drain_deinits(&functions);
         match outcome {
             Ok(()) | Err(Exit::Return(_)) | Err(Exit::DebugStop) => RunOutcome::Completed,
@@ -569,8 +657,7 @@ impl Interp {
         }
     }
 
-    /// Run every `test` block (S-12): each test is a body executed on the interpreter; a `check that` failure or any other trap fails the test.
-    /// Results come back in declaration order.
+    /// Run every `test` block in declaration order (S-12).
     pub fn run_tests(&mut self, prog: &MirProgram, src: &str) -> Vec<TestOutcome> {
         let functions: HashMap<&str, &MirFunction> = prog
             .items
@@ -624,11 +711,7 @@ impl Interp {
         out
     }
 
-    /// Call one function with argument values.
-    /// 14.2: the region join.
-    /// Run every queued task to completion, in spawn order, then report the first failure that supervision did not consume (`keep going`).
-    /// Deterministic by construction: one order, both backends.
-    /// `Err` carries that failure message for the caller to route to its pad (catchable by `attempt`, unhandled otherwise).
+    /// Join: run queued tasks in spawn order; report the first unhandled failure (14.2).
     fn drain_tasks(&mut self, functions: &HashMap<&str, &MirFunction>) -> Result<(), String> {
         let tasks = std::mem::take(&mut self.tasks);
         let joined = tasks.len();
@@ -637,13 +720,13 @@ impl Interp {
             let Value::Closure { function, captures } = task else {
                 continue;
             };
-            // The uniform closure ABI: the packed args list is the synthetic function's one parameter (formals first; a zero-param task body's list is exactly its captures, which `MakeClosure` packed in formals-then-captures order... zero formals, so captures only).
+            // closure ABI: one packed args list [formals, captures]
             let list = Value::List(captures);
             self.record_task(LomEvent::TaskStart {
                 function: function.clone(),
             });
-            // Task records are dev observability, not execution state: release runs pay no clock read, and dev runs stop at a fixed budget.
-            let started = self.dev.then(std::time::Instant::now);
+            // task records are dev-only and capped (TASK_RUN_BUDGET)
+            let started = self.dev.then(profiling_instant).flatten();
             let previous_owner = self.task_owner.replace(owner);
             let previous_body = self.task_body.replace(function.clone());
             let outcome = self.call_user(&function, vec![list], functions);
@@ -681,7 +764,7 @@ impl Interp {
                     }
                 }
                 CallResult::Exit(e) => {
-                    // A task's own uncatchable exit (a `stop` escaping its body, say) would be a checker bug; treat as a trap.
+                    // stop escaping a task body: checker bug, treat as trap
                     if let Exit::Trap(t) = e {
                         if first_failure.is_none() {
                             first_failure = Some(t.message);
@@ -699,10 +782,8 @@ impl Interp {
         }
     }
 
-    /// 10.4: run the finalizer bodies of every object whose last reference dropped since the last drain, in drop order.
-    /// Each body is the class's receiver-first `deinit <class>` function; its receiver is rebuilt with an inert hook (`on_drop: None`) so a cleanup body can never re-arm or re-fire itself.
-    /// R-20.3 guarantees the bodies cannot fail, so nothing here needs failure routing.
-    /// An internal error would be a checker bug.
+    /// Run finalizers queued since the last drain, in drop order (10.4).
+    /// Receivers get an inert hook so a finalizer cannot re-fire itself; R-20.3 says bodies cannot fail.
     fn drain_deinits(&mut self, functions: &HashMap<&str, &MirFunction>) {
         let mut queued: Vec<(u64, String, std::rc::Rc<std::cell::RefCell<Vec<Value>>>)> =
             Vec::new();
@@ -745,7 +826,7 @@ impl Interp {
                 self.record_call(&f.name);
             }
         }
-        let started = self.profile.then(std::time::Instant::now);
+        let started = self.profile.then(profiling_instant).flatten();
         let result = self.call_function_inner(f, args, functions);
         if let Some(started) = started {
             if !f.is_entry {
@@ -768,15 +849,14 @@ impl Interp {
                 }
             }
         }
-        // A trap ends the run and its report keeps the whole active stack; every other result has left this frame, so pop it.
+        // traps keep the whole stack for the report; other exits pop the frame
         if track_frame && !matches!(result, Err(Exit::Trap(_))) {
             self.call_stack.pop();
         }
         result
     }
 
-    /// Count a called function for `lagom profile`.
-    /// Keeping this beside the profiled timing (rather than deriving it from the ring) is what makes the counts exact after the bounded ring starts evicting events.
+    /// Count a called function for profiling; exact even after the ring evicts events.
     fn record_call(&mut self, function: &str) {
         if let Some(row) = self
             .function_calls
@@ -797,7 +877,6 @@ impl Interp {
         args: &[Value],
         functions: &HashMap<&str, &MirFunction>,
     ) -> Result<(), Exit> {
-        // One frame: locals indexed by LocalId.
         let mut locals: Vec<Value> = vec![Value::Nothing; f.locals.len()];
         for (i, param) in f.params.iter().enumerate() {
             locals[param.0] = args.get(i).cloned().unwrap_or(Value::Nothing);
@@ -805,8 +884,7 @@ impl Interp {
         let mut pc = BlockId(0);
         loop {
             let block = f.block(pc);
-            // Instruction-level failures route to this block's pad, the precomputed CFG edge (22.2).
-            // `Term::Fail` carries its own target; this one covers failing `Call`/`Convert`/index ops.
+            // instruction failures route to the block's pad (Term::Fail has its own target)
             let pad = block.pad_on_fail;
             let mut jumped: Option<(BlockId, Option<String>)> = None;
             for instr in &block.instrs {
@@ -848,7 +926,7 @@ impl Interp {
                 }
             }
             if let Some((next, msg)) = jumped {
-                // A failure routed mid-block: land on the pad and write the message into the pad's local (the `problem` binding), exactly what `Term::Fail` does for explicit failures.
+                // mid-block failure: land on the pad and store the message in its local
                 if let Some(m) = msg {
                     if let Some(l) =
                         f.catch_pads.iter().find(|(b, _)| *b == next).map(|(_, l)| *l)
@@ -859,9 +937,7 @@ impl Interp {
                 pc = next;
                 continue;
             }
-            // The instructions finished.
-            // Run the terminator.
-            // 10.4's drain point: objects dropped mid-block (an overwritten binding, a dead temporary) get their finalizers run here, while this frame's locals are still alive, so a deinit body's own drops chain in order, and a finalizer never re-enters the very statement that dropped its object.
+            // drain finalizers here, while this frame's locals are still alive (10.4)
             self.drain_deinits(functions);
             let term = block.term.clone();
             match term {
@@ -885,7 +961,7 @@ impl Interp {
                 Term::Continue { target } => pc = target,
                 Term::Return { value } => {
                     let v = self.read(&value, &locals);
-                    // The script body's final scope is the REPL's teaching data (26.4): one snapshot per run, temporaries out.
+                    // snapshot the entry frame's named locals for the REPL (26.4)
                     if f.is_entry {
                         self.entry_scope = f
                             .locals
@@ -909,7 +985,10 @@ impl Interp {
                             .map(|(i, l)| {
                                 (
                                     l.name.clone(),
-                                    locals.get(i).cloned().unwrap_or(Value::Nothing),
+                                    locals
+                                        .get(i)
+                                        .map(snapshot_without_finalizer)
+                                        .unwrap_or(Value::Nothing),
                                 )
                             })
                             .collect();
@@ -922,10 +1001,9 @@ impl Interp {
                         Value::Text(s) => s,
                         other => other.format(),
                     };
-                    // LOM recording for explicit failures is owned by the EventFail probe the instrument pass inserted before this terminator (26.5); recording here too would double-count every fail.
+                    // EventFail probe records explicit failures; recording here would double-count
                     match catch {
                         Some(pad_id) => {
-                            // Land on the pad: write the caught message into the pad's local (the `problem` binding).
                             if let Some(l) =
                                 f.catch_pads.iter().find(|(b, _)| *b == pad_id).map(|(_, l)| *l)
                             {
@@ -937,7 +1015,6 @@ impl Interp {
                     }
                 }
                 Term::Unreachable => {
-                    // The verifier rejects this in finished programs.
                     return Err(Exit::Trap(Trap {
                         message: "internal: reached an unterminated block".to_string(),
                         span: Span::default(),
@@ -947,8 +1024,6 @@ impl Interp {
         }
     }
 
-    /// Read an operand.
-    /// Locals are in range by construction (the verifier checks id density), so this cannot fail.
     fn read(&self, op: &Operand, locals: &[Value]) -> Value {
         match op {
             Operand::Int(v) => Value::Number(*v),
@@ -976,7 +1051,7 @@ impl Interp {
         }
     }
 
-    /// A trap records its failure exactly like the native runtime's report boundary: only when the ring does not already end with a failure.
+    /// Record a trap failure unless the ring already ends with one.
     fn record_panic(&mut self, message: &str) {
         let function = self
             .call_stack
@@ -1019,14 +1094,13 @@ impl Interp {
         }
     }
 
-    /// Task lifecycle events (doc 06 §10) share the LOM ring with function and binding events; release runs have no ring and record nothing.
+    /// Record a task lifecycle event (doc 06 §10); release records nothing.
     fn record_task(&mut self, event: LomEvent) {
         if let Some(ring) = &mut self.ring {
             ring.push(event);
         }
     }
 
-    // the instruction step
 
     #[allow(clippy::too_many_lines)]
     fn exec_instr(
@@ -1040,7 +1114,7 @@ impl Interp {
         match instr {
             Instr::Copy { dest, value, .. } => {
                 let v = self.read(value, locals);
-                // Dev LOM: binding provenance is recorded by the EventBind probes the instrument pass inserted (26.5); the Copy itself stays silent, or every bind would be recorded twice.
+                // EventBind probes record binds; a Copy here would double-count
                 locals[dest.0] = v;
                 Step::Continue
             }
@@ -1067,6 +1141,9 @@ impl Interp {
                 let r = self.read(right, locals);
                 match binop(*op, l, r, *span) {
                     Ok(v) => {
+                        if matches!(op, BinOp::Add) && matches!(v, Value::Text(_)) {
+                            self.note_alloc(AllocKind::Text);
+                        }
                         locals[dest.0] = v;
                         Step::Continue
                     }
@@ -1078,10 +1155,13 @@ impl Interp {
                 for a in args {
                     vals.push(self.read(a, locals));
                 }
-                // 17.2: a declared C function is a foreign call, not a lookup in this program's function table.
+                // 17.2: C call goes through ffi, not the local function table
                 if let Some(sig) = self.foreign.get(callee).cloned() {
                     return match ffi::call(&sig, &vals) {
                         Ok(v) => {
+                            if matches!(v, Value::Text(_)) {
+                                self.note_alloc(AllocKind::Text);
+                            }
                             locals[dest.0] = v;
                             Step::Continue
                         }
@@ -1118,7 +1198,7 @@ impl Interp {
             }
             Instr::Ask { dest, question, span } => {
                 let q = self.read(question, locals);
-                // The prompt prints (7.1's visible question), then one answer is consumed: a preset stdin line, or else the ask hook.
+                // print prompt; consume stdin line or ask hook (7.1)
                 let prompt = q.format();
                 let transcript_before = if self.host.stdin.is_empty() { self.host.stdout.clone() } else { Vec::new() };
                 self.host.stdout.push(prompt.clone());
@@ -1135,6 +1215,7 @@ impl Interp {
                 match answer {
                     Some(line) => {
                         locals[dest.0] = Value::Text(line);
+                        self.note_alloc(AllocKind::Text);
                         Step::Continue
                     }
                     None => Step::Exit(Exit::Trap(Trap {
@@ -1149,6 +1230,7 @@ impl Interp {
                     vals.push(self.read(op, locals));
                 }
                 locals[dest.0] = Value::Struct { name: name.clone(), fields: vals };
+                self.note_alloc(AllocKind::Structure);
                 Step::Continue
             }
             Instr::ObjectNew { dest, name, fields, .. } => {
@@ -1156,8 +1238,7 @@ impl Interp {
                 for (_, op) in fields {
                     vals.push(self.read(op, locals));
                 }
-                // 10.4: the finalizer hook rides the object.
-                // The hook keeps the storage alive; when the LAST outer handle drops, the hook's Drop queues `(class, storage)` for the VM's drain.
+                // finalizer hook rides the object (10.4)
                 let fields_rc = std::rc::Rc::new(std::cell::RefCell::new(vals));
                 let hook = std::rc::Rc::new(DropHook {
                     name: name.clone(),
@@ -1169,6 +1250,7 @@ impl Interp {
                     fields: fields_rc,
                     on_drop: Some(hook),
                 };
+                self.note_alloc(AllocKind::Object);
                 Step::Continue
             }
             Instr::FieldGet { dest, base, field, field_span, .. } => {
@@ -1184,7 +1266,6 @@ impl Interp {
                             span: *field_span,
                         })),
                     },
-                    // A class reference reads through the shared object.
                     Value::Object { name, fields, .. } => match self.field_index(&name, field) {
                         Some(i) => {
                             locals[dest.0] = fields.borrow().get(i).cloned().unwrap_or(Value::Nothing);
@@ -1205,8 +1286,7 @@ impl Interp {
                 }
             }
             Instr::FieldSet { base, field, value, span, .. } => {
-                // Structural mutation needs the base local (a value read would mutate a copy).
-                // Place paths lower to base locals.
+                // place paths lower to base locals so mutation hits the binding
                 let base_id = match base {
                     Operand::Local(id) => *id,
                     other => {
@@ -1229,7 +1309,7 @@ impl Interp {
                             span: *span,
                         })),
                     },
-                    // A class reference writes through the shared object: the local holds a clone of the Rc, so every alias sees the new field value (9.3's reference semantics).
+                    // writes go through the shared RefCell, so every alias sees them (9.3)
                     Value::Object { name, fields, .. } => {
                         let fields = fields.clone();
                         let name = name.clone();
@@ -1274,18 +1354,19 @@ impl Interp {
                         Err(t) => route_index_error(t, pad),
                     },
                     (Value::Text(s), Value::Number(n)) => {
-                        // §7.7: `greeting at 2` selects the Unicode code point by position (0-based, like list indexing).
+                        // text index selects a Unicode code point, 0-based (7.7)
                         let chars: Vec<char> = s.chars().collect();
                         match index_of(chars.len(), n, *span) {
                             Ok(ix) => {
                                 locals[dest.0] = Value::Text(chars[ix].to_string());
+                                self.note_alloc(AllocKind::Text);
                                 Step::Continue
                             }
                             Err(t) => route_index_error(t, pad),
                         }
                     }
                     (Value::Map(entries), key) => {
-                        // A map read of a missing key gives `nothing` (S-13/D-34's option-shaped absence).
+                        // missing map key gives `nothing` (S-13/D-34)
                         locals[dest.0] = entries
                             .iter()
                             .find(|(k, _)| values_equal(k, &key))
@@ -1315,6 +1396,7 @@ impl Interp {
                                     Box::new(k.clone()),
                                     Box::new(v.clone()),
                                 );
+                                self.note_alloc(AllocKind::Pair);
                                 Step::Continue
                             }
                             Err(t) => route_index_error(t, pad),
@@ -1375,6 +1457,7 @@ impl Interp {
                     vals.push(self.read(e, locals));
                 }
                 locals[dest.0] = Value::List(vals);
+                self.note_alloc(AllocKind::List);
                 Step::Continue
             }
             Instr::MapNew { dest, entries, .. } => {
@@ -1385,12 +1468,14 @@ impl Interp {
                     kvs.push((kv, vv));
                 }
                 locals[dest.0] = Value::Map(kvs);
+                self.note_alloc(AllocKind::Map);
                 Step::Continue
             }
             Instr::PairNew { dest, first, second, .. } => {
                 let a = self.read(first, locals);
                 let b = self.read(second, locals);
                 locals[dest.0] = Value::Pair(Box::new(a), Box::new(b));
+                self.note_alloc(AllocKind::Pair);
                 Step::Continue
             }
             Instr::Format { dest, parts, .. } => {
@@ -1405,12 +1490,16 @@ impl Interp {
                     }
                 }
                 locals[dest.0] = Value::Text(out);
+                self.note_alloc(AllocKind::Text);
                 Step::Continue
             }
             Instr::Convert { dest, conv, value, .. } => {
                 let v = self.read(value, locals);
                 match convert(*conv, v) {
                     ConvertOutcome::Value(v) => {
+                        if matches!(conv, Conv::ToText) {
+                            self.note_alloc(AllocKind::Text);
+                        }
                         locals[dest.0] = v;
                         Step::Continue
                     }
@@ -1482,6 +1571,7 @@ impl Interp {
                     Value::List(items) => {
                         let parts: Vec<String> = items.iter().map(Value::format).collect();
                         locals[dest.0] = Value::Text(parts.join(""));
+                        self.note_alloc(AllocKind::Text);
                         Step::Continue
                     }
                     other => Step::Exit(Exit::Trap(Trap {
@@ -1502,12 +1592,34 @@ impl Interp {
                             TextOp::Lowercase => s.to_lowercase(),
                             TextOp::Trim => s.trim().to_string(),
                         });
+                        self.note_alloc(AllocKind::Text);
                         Step::Continue
                     }
                     other => Step::Exit(Exit::Trap(Trap {
                         message: format!(
                             "this text operation needs text, but got {}.",
                             other.format()
+                        ),
+                        span: *span,
+                    })),
+                }
+            }
+            Instr::TextReplace { dest, text, old, new, span } => {
+                let t = self.read(text, locals);
+                let o = self.read(old, locals);
+                let n = self.read(new, locals);
+                match (t, o, n) {
+                    (Value::Text(t), Value::Text(o), Value::Text(n)) => {
+                        locals[dest.0] = Value::Text(t.replace(o.as_str(), n.as_str()));
+                        self.note_alloc(AllocKind::Text);
+                        Step::Continue
+                    }
+                    (t, o, n) => Step::Exit(Exit::Trap(Trap {
+                        message: format!(
+                            "`replace` needs three texts, but got {}, {}, and {}.",
+                            t.format(),
+                            o.format(),
+                            n.format()
                         ),
                         span: *span,
                     })),
@@ -1537,7 +1649,6 @@ impl Interp {
                 if matches!(v, Value::Boolean(true)) {
                     return Step::Continue;
                 }
-                // G-4: render the comparison, naming both sides.
                 let detail = match cmp {
                     Some((op, l, r)) => {
                         let lv = self.read(l, locals);
@@ -1551,7 +1662,6 @@ impl Interp {
                     }
                     None => "check failed".to_string(),
                 };
-                // A property failure names the sampled inputs that broke it.
                 let detail = if context.is_empty() {
                     detail
                 } else {
@@ -1566,9 +1676,9 @@ impl Interp {
                 Step::Exit(Exit::Trap(Trap { message: detail, span: *span }))
             }
 
-            // LOM probes: record and continue (dev only; release has none, the instrument pass strips them) M1 instructions (kinds/match, options, closures, combinators, files, JSON; 7.12/8.5/11/19.1)
+            // M1: kinds/match, options, closures, combinators, files, JSON
             Instr::VariantTag { dest, value, .. } => {
-                // The scrutinee's variant name: a struct value named by the variant; the `nothing` sentinel is the option tag (8.5); any other value IS `something` (D-34's value-or-nothing).
+                // variant tag: variant/struct name, `nothing`, or `something` (7.12/D-34)
                 let v = self.read(value, locals);
                 let tag = match v {
                     Value::Struct { name, .. } => name,
@@ -1576,6 +1686,7 @@ impl Interp {
                     _ => "something".to_string(),
                 };
                 locals[dest.0] = Value::Text(tag);
+                self.note_alloc(AllocKind::Text);
                 Step::Continue
             }
             Instr::PairGet { dest, pair, second, span } => {
@@ -1600,6 +1711,7 @@ impl Interp {
                     caps.push(self.read(c, locals));
                 }
                 locals[dest.0] = Value::Closure { function: function.clone(), captures: caps };
+                self.note_alloc(AllocKind::Closure);
                 Step::Continue
             }
             Instr::CallClosure { dest, f, args, span } => {
@@ -1610,7 +1722,7 @@ impl Interp {
                 }
                 match fv {
                     Value::Closure { function, captures } => {
-                        // The uniform closure ABI: formals first, captures after, packed into one args list that is the synthetic function's single parameter.
+                        // closure ABI: args list [formals, captures]
                         let mut packed = vals;
                         packed.extend(captures);
                         let list = Value::List(packed);
@@ -1639,7 +1751,6 @@ impl Interp {
                     })),
                 }
             }
-            // 14.2: spawn queues the closure; the join (DrainTasks) runs it.
             Instr::SpawnTask { f, keep_going, span } => {
                 let fv = self.read(f, locals);
                 match fv {
@@ -1667,9 +1778,6 @@ impl Interp {
                     })),
                 }
             }
-            // 14.2: the join.
-            // Run every queued task to completion in spawn order, then re-raise the first failure that supervision did not consume (`keep going`).
-            // Deterministic: one order, shared by both backends.
             Instr::DrainTasks { .. } => match self.drain_tasks(functions) {
                 Ok(()) => Step::Continue,
                 Err(msg) => {
@@ -1677,7 +1785,7 @@ impl Interp {
                     route_fail(msg, pad)
                 }
             },
-            // 14.3: send queues a deep copy (values cross the boundary).
+            // send copies the value (14.3)
             Instr::SendChannel { value, channel, span } => {
                 let v = self.read(value, locals);
                 let c = self.read(channel, locals);
@@ -1695,14 +1803,12 @@ impl Interp {
                     })),
                 }
             }
-            // 14.3: receive dequeues; on empty, the join barrier runs first (waiting for the region's remaining tasks).
-            // If the channel is still empty, the receive fails with `receive from an empty channel`.
+            // receive dequeues; on empty, join the region and retry
             Instr::ReceiveChannel { dest, channel, span } => {
                 let c = self.read(channel, locals);
                 match c {
                     Value::Channel(q) => {
                         if q.borrow().is_empty() {
-                            // The empty-wait rule: join the region's remaining tasks, then look again.
                             match self.drain_tasks(functions) {
                                 Ok(()) => {}
                                 Err(msg) => {
@@ -1733,10 +1839,260 @@ impl Interp {
                     })),
                 }
             }
-            // 14.3: the channel construction.
             Instr::NewChannel { dest, .. } => {
                 locals[dest.0] = Value::Channel(Default::default());
+                self.note_alloc(AllocKind::Channel);
                 Step::Continue
+            }
+            // 18.3/9.8: raw memory and arenas
+            Instr::Alloc { dest, size, span } => {
+                let s = self.read(size, locals);
+                match s {
+                    Value::Number(n) => {
+                        if n < 0 {
+                            return Step::Exit(Exit::Trap(Trap {
+                                message: format!("raw allocation needs 0 or more bytes, got {n}."),
+                                span: *span,
+                            }));
+                        }
+                        if n > 256 * 1024 * 1024 {
+                            return Step::Exit(Exit::Trap(Trap {
+                                message: format!("raw allocation of {n} bytes is larger than the 256 MiB limit."),
+                                span: *span,
+                            }));
+                        }
+                        let id = self.memory.len();
+                        self.memory.push(MemoryBlock { bytes: vec![0; n as usize], alive: true });
+                        if let Some(frame) = self.arena_frames.last_mut() {
+                            frame.push(id);
+                        }
+                        locals[dest.0] = Value::RawPointer(id);
+                        Step::Continue
+                    }
+                    other => Step::Exit(Exit::Trap(Trap {
+                        message: format!("`allocate` needs a number of bytes, but got {}.", other.format()),
+                        span: *span,
+                    })),
+                }
+            }
+            Instr::Dealloc { ptr, span } => {
+                let p = self.read(ptr, locals);
+                match p {
+                    Value::RawPointer(id) => match self.memory.get_mut(id) {
+                        Some(b) if b.alive => {
+                            b.alive = false;
+                            b.bytes.clear();
+                            Step::Continue
+                        }
+                        Some(_) => Step::Exit(Exit::Trap(Trap {
+                            message: "`deallocate` was given a pointer that was already freed.".to_string(),
+                            span: *span,
+                        })),
+                        None => Step::Exit(Exit::Trap(Trap {
+                            message: "`deallocate` was given a pointer that is not a live raw allocation.".to_string(),
+                            span: *span,
+                        })),
+                    },
+                    other => Step::Exit(Exit::Trap(Trap {
+                        message: format!("`deallocate` needs a raw pointer, but got {}.", other.format()),
+                        span: *span,
+                    })),
+                }
+            }
+            Instr::StoreRaw { ptr, value, width, span } => {
+                let pv = self.read(ptr, locals);
+                let v = self.read(value, locals);
+                let (id, n) = match (pv, v) {
+                    (Value::RawPointer(id), Value::Number(n)) => (id, n),
+                    (Value::RawPointer(_), other) => {
+                        return Step::Exit(Exit::Trap(Trap {
+                            message: format!("a raw store needs a number, but got {}.", other.format()),
+                            span: *span,
+                        }));
+                    }
+                    (other, _) => {
+                        return Step::Exit(Exit::Trap(Trap {
+                            message: format!("`store … at` needs a raw pointer, but got {}.", other.format()),
+                            span: *span,
+                        }));
+                    }
+                };
+                let Some(block) = self.memory.get_mut(id).filter(|b| b.alive) else {
+                    return Step::Exit(Exit::Trap(Trap {
+                        message: "this store used a raw pointer whose allocation is no longer live (it was freed or its arena ended).".to_string(),
+                        span: *span,
+                    }));
+                };
+                match width {
+                    lagom_mir::RawWidth::Byte => {
+                        if !(0..=255).contains(&n) {
+                            return Step::Exit(Exit::Trap(Trap {
+                                message: format!("a byte store needs a value from 0 to 255, got {n}."),
+                                span: *span,
+                            }));
+                        }
+                        if block.bytes.is_empty() {
+                            return Step::Exit(Exit::Trap(Trap {
+                                message: "a raw store goes past the end of its allocation.".to_string(),
+                                span: *span,
+                            }));
+                        }
+                        block.bytes[0] = n as u8;
+                    }
+                    lagom_mir::RawWidth::Number => {
+                        if block.bytes.len() < 8 {
+                            return Step::Exit(Exit::Trap(Trap {
+                                message: "a raw store goes past the end of its allocation.".to_string(),
+                                span: *span,
+                            }));
+                        }
+                        block.bytes[..8].copy_from_slice(&n.to_le_bytes());
+                    }
+                }
+                Step::Continue
+            }
+            Instr::LoadByte { dest, ptr, span } => {
+                let p = self.read(ptr, locals);
+                match p {
+                    Value::RawPointer(id) => match self.memory.get(id) {
+                        Some(b) if b.alive && !b.bytes.is_empty() => {
+                            locals[dest.0] = Value::Number(b.bytes[0] as i64);
+                            Step::Continue
+                        }
+                        Some(b) if b.alive => Step::Exit(Exit::Trap(Trap {
+                            message: "`load byte` read past the end of a zero-length allocation.".to_string(),
+                            span: *span,
+                        })),
+                        _ => Step::Exit(Exit::Trap(Trap {
+                            message: "`load byte` used a raw pointer whose allocation is no longer live (it was freed or its arena ended).".to_string(),
+                            span: *span,
+                        })),
+                    },
+                    other => Step::Exit(Exit::Trap(Trap {
+                        message: format!("`load byte` needs a raw pointer, but got {}.", other.format()),
+                        span: *span,
+                    })),
+                }
+            }
+            Instr::ArenaEnter { .. } => {
+                self.arena_frames.push(Vec::new());
+                Step::Continue
+            }
+            Instr::ArenaExit { .. } => {
+                if let Some(blocks) = self.arena_frames.pop() {
+                    for id in blocks {
+                        if let Some(b) = self.memory.get_mut(id) {
+                            b.alive = false;
+                            b.bytes.clear();
+                        }
+                    }
+                }
+                Step::Continue
+            }
+            Instr::ArenaFreeAll { .. } => {
+                if let Some(frame) = self.arena_frames.last_mut() {
+                    let ids: Vec<usize> = frame.drain(..).collect();
+                    for id in ids {
+                        if let Some(b) = self.memory.get_mut(id) {
+                            b.alive = false;
+                            b.bytes.clear();
+                        }
+                    }
+                }
+                Step::Continue
+            }
+            Instr::AtomicNew { dest, boolean, .. } => {
+                locals[dest.0] = if *boolean {
+                    Value::AtomicBoolean(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)))
+                } else {
+                    Value::AtomicNumber(std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0)))
+                };
+                Step::Continue
+            }
+            Instr::AtomicLoad { dest, target, span } => {
+                match self.read(target, locals) {
+                    Value::AtomicNumber(a) => {
+                        locals[dest.0] = Value::Number(a.load(std::sync::atomic::Ordering::SeqCst));
+                        Step::Continue
+                    }
+                    Value::AtomicBoolean(b) => {
+                        locals[dest.0] = Value::Boolean(b.load(std::sync::atomic::Ordering::SeqCst));
+                        Step::Continue
+                    }
+                    other => Step::Exit(Exit::Trap(Trap {
+                        message: format!("`load` needs an atomic value, but got {}.", other.format()),
+                        span: *span,
+                    })),
+                }
+            }
+            Instr::AtomicStore { target, value, span } => {
+                let t = self.read(target, locals);
+                let v = self.read(value, locals);
+                match (t, v) {
+                    (Value::AtomicNumber(a), Value::Number(n)) => {
+                        a.store(n, std::sync::atomic::Ordering::SeqCst);
+                        Step::Continue
+                    }
+                    (Value::AtomicBoolean(a), Value::Boolean(b)) => {
+                        a.store(b, std::sync::atomic::Ordering::SeqCst);
+                        Step::Continue
+                    }
+                    (Value::AtomicNumber(_), other) => Step::Exit(Exit::Trap(Trap {
+                        message: format!("this atomic holds a number, but the stored value is {}.", other.format()),
+                        span: *span,
+                    })),
+                    (Value::AtomicBoolean(_), other) => Step::Exit(Exit::Trap(Trap {
+                        message: format!("this atomic holds a boolean, but the stored value is {}.", other.format()),
+                        span: *span,
+                    })),
+                    (other, _) => Step::Exit(Exit::Trap(Trap {
+                        message: format!("atomic `store` needs an atomic value, but got {}.", other.format()),
+                        span: *span,
+                    })),
+                }
+            }
+            Instr::AtomicUpdate { target, delta, span } => {
+                let t = self.read(target, locals);
+                let d = self.read(delta, locals);
+                match (t, d) {
+                    (Value::AtomicNumber(a), Value::Number(n)) => {
+                        a.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+                        Step::Continue
+                    }
+                    (Value::AtomicNumber(_), other) => Step::Exit(Exit::Trap(Trap {
+                        message: format!("`increase atomic` needs a number to add, but got {}.", other.format()),
+                        span: *span,
+                    })),
+                    (other, _) => Step::Exit(Exit::Trap(Trap {
+                        message: format!("`increase atomic` needs an atomic number, but got {}.", other.format()),
+                        span: *span,
+                    })),
+                }
+            }
+            Instr::AtomicCompareExchange { dest, target, expected, replacement, span } => {
+                let t = self.read(target, locals);
+                let e = self.read(expected, locals);
+                let r = self.read(replacement, locals);
+                match (t, e, r) {
+                    (Value::AtomicNumber(a), Value::Number(e), Value::Number(r)) => {
+                        let ok = a
+                            .compare_exchange(e, r, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
+                            .is_ok();
+                        locals[dest.0] = Value::Boolean(ok);
+                        Step::Continue
+                    }
+                    (Value::AtomicBoolean(a), Value::Boolean(e), Value::Boolean(r)) => {
+                        let ok = a
+                            .compare_exchange(e, r, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
+                            .is_ok();
+                        locals[dest.0] = Value::Boolean(ok);
+                        Step::Continue
+                    }
+                    _ => Step::Exit(Exit::Trap(Trap {
+                        message: "`compare and exchange` needs an atomic value with expected and replacement values of its own type.".to_string(),
+                        span: *span,
+                    })),
+                }
             }
             Instr::MapList { dest, list, f, span }
             | Instr::KeepList { dest, list, f, span } => {
@@ -1749,7 +2105,6 @@ impl Interp {
                         for item in items {
                             match self.call_closure_1(&fv, item.clone(), functions, pad) {
                                 Ok(v) => {
-                                    // `keep` filters on truthiness of the predicate's boolean (11.2).
                                     if is_map {
                                         out.push(v);
                                     } else if matches!(v, Value::Boolean(true)) {
@@ -1760,6 +2115,7 @@ impl Interp {
                             }
                         }
                         locals[dest.0] = Value::List(out);
+                        self.note_alloc(AllocKind::List);
                         Step::Continue
                     }
                     (Value::List(_), other) => Step::Exit(Exit::Trap(Trap {
@@ -1820,8 +2176,12 @@ impl Interp {
                                 span: *span,
                             }))
                         } else {
-                            let parts = t.split(sep.as_str()).map(|p| Value::Text(p.to_string())).collect();
+                            let parts: Vec<Value> =
+                                t.split(sep.as_str()).map(|p| Value::Text(p.to_string())).collect();
+                            let text_count = parts.len();
                             locals[dest.0] = Value::List(parts);
+                            self.note_alloc(AllocKind::List);
+                            self.note_allocs(AllocKind::Text, text_count);
                             Step::Continue
                         }
                     }
@@ -1838,6 +2198,7 @@ impl Interp {
                         let sorted = items.sort_by(|a, b| value_order(a, b));
                         let _ = sorted;
                         locals[dest.0] = Value::List(items);
+                        self.note_alloc(AllocKind::List);
                         Step::Continue
                     }
                     other => Step::Exit(Exit::Trap(Trap {
@@ -1849,9 +2210,12 @@ impl Interp {
             Instr::JsonParse { dest, text, span } => {
                 let t = self.read(text, locals);
                 match t {
-                    Value::Text(s) => match json_parse(s.trim()) {
-                        Ok(v) => {
+                    Value::Text(s) => match json_parse_with_counts(s.trim()) {
+                        Ok((v, counts)) => {
                             locals[dest.0] = v;
+                            for kind in AllocKind::ALL {
+                                self.note_allocs(kind, counts[kind.index()] as usize);
+                            }
                             Step::Continue
                         }
                         Err(msg) => {
@@ -1872,7 +2236,141 @@ impl Interp {
             Instr::JsonFormat { dest, value, .. } => {
                 let v = self.read(value, locals);
                 locals[dest.0] = Value::Text(json_format(&v));
+                self.note_alloc(AllocKind::Text);
                 Step::Continue
+            }
+            Instr::CsvParse { dest, text, span } => {
+                let t = self.read(text, locals);
+                match t {
+                    Value::Text(s) => match parse_csv_text(&s) {
+                        Ok(rows) => {
+                            let mut cell_count = 0usize;
+                            let mut out_rows = Vec::with_capacity(rows.len());
+                            for row in rows {
+                                let mut out_row = Vec::with_capacity(row.len());
+                                for cell in row {
+                                    out_row.push(Value::Text(cell));
+                                    cell_count += 1;
+                                }
+                                out_rows.push(Value::List(out_row));
+                            }
+                            let row_count = out_rows.len();
+                            locals[dest.0] = Value::List(out_rows);
+                            self.note_allocs(AllocKind::List, 1 + row_count);
+                            self.note_allocs(AllocKind::Text, cell_count);
+                            Step::Continue
+                        }
+                        Err(msg) => {
+                            let msg = format!("this text is not valid CSV: {msg}");
+                            self.record_fail(&msg);
+                            route_fail(msg, pad)
+                        }
+                    },
+                    other => Step::Exit(Exit::Trap(Trap {
+                        message: format!("`parse csv` needs text, but got {}.", other.format()),
+                        span: *span,
+                    })),
+                }
+            }
+            Instr::CsvFormat { dest, rows, span } => {
+                let v = self.read(rows, locals);
+                let Value::List(row_values) = v else {
+                    return Step::Exit(Exit::Trap(Trap {
+                        message: format!("`csv text from` needs a list of rows, but got {}.", v.format()),
+                        span: *span,
+                    }));
+                };
+                let mut rows_out: Vec<Vec<String>> = Vec::with_capacity(row_values.len());
+                for row in row_values {
+                    let Value::List(cells) = row else {
+                        return Step::Exit(Exit::Trap(Trap {
+                            message: format!("`csv text from` needs rows that are lists of text, but got {}.", row.format()),
+                            span: *span,
+                        }));
+                    };
+                    let mut cells_out = Vec::with_capacity(cells.len());
+                    for cell in cells {
+                        let Value::Text(s) = cell else {
+                            return Step::Exit(Exit::Trap(Trap {
+                                message: format!("`csv text from` needs text cells, but got {}.", cell.format()),
+                                span: *span,
+                            }));
+                        };
+                        cells_out.push(s);
+                    }
+                    rows_out.push(cells_out);
+                }
+                locals[dest.0] = Value::Text(format_csv_rows(&rows_out));
+                self.note_alloc(AllocKind::Text);
+                Step::Continue
+            }
+            Instr::EnvGet { dest, name, span } => {
+                let n = self.read(name, locals);
+                match n {
+                    Value::Text(name) => {
+                        locals[dest.0] = match environment_variable(&name) {
+                            Some(value) => {
+                                self.note_alloc(AllocKind::Text);
+                                Value::Text(value)
+                            }
+                            None => Value::Nothing,
+                        };
+                        Step::Continue
+                    }
+                    other => Step::Exit(Exit::Trap(Trap {
+                        message: format!("`environment variable` needs text, but got {}.", other.format()),
+                        span: *span,
+                    })),
+                }
+            }
+            Instr::EnvAll { dest, .. } => {
+                let pairs = environment_variables();
+                let text_count = pairs.len() * 2;
+                let entries = pairs
+                    .into_iter()
+                    .map(|(k, v)| (Value::Text(k), Value::Text(v)))
+                    .collect();
+                locals[dest.0] = Value::Map(entries);
+                self.note_alloc(AllocKind::Map);
+                self.note_allocs(AllocKind::Text, text_count);
+                Step::Continue
+            }
+            Instr::TimeNow { dest, monotonic, span } => {
+                #[cfg(target_family = "wasm")]
+                {
+                    let _ = dest;
+                    return Step::Exit(Exit::Trap(Trap {
+                        message: format!(
+                            "`{}` is not available in the browser build.",
+                            if *monotonic { "monotonic time" } else { "current time" }
+                        ),
+                        span: *span,
+                    }));
+                }
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    let _ = span;
+                    locals[dest.0] = Value::Number(if *monotonic {
+                        monotonic_time_millis()
+                    } else {
+                        current_time_millis()
+                    });
+                    Step::Continue
+                }
+            }
+            Instr::FormatUtc { dest, millis, span } => {
+                let m = self.read(millis, locals);
+                match m {
+                    Value::Number(ms) => {
+                        locals[dest.0] = Value::Text(format_utc_millis(ms));
+                        self.note_alloc(AllocKind::Text);
+                        Step::Continue
+                    }
+                    other => Step::Exit(Exit::Trap(Trap {
+                        message: format!("`utc time from` needs a number, but got {}.", other.format()),
+                        span: *span,
+                    })),
+                }
             }
             Instr::FileOp { dest, op, a, b, span } => {
                 match self.file_op(*op, *dest, a, b.as_ref(), locals, *span, pad) {
@@ -1885,7 +2383,7 @@ impl Interp {
                 }
             }
             Instr::NetOp { dest, op, a, b, span } => {
-                // Same routing as the file ops: a network failure is an error value (13.1/S-10); a misuse is a trap.
+                // failure is an error value; misuse traps (13.1/S-10)
                 match self.net_op(*op, *dest, a, b.as_ref(), locals, *span, pad) {
                     Ok(()) => Step::Continue,
                     Err(FileOutcome::Fail(msg)) => {
@@ -1935,8 +2433,7 @@ impl Interp {
         self.struct_fields.get(struct_name)?.iter().position(|f| f == field)
     }
 
-    /// Call a closure value with one argument (the combinators' element lambda).
-    /// A failing closure body propagates like any call (13.1).
+    /// Call a closure with one argument; failures propagate (13.1).
     fn call_closure_1(
         &mut self,
         f: &Value,
@@ -1958,7 +2455,7 @@ impl Interp {
             CallResult::Fail(msg) => {
                 self.record_fail(&msg);
                 match pad {
-                    // Inside an attempt the failure composes (13.1); in a combinator loop with no pad it exits the frame.
+                    // failure composes inside an attempt, otherwise exits the frame (13.1)
                     Some(_) => Ok(Value::Nothing),
                     None => Err(Exit::Fail(msg)),
                 }
@@ -1967,7 +2464,7 @@ impl Interp {
         }
     }
 
-    /// Call a closure value with two arguments (the (accumulator, element) step of `combine`; 11.2's fold shape).
+    /// Call a closure with two arguments (the combine step, 11.2).
     fn call_closure_2(
         &mut self,
         f: &Value,
@@ -1998,10 +2495,8 @@ impl Interp {
         }
     }
 
-    /// One network operation (M2's sockets/HTTP surface).
-    /// Handles are numbers; every op except `Port`/`Close` can fail (13.1), and the failure value is the message text (S-10).
-    /// Message texts mirror the runtime's `rt_net_op` exactly.
-    /// Differential parity is a test.
+    /// One network operation; handles are numbers, failures are message text (S-10).
+    /// Mirrors the runtime's `rt_net_op`.
     #[allow(clippy::too_many_arguments)]
     fn net_op(
         &mut self,
@@ -2017,8 +2512,6 @@ impl Interp {
         let a_v = self.read(a, locals);
         match op {
             NetOp::Listen => {
-                // `open listener at <port>`: bind.
-                // The bound port rides the registry handle (`port of` reads it back).
                 let port = self.number_arg(&a_v, "open listener", "the port", span)? as u16;
                 match std::net::TcpListener::bind(("0.0.0.0", port)) {
                     Ok(l) => {
@@ -2042,7 +2535,6 @@ impl Interp {
                 }
             }
             NetOp::Port => {
-                // `port of <listener>`: the port actually bound.
                 let h = self.number_arg(&a_v, "port of", "the listener", span)?;
                 match self.net.listeners.get(&h) {
                     Some((_, bound)) => {
@@ -2056,7 +2548,6 @@ impl Interp {
                 }
             }
             NetOp::Accept => {
-                // `expect connection from <listener>`: block until a client arrives; the connection gets the next handle.
                 let h = self.number_arg(&a_v, "expect connection from", "the listener", span)?;
                 let listener = match self.net.listeners.get(&h) {
                     Some(l) => l.0.try_clone(),
@@ -2082,8 +2573,7 @@ impl Interp {
                 }
             }
             NetOp::Connect => {
-                // `open connection at <port> to <host>`: connect out.
-                // The `at` slot is the port (a `to`-first flowing call does not parse; see the sema dispatch note).
+                // connect: `at` is the port (`to`-first does not parse)
                 let port = self.number_arg(&a_v, "open connection", "the port", span)? as u16;
                 let bv = b.map(|x| self.read(x, locals)).unwrap_or(Value::Nothing);
                 let host = match &bv {
@@ -2119,7 +2609,6 @@ impl Interp {
                 }
             }
             NetOp::Put => {
-                // `put <text> at <connection>`: write all the bytes; the result is the byte count.
                 let text = match &a_v {
                     Value::Text(t) => t.clone(),
                     other => {
@@ -2155,8 +2644,6 @@ impl Interp {
                 }
             }
             NetOp::Take => {
-                // `take from <connection>`: one blocking read chunk (≤ 64 KiB), as text.
-                // An empty read means the connection closed.
                 let h = self.number_arg(&a_v, "take from", "the connection", span)?;
                 let stream = match self.net.conns.get_mut(&h) {
                     Some(s) => s.try_clone(),
@@ -2173,14 +2660,13 @@ impl Interp {
                     Ok((_, n)) => {
                         locals[dest.0] =
                             Value::Text(String::from_utf8_lossy(&buf[..n]).to_string());
+                        self.note_alloc(AllocKind::Text);
                         Ok(())
                     }
                     Err(_) => Err(FileOutcome::Fail("the connection closed.".to_string())),
                 }
             }
             NetOp::Close => {
-                // `close <listener or connection>`: stop the endpoint.
-                // Idempotent: closing twice (or a stale handle) does nothing.
                 let h = self.number_arg(&a_v, "close", "the listener or connection", span)?;
                 if self.net.listeners.remove(&h).is_none() {
                     self.net.conns.remove(&h);
@@ -2191,8 +2677,7 @@ impl Interp {
         }
     }
 
-    /// A handle argument: the number the net registry keys on.
-    /// A non-number is a type misuse: a trap, not an error value.
+    /// Handle argument; a non-number traps.
     fn number_arg(&self, v: &Value, op: &str, what: &str, span: Span) -> Result<u64, FileOutcome> {
         match v {
             Value::Number(n) if *n >= 0 => Ok(*n as u64),
@@ -2203,8 +2688,7 @@ impl Interp {
         }
     }
 
-    /// One file operation (§19.1).
-    /// Paths resolve inside `Host::workdir`; every operation except `exists` can fail (§13.1), and the failure value is the message text (S-10).
+    /// One file op (19.1); paths resolve under `Host::workdir`, failures are text (S-10).
     #[allow(clippy::too_many_arguments)]
     fn file_op(
         &mut self,
@@ -2223,8 +2707,7 @@ impl Interp {
                 span,
             }));
         };
-        // `write file <content> at <path>` carries the content first (the call's first argument); every other op's first argument is the path.
-        // Resolve the path per-op so both spellings hit the same workdir rule.
+        // write file puts content first; other ops put the path first
         let write_content = if matches!(op, FileOp::Write | FileOp::Append) {
             let content_v = self.read(a, locals);
             let Value::Text(content_s) = content_v else {
@@ -2279,6 +2762,7 @@ impl Interp {
             FileOp::Read => match std::fs::read_to_string(&full) {
                 Ok(s) => {
                     locals[dest.0] = Value::Text(s);
+                    self.note_alloc(AllocKind::Text);
                     Ok(())
                 }
                 Err(e) => Err(FileOutcome::Fail(format!(
@@ -2288,7 +2772,6 @@ impl Interp {
                 ))),
             },
             FileOp::Write | FileOp::Append => {
-                // The content/path pair was extracted up front (the call's first argument is the content; `at` carries the path).
                 let Some((text, path_s)) = write_content else {
                     return Err(FileOutcome::Trap(Trap {
                         message: "internal: a write needs content".to_string(),
@@ -2306,8 +2789,7 @@ impl Interp {
                         .and_then(|mut f| f.write_all(text.as_bytes()))
                 }
                 .or_else(|e| {
-                    // A write into a not-yet-existing folder creates the folder (the files module's teaching rule; the file-organizer project's shape).
-                    // Identical in both backends.
+                    // write creates missing parent folders (both backends)
                     if e.kind() == std::io::ErrorKind::NotFound {
                         if let Some(parent) = std::path::Path::new(&full).parent() {
                             if std::fs::create_dir_all(parent).is_ok() {
@@ -2344,8 +2826,6 @@ impl Interp {
                     Ok(())
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    // Deleting an absent file already did the job.
-                    // Deleting is idempotent for the student.
                     locals[dest.0] = Value::Boolean(true);
                     Ok(())
                 }
@@ -2358,15 +2838,14 @@ impl Interp {
         }
     }
 
-    /// A user call: push a frame by recursion (M0 is sequential, so 13.1's model makes direct recursion exact, and each frame's locals are fresh, which is what recursion needs).
+    /// Call a user function: push a frame by recursion.
     fn call_user(
         &mut self,
         callee: &str,
         args: Vec<Value>,
         functions: &HashMap<&str, &MirFunction>,
     ) -> CallResult {
-        // 12.3/10.6 vtable dispatch: `iface <I> <m>` resolves through the receiver's runtime class (arg 0) to the implementing callee (own method, inherited, or copied default), the same resolution sema's table encodes.
-        // A missing receiver or row is an internal error: the checker proved the call real before emitting it.
+        // vtable dispatch: resolve `iface <I> <m>` through receiver class (12.3/10.6)
         let callee: &str = match callee.strip_prefix("iface ") {
             Some(rest) => {
                 let (iname, m) = rest.split_once(' ').unwrap_or((rest, ""));
@@ -2432,7 +2911,7 @@ impl Interp {
 
 enum Step {
     Continue,
-    /// Jump to a block; the `Some(message)` form carries an instruction-level failure's error to the pad's local (written on landing).
+    /// Jump to a block; `Some(message)` lands through the failure pad first.
     Jump(BlockId, Option<String>),
     Exit(Exit),
 }
@@ -2449,8 +2928,7 @@ enum ConvertOutcome {
     Fail(String),
 }
 
-/// A file operation's outcome (§19.1): ok, a failure (catchable), or a trap.
-/// A misuse (wrong types) is a crash, not an error value.
+/// File-op result: ok, failure, or trap (misuse is a crash, not an error).
 enum FileOutcome {
     Fail(String),
     Trap(Trap),
@@ -2463,11 +2941,9 @@ fn route_fail(msg: String, pad: Option<BlockId>) -> Step {
     }
 }
 
-/// An out-of-range index is a runtime error.
-/// Inside an attempt it composes with the error model (it is a failure, per 13.1), and outside an attempt it is a crash.
+/// Out-of-range index: a failure inside an attempt, a crash outside (13.1).
 fn route_index_error(t: Trap, pad: Option<BlockId>) -> Step {
     match pad {
-        // Inside an attempt, an out-of-range index is a failure (13.1): it flows to the pad exactly like `fail with`.
         Some(p) => Step::Jump(p, Some(t.message)),
         None => Step::Exit(Exit::Trap(t)),
     }
@@ -2490,7 +2966,7 @@ fn index_of(len: usize, n: i64, span: Span) -> Result<usize, Trap> {
     Ok(n)
 }
 
-/// The binop table (S-1/S-3, D-10): `Div` promotes; `DivEvenly` floors (Python pair semantics); i64 arithmetic is checked (traps, 13.1).
+/// Binary op (S-1/S-3, D-10); checked integer arithmetic traps (13.1).
 fn binop(op: BinOp, l: Value, r: Value, span: Span) -> Result<Value, Exit> {
     use BinOp::*;
     match (op, l, r) {
@@ -2516,8 +2992,7 @@ fn binop(op: BinOp, l: Value, r: Value, span: Span) -> Result<Value, Exit> {
         (Mul, Value::Decimal(a), Value::Decimal(b)) => Ok(Value::Decimal(a * b)),
         (Mul, Value::Number(a), Value::Decimal(b)) => Ok(Value::Decimal(a as f64 * b)),
         (Mul, Value::Decimal(a), Value::Number(b)) => Ok(Value::Decimal(a * b as f64)),
-        // `divided by` always promotes (D-10).
-        // Decimal division by zero follows IEEE infinity; the integer rule is the teachable trap.
+        // `divided by` promotes; decimal /0 follows IEEE (D-10)
         (Div, Value::Number(a), Value::Number(b)) => {
             if b == 0 {
                 Err(Exit::Trap(Trap { message: "cannot divide by zero.".to_string(), span }))
@@ -2528,7 +3003,7 @@ fn binop(op: BinOp, l: Value, r: Value, span: Span) -> Result<Value, Exit> {
         (Div, Value::Decimal(a), Value::Decimal(b)) => Ok(Value::Decimal(a / b)),
         (Div, Value::Number(a), Value::Decimal(b)) => Ok(Value::Decimal(a as f64 / b)),
         (Div, Value::Decimal(a), Value::Number(b)) => Ok(Value::Decimal(a / b as f64)),
-        // `divided evenly by` floors (Python `//`): div_euclid floors toward negative infinity; `remainder of` pairs with rem_euclid.
+        // floor division (Python //), paired with rem_euclid
         (DivEvenly, Value::Number(a), Value::Number(b)) => {
             if b == 0 {
                 Err(Exit::Trap(Trap {
@@ -2551,7 +3026,6 @@ fn binop(op: BinOp, l: Value, r: Value, span: Span) -> Result<Value, Exit> {
                     span,
                 }))
             } else {
-                // Python semantics: the remainder takes the divisor's sign.
                 Ok(Value::Number(a.rem_euclid(b.abs()) * b.signum()))
             }
         }
@@ -2560,7 +3034,6 @@ fn binop(op: BinOp, l: Value, r: Value, span: Span) -> Result<Value, Exit> {
         (Rem, Value::Decimal(a), Value::Number(b)) => Ok(Value::Decimal(a % b as f64)),
         (And, Value::Boolean(a), Value::Boolean(b)) => Ok(Value::Boolean(a && b)),
         (Or, Value::Boolean(a), Value::Boolean(b)) => Ok(Value::Boolean(a || b)),
-        // G-27: max/min of two numbers (§7.8's `bigger of a and b`).
         (Max, Value::Number(a), Value::Number(b)) => Ok(Value::Number(a.max(b))),
         (Max, Value::Decimal(a), Value::Decimal(b)) => Ok(Value::Decimal(a.max(b))),
         (Max, Value::Number(a), Value::Decimal(b)) => {
@@ -2582,6 +3055,8 @@ fn binop(op: BinOp, l: Value, r: Value, span: Span) -> Result<Value, Exit> {
             if a <= d { Ok(Value::Decimal(a)) } else { Ok(Value::Decimal(d)) }
         }
         (Contains, l, r) => binop_contains(l, r, span),
+        (StartsWith, l, r) => binop_text_query("starts with", l, r, span, |h, n| h.starts_with(n)),
+        (EndsWith, l, r) => binop_text_query("ends with", l, r, span, |h, n| h.ends_with(n)),
         (op, l, r) => compare(op, l, r, span).map(Value::Boolean),
     }
 }
@@ -2593,7 +3068,27 @@ fn overflow(span: Span) -> Trap {
     }
 }
 
-// M1: text containment, ordering, JSON (docs/07's student set, §19.1)
+// M1: text containment, ordering, JSON
+
+fn binop_text_query(
+    name: &str,
+    l: Value,
+    r: Value,
+    span: Span,
+    test: fn(&str, &str) -> bool,
+) -> Result<Value, Exit> {
+    match (l, r) {
+        (Value::Text(h), Value::Text(n)) => Ok(Value::Boolean(test(h.as_str(), n.as_str()))),
+        (l, r) => Err(Exit::Trap(Trap {
+            message: format!(
+                "`{name}` needs two texts, but got {} and {}.",
+                l.format(),
+                r.format()
+            ),
+            span,
+        })),
+    }
+}
 
 fn binop_contains(l: Value, r: Value, span: Span) -> Result<Value, Exit> {
     match (l, r) {
@@ -2609,8 +3104,7 @@ fn binop_contains(l: Value, r: Value, span: Span) -> Result<Value, Exit> {
     }
 }
 
-/// A total order over list elements for `sort`: numbers (and decimals) numerically, text code-point order, booleans false-first.
-/// Mixed kinds sort by a stable tag order rather than crashing, so a teaching sort stays total.
+/// Sort order: numbers/decimals numerically, text by code point, bools false-first, mixed kinds by tag.
 fn value_order(a: &Value, b: &Value) -> std::cmp::Ordering {
     fn rank(v: &Value) -> u8 {
         match v {
@@ -2631,16 +3125,23 @@ fn value_order(a: &Value, b: &Value) -> std::cmp::Ordering {
     }
 }
 
-/// Parse JSON text into the M1 value surface (§19.1): objects become maps (text keys), arrays lists, strings/numbers/booleans/null their Lagom values (`null` is `nothing`, 8.5's sentinel).
+/// Parse JSON: objects -> maps, arrays -> lists, null -> nothing (§19.1).
+#[cfg(test)]
 fn json_parse(s: &str) -> Result<Value, String> {
+    json_parse_with_counts(s).map(|(v, _)| v)
+}
+
+/// Parse JSON and report each heap value it constructs, for the allocation profiler.
+fn json_parse_with_counts(s: &str) -> Result<(Value, [u64; AllocKind::COUNT]), String> {
     let bytes: Vec<char> = s.chars().collect();
     let mut pos = 0usize;
-    let v = json_value(&bytes, &mut pos)?;
+    let mut counts = [0u64; AllocKind::COUNT];
+    let v = json_value(&bytes, &mut pos, &mut counts)?;
     json_skip_ws(&bytes, &mut pos);
     if pos != bytes.len() {
         return Err(format!("unexpected text after the value at character {pos}"));
     }
-    Ok(v)
+    Ok((v, counts))
 }
 
 fn json_skip_ws(b: &[char], pos: &mut usize) {
@@ -2649,7 +3150,7 @@ fn json_skip_ws(b: &[char], pos: &mut usize) {
     }
 }
 
-fn json_value(b: &[char], pos: &mut usize) -> Result<Value, String> {
+fn json_value(b: &[char], pos: &mut usize, counts: &mut [u64; AllocKind::COUNT]) -> Result<Value, String> {
     json_skip_ws(b, pos);
     match b.get(*pos) {
         Some('{') => {
@@ -2658,23 +3159,26 @@ fn json_value(b: &[char], pos: &mut usize) -> Result<Value, String> {
             json_skip_ws(b, pos);
             if b.get(*pos) == Some(&'}') {
                 *pos += 1;
+                counts[AllocKind::Map.index()] += 1;
                 return Ok(Value::Map(entries));
             }
             loop {
                 json_skip_ws(b, pos);
                 let key = json_string(b, pos)?;
+                counts[AllocKind::Text.index()] += 1;
                 json_skip_ws(b, pos);
                 if b.get(*pos) != Some(&':') {
                     return Err(format!("expected ':' in the object at character {pos}"));
                 }
                 *pos += 1;
-                let val = json_value(b, pos)?;
+                let val = json_value(b, pos, counts)?;
                 entries.push((Value::Text(key), val));
                 json_skip_ws(b, pos);
                 match b.get(*pos) {
                     Some(',') => *pos += 1,
                     Some('}') => {
                         *pos += 1;
+                        counts[AllocKind::Map.index()] += 1;
                         return Ok(Value::Map(entries));
                     }
                     _ => return Err(format!("expected ',' or '}}' at character {pos}")),
@@ -2687,23 +3191,29 @@ fn json_value(b: &[char], pos: &mut usize) -> Result<Value, String> {
             json_skip_ws(b, pos);
             if b.get(*pos) == Some(&']') {
                 *pos += 1;
+                counts[AllocKind::List.index()] += 1;
                 return Ok(Value::List(items));
             }
             loop {
-                let v = json_value(b, pos)?;
+                let v = json_value(b, pos, counts)?;
                 items.push(v);
                 json_skip_ws(b, pos);
                 match b.get(*pos) {
                     Some(',') => *pos += 1,
                     Some(']') => {
                         *pos += 1;
+                        counts[AllocKind::List.index()] += 1;
                         return Ok(Value::List(items));
                     }
                     _ => return Err(format!("expected ',' or ']' at character {pos}")),
                 }
             }
         }
-        Some('"') => Ok(Value::Text(json_string(b, pos)?)),
+        Some('"') => {
+            let s = json_string(b, pos)?;
+            counts[AllocKind::Text.index()] += 1;
+            Ok(Value::Text(s))
+        }
         Some('t') => {
             json_expect(b, pos, "true")?;
             Ok(Value::Boolean(true))
@@ -2809,8 +3319,7 @@ fn json_string(b: &[char], pos: &mut usize) -> Result<String, String> {
     Err("the string never closed".to_string())
 }
 
-/// Format a value as JSON (§19.1): maps are objects, lists arrays, and the student scalars map directly.
-/// Structs format as objects of their fields (field names are known to the program, not to this printer, so the simple positional form stays for them).
+/// Format a value as JSON: maps are objects, lists arrays, structs objects of their fields.
 fn json_format(v: &Value) -> String {
     match v {
         Value::Number(n) => n.to_string(),
@@ -2839,11 +3348,11 @@ fn json_format(v: &Value) -> String {
         }
         Value::Object { .. } => "null".to_string(),
         Value::Closure { .. } => "null".to_string(),
-        // 14.3: a channel JSON-formats as the messages still queued.
         Value::Channel(q) => {
             let inner: Vec<String> = q.borrow().iter().map(json_format).collect();
             format!("[{}]", inner.join(", "))
         }
+        Value::RawPointer(_) | Value::AtomicNumber(_) | Value::AtomicBoolean(_) => "null".to_string(),
     }
 }
 
@@ -2865,7 +3374,7 @@ fn json_string_lit(s: &str) -> String {
     out
 }
 
-/// Comparisons: numbers/decimals mix and promote; text and booleans compare exactly; anything else falls to structural equality for Equal/NotEqual (D-30) and traps for the ordered comparisons.
+/// Comparison (D-30): ordered ops need numbers, text, or booleans; equality is structural.
 fn compare(op: BinOp, l: Value, r: Value, span: Span) -> Result<bool, Exit> {
     let ord = match (&l, &r) {
         (Value::Number(a), Value::Number(b)) => Some(a.cmp(b)),
@@ -2901,7 +3410,7 @@ fn compare(op: BinOp, l: Value, r: Value, span: Span) -> Result<bool, Exit> {
     }
 }
 
-/// Structural equality (D-30): same type, same contents; `Nothing` equals `Nothing`; numbers and decimals compare numerically.
+/// Structural equality (D-30); numbers and decimals compare numerically.
 fn values_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => x == y,
@@ -2925,11 +3434,12 @@ fn values_equal(a: &Value, b: &Value) -> bool {
         (Value::Struct { name: n1, fields: f1 }, Value::Struct { name: n2, fields: f2 }) => {
             n1 == n2 && f1.len() == f2.len() && f1.iter().zip(f2).all(|(x, y)| values_equal(x, y))
         }
-        // R-6: class equality is IDENTITY.
-        // Two distinct objects with equal fields are never `equal to`.
-        // Comparison is pointer equality of the shared field storage.
+        // R-6: class equality is identity (pointer equality of the shared fields)
         (Value::Object { fields: a, .. }, Value::Object { fields: b, .. }) => std::rc::Rc::ptr_eq(a, b),
         (Value::Closure { function: f1, .. }, Value::Closure { function: f2, .. }) => f1 == f2,
+        (Value::RawPointer(a), Value::RawPointer(b)) => a == b,
+        (Value::AtomicNumber(a), Value::AtomicNumber(b)) => std::sync::Arc::ptr_eq(a, b),
+        (Value::AtomicBoolean(a), Value::AtomicBoolean(b)) => std::sync::Arc::ptr_eq(a, b),
         _ => false,
     }
 }
@@ -2951,12 +3461,14 @@ fn cmp_text(op: BinOp) -> &'static str {
         BinOp::AtLeast => "is at least",
         BinOp::AtMost => "is at most",
         BinOp::Contains => "contains",
+        BinOp::StartsWith => "starts with",
+        BinOp::EndsWith => "ends with",
         BinOp::Max => "bigger of",
         BinOp::Min => "smaller of",
     }
 }
 
-/// The conversions (D-39/S-7): `number from` and `decimal from` can fail; `text from` formats with S-9's one-place rules.
+/// Conversions (D-39/S-7): number/decimal can fail; text uses S-9.
 fn convert(conv: Conv, v: Value) -> ConvertOutcome {
     match conv {
         Conv::ToNumber => match v {
@@ -2984,7 +3496,7 @@ fn convert(conv: Conv, v: Value) -> ConvertOutcome {
     }
 }
 
-// Small helpers
+// helpers
 
 trait PopFrontLine {
     fn pop_front_line(&mut self) -> Option<String>;
@@ -3000,7 +3512,7 @@ impl PopFrontLine for Vec<String> {
     }
 }
 
-// Tests: M0-faithful execution of the whole MIR instruction set, driven end-to-end from Lagom source through the frozen pipeline (parse → check → HIR → MIR), so every behavior is pinned exactly as a student writes it.
+// end-to-end tests over the frozen pipeline
 
 #[cfg(test)]
 mod tests {
@@ -3009,7 +3521,6 @@ mod tests {
     use lagom_parser::parse;
     use lagom_sema::check;
 
-    /// Source → MIR through the whole frozen pipeline.
     fn build(src: &str) -> MirProgram {
         let (ast, pdiags) = parse(src);
         assert!(pdiags.is_empty(), "parse errors in test source: {pdiags:?}");
@@ -3029,7 +3540,6 @@ mod tests {
         m
     }
 
-    /// A dev interpreter with the given stdin preloaded, run to completion.
     fn run_dev(src: &str, stdin: &[&str]) -> (Host, RunOutcome) {
         let mut prog = build(src);
         let mut it = Interp::dev(&mut prog);
@@ -3045,14 +3555,12 @@ mod tests {
         assert_eq!(host.stdout, want);
     }
 
-    // hello world, end to end
 
     #[test]
     fn hello_world() {
         expect_says("say \"Hello, world!\"", &[], &["Hello, world!"]);
     }
 
-    // arithmetic, comparison, boolean operators (S-1)
 
     #[test]
     fn arithmetic_and_precedence() {
@@ -3085,7 +3593,7 @@ mod tests {
 
     #[test]
     fn comparisons_and_booleans() {
-        // R-4: call arguments bind at the additive level, so comparisons and boolean operators inside `say` need parentheses.
+        // R-4: call args bind at additive level, so nested calls need parens
         expect_says("say (3 is greater than 2)", &[], &["true"]);
         expect_says("say (3 is at least 3)", &[], &["true"]);
         expect_says("say (\"ab\" is equal to \"ab\")", &[], &["true"]);
@@ -3096,7 +3604,6 @@ mod tests {
         expect_says("say (2 is equal to 2.0)", &[], &["true"]);
     }
 
-    // say/ask, text, interpolation (7.1, 7.7, S-9)
 
     #[test]
     fn ask_reads_preloaded_lines_in_order() {
@@ -3135,7 +3642,6 @@ mod tests {
         expect_says("say text from 12", &[], &["12"]);
     }
 
-    // bindings and mutability (7.2, 8.1)
 
     #[test]
     fn immutable_then_mutable_bindings() {
@@ -3156,7 +3662,6 @@ mod tests {
         );
     }
 
-    // control flow: if and all three loop forms (7.4, 7.5)
 
     #[test]
     fn if_else_and_else_if() {
@@ -3209,7 +3714,6 @@ mod tests {
         );
     }
 
-    // lists, maps, pairs, structs (7.6, S-13)
 
     #[test]
     fn list_index_reads_and_writes() {
@@ -3242,7 +3746,6 @@ mod tests {
             &["12"],
         );
         expect_says(
-            // S-13: `first of` is the list accessor at M0; a pair prints itself (S-9).
             "make pt equal to a pair of 3 and 4\nsay pt",
             &[],
             &["(3, 4)"],
@@ -3254,7 +3757,6 @@ mod tests {
         );
     }
 
-    // functions: calls, recursion, returns (7.8)
 
     #[test]
     fn function_calls_and_recursion() {
@@ -3269,14 +3771,12 @@ mod tests {
             &["120"],
         );
         expect_says(
-            // R-4: call arguments bind at the additive level, so two chained calls in one `gives back` need parentheses (the frozen rule).
             "function fib\n    takes number called n\n    if n is less than 2\n        gives back n\n    gives back (fib of n minus 1) plus (fib of n minus 2)\nsay fib of 10",
             &[],
             &["55"],
         );
     }
 
-    // the error model: can fail / attempt / fail with (13.1, S-10)
 
     #[test]
     fn fail_with_flows_to_the_innermost_pad() {
@@ -3328,7 +3828,6 @@ mod tests {
         }
     }
 
-    // random (S-7): deterministic under a fixed seed
 
     #[test]
     fn random_is_deterministic_and_in_range() {
@@ -3360,7 +3859,6 @@ mod tests {
         assert_ne!(it1.host.stdout, it2.host.stdout, "different seeds, different rolls");
     }
 
-    // dev vs release: the observability contract (§26.5)
 
     #[test]
     fn release_builds_record_nothing_and_stay_silent_on_success() {
@@ -3381,7 +3879,6 @@ mod tests {
 
     #[test]
     fn passing_dev_builds_explain_nothing_extra() {
-        // doc 09: the payoff is on failure; a passing run leaves the report out of the output.
         let (host, outcome) = run_dev("say \"fine\"", &[]);
         assert_eq!(outcome, RunOutcome::Completed);
         assert!(
@@ -3390,11 +3887,8 @@ mod tests {
         );
     }
 
-    // the LOM acceptance test (doc 13: seed a failure, the report names the failing value's origin)
 
-    /// Builds a program whose script body ends in an unhandled failure.
-    /// It has the same MIR shape a seeded can-fail call produces at the end of the script, without needing M1 machinery to make one statically.
-    /// The script's own bindings still execute, so the report has provenance.
+    /// Program whose script body ends in an unhandled failure, with provenance.
     fn seeded_main(src: &str) -> MirProgram {
         use lagom_mir::{Block, Local, LocalId, Operand, Term};
         let mut prog = build(src);
@@ -3406,7 +3900,6 @@ mod tests {
                 _ => None,
             })
             .expect("script body");
-        // The failure machinery: a local carrying the message and a terminal block that fails with it.
         let msg = LocalId(main.locals.len());
         main.locals.push(Local {
             name: "msg".to_string(),
@@ -3430,7 +3923,6 @@ mod tests {
             },
             pad_on_fail: None,
         });
-        // Redirect the script's natural end (the implicit `Return`) into the failure block.
         let n_blocks = main.blocks.len();
         for b in main.blocks.iter_mut().take(n_blocks - 1) {
             if matches!(b.term, Term::Return { value: Operand::Nothing }) {
@@ -3471,7 +3963,6 @@ mod tests {
     }
 }
 
-// Additional behavior tests: every operator, branch, builtin, and error path the interpreter executes.
 #[cfg(test)]
 mod extra_tests {
     use super::*;
@@ -3481,7 +3972,6 @@ mod extra_tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    /// Source -> MIR through the whole pipeline, asserting the front end is clean.
     fn build(src: &str) -> MirProgram {
         let (ast, pdiags) = parse(src);
         assert!(pdiags.is_empty(), "parse errors in test source:\n{src}\n{pdiags:?}");
@@ -3535,7 +4025,6 @@ mod extra_tests {
         }
     }
 
-    // ----- Boolean operators and comparisons -----
 
     #[test]
     fn or_truth_table_produces_all_four_rows() {
@@ -3661,7 +4150,6 @@ say (alpha is not equal to gamma)
         expect_says(src, &[], &["true", "false", "true"]);
     }
 
-    // ----- Arithmetic, conversions, text -----
 
     #[test]
     fn arithmetic_precedence_associativity_and_modulo() {
@@ -3927,7 +4415,6 @@ say join none
         expect_says(src, &[], &["[abc]", "4", "[, a, , ]", "0", ""]);
     }
 
-    // ----- Lists, maps, pairs, structs, kinds -----
 
     #[test]
     fn list_read_write_size_and_value_semantics() {
@@ -4189,7 +4676,6 @@ say flag false
         expect_says(src, &[], &["yes", "no"]);
     }
 
-    // ----- Control flow -----
 
     #[test]
     fn if_else_if_and_condition_boundaries() {
@@ -4272,7 +4758,6 @@ say k
         expect_says(src, &[], &["done"]);
     }
 
-    // ----- Functions and failures -----
 
     #[test]
     fn functions_parameters_returns_and_recursion() {
@@ -4428,7 +4913,6 @@ otherwise
         expect_says("check that 2 plus 2 is equal to 4", &[], &[]);
     }
 
-    // ----- IO, randomness, math, ask hooks -----
 
     #[test]
     fn ask_reads_stdin_then_fails_at_end_of_input() {
@@ -4454,7 +4938,6 @@ otherwise
         let transcripts = Rc::new(RefCell::new(Vec::<Vec<String>>::new()));
         let p = prompts.clone();
         let t = transcripts.clone();
-        // The hook pops answers from the end, so stack the replies in reverse order.
         let answers = Rc::new(RefCell::new(vec!["30".to_string(), "Ada".to_string()]));
         let a = answers.clone();
         let mut host = Host::new(Vec::new());
@@ -4523,7 +5006,6 @@ say smaller of 2.5 and 3
         );
     }
 
-    // ----- Classes, interfaces, inheritance, ownership -----
 
     #[test]
     fn class_methods_fields_and_reference_aliasing() {
@@ -4652,7 +5134,6 @@ say first item empty
 
     #[test]
     fn class_deinit_runs_when_the_object_is_dropped() {
-        // A function-local object drops when its frame returns; the drain runs the finalizer at the next block boundary.
         let src = r#"
 class resource
     has name of type text
@@ -4671,6 +5152,20 @@ demo
 say "after"
 "#;
         expect_says(src, &[], &["using", "demo done", "closing inner", "after"]);
+    }
+
+    #[test]
+    fn entry_snapshot_does_not_hold_the_last_object_handle() {
+        let src = r#"
+class resource
+    has name of type text
+    before last reference disappears
+        say "closing {name of myself}"
+
+make held equal to a new resource with name "top"
+say "done"
+"#;
+        expect_says(src, &[], &["done", "closing top"]);
     }
 
     #[test]
@@ -4719,7 +5214,6 @@ within owning
         expect_says(src, &[], &["device"]);
     }
 
-    // ----- Tasks and channels -----
 
     #[test]
     fn tasks_join_in_spawn_order_and_implicit_end_join() {
@@ -4802,7 +5296,6 @@ say receive from messages
         expect_says(captured, &[], &["hello"]);
     }
 
-    // ----- Files and JSON -----
 
     #[test]
     fn file_operations_roundtrip_and_failures_in_workdir() {
@@ -4885,7 +5378,7 @@ otherwise
             ],
             "file outputs: {lines:?}"
         );
-        // The OS error text after the colon depends on the platform; the message frame is the contract.
+        // OS error text is platform-specific; only the message frame is asserted
         assert!(lines[8].starts_with("missing: could not open \"missing.txt\": "), "{}", lines[8]);
         assert!(lines[8].ends_with('.'), "{}", lines[8]);
         assert!(lines[9].starts_with("size: could not measure \"missing.txt\": "), "{}", lines[9]);
@@ -4943,7 +5436,6 @@ otherwise
         );
     }
 
-    // ----- Test runner, entry scope, profiling, debugger, LOM -----
 
     #[test]
     fn run_tests_reports_pass_fail_and_trap_with_reports() {
@@ -4973,7 +5465,6 @@ test "a trapping check"
         let msg = results[2].message.clone().expect("message");
         assert!(msg.contains("past the end"), "{msg}");
         assert!(results[2].report.as_ref().expect("dev report").contains("xs"));
-        // Release runs carry no LOM report, passing or failing.
         let mut release_prog = build(src);
         let mut release = Interp::release(&mut release_prog);
         let out = release.run_tests(&release_prog, src);
@@ -5068,7 +5559,6 @@ say apply three 1
         assert_eq!(double.runs, 3);
         assert_eq!(it.function_calls_dropped(), 0);
         assert_eq!(it.function_times_dropped(), 0);
-        // Profiling off records nothing.
         let mut off_prog = build(src);
         let mut off = Interp::dev(&mut off_prog);
         assert!(!off.is_profiled());
@@ -5115,7 +5605,6 @@ say apply three 1
         assert!(saw_score, "hook must see the score binding: {:?}", seen.borrow());
         assert!(seen.borrow().iter().all(|(f, _, _)| f == "main"), "frame name");
 
-        // Returning false from pause stops the run without an error.
         let stopped = Rc::new(RefCell::new(Vec::new()));
         let mut prog2 = build(src);
         let mut it2 = Interp::dev(&mut prog2);
@@ -5143,7 +5632,6 @@ say apply three 1
         assert!(!runs[0].failed, "first task succeeded");
         assert!(runs[1].failed, "second task failed even though keep going consumed it");
         assert_eq!(it.task_runs_dropped(), 0);
-        // Release has no ring and records no task runs.
         let mut release_prog = build(src);
         let mut release = Interp::release(&mut release_prog);
         assert_eq!(release.run(&release_prog, src), RunOutcome::Completed);
@@ -5151,7 +5639,6 @@ say apply three 1
         assert!(release.task_runs().is_empty());
     }
 
-    // ----- Direct Value/helper tests (catch branch-level mutations) -----
 
     #[test]
     fn value_format_covers_every_variant() {
@@ -5365,14 +5852,11 @@ say apply three 1
         assert!(!compare(BinOp::AtLeast, n(1), n(2), span).ok().expect("compare"));
         assert!(compare(BinOp::AtMost, n(2), n(2), span).ok().expect("compare"));
         assert!(!compare(BinOp::AtMost, n(3), n(2), span).ok().expect("compare"));
-        // Mixed number/decimal compares numerically.
         assert!(compare(BinOp::Equal, n(2), d(2.0), span).ok().expect("compare"));
         assert!(compare(BinOp::Less, n(2), d(2.5), span).ok().expect("compare"));
         assert!(compare(BinOp::Greater, d(2.5), n(2), span).ok().expect("compare"));
-        // Text and booleans compare in the ordered path.
         assert!(compare(BinOp::Less, Value::Text("a".into()), Value::Text("b".into()), span).ok().expect("compare"));
         assert!(compare(BinOp::Greater, Value::Boolean(true), Value::Boolean(false), span).ok().expect("compare"));
-        // Structural equality falls back to values_equal for non-ordered values.
         assert!(compare(
             BinOp::Equal,
             Value::List(vec![Value::Number(1)]),
@@ -5389,7 +5873,6 @@ say apply three 1
         )
         .ok()
         .expect("compare"));
-        // Ordered comparison of non-ordered values traps.
         let err = compare(BinOp::Greater, Value::List(vec![]), Value::List(vec![]), span).err().expect("compare error");
         match err {
             Exit::Trap(trap) => assert!(trap.message.contains("cannot be put in order"), "{}", trap.message),
@@ -5433,7 +5916,6 @@ say apply three 1
         assert_eq!(value_order(&d(f64::NAN), &d(1.0)), Ordering::Equal);
         assert_eq!(value_order(&t("a"), &t("b")), Ordering::Less);
         assert_eq!(value_order(&Value::Boolean(false), &Value::Boolean(true)), Ordering::Less);
-        // Mixed kinds rank boolean < number/decimal < text < others.
         assert_eq!(value_order(&Value::Boolean(true), &n(0)), Ordering::Less);
         assert_eq!(value_order(&n(999), &t("a")), Ordering::Less);
         assert_eq!(value_order(&t("z"), &Value::List(vec![])), Ordering::Less);
@@ -5501,7 +5983,7 @@ say apply three 1
         assert_eq!((a1, a2), (b1, b2), "same seed replays");
         assert_ne!(a1, a2, "the sequence advances");
         assert_ne!(a1, c.next_random(), "different seeds differ");
-        // with_seed forces the seed odd so a zero seed cannot freeze xorshift.
+        // with_seed forces odd seeds so 0 cannot freeze xorshift
         let mut zero = Host::with_seed(Vec::new(), 0);
         assert_ne!(zero.next_random(), 0);
         let mut seeded = Host::new(Vec::new());

@@ -1,19 +1,13 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! 17.2's C boundary, interpreted: resolve the declared library's symbol with `dlopen`/`dlsym` and call it with C's ABI.
-//! C calls return values (R-20.4).
-//! A missing library or symbol, an unsupported signature, or an interior NUL in a text argument is a Lagom failure at the call, not an implicit `can fail` capability.
-//!
-//! This slice covers the scalar and string bridge: `C number` (`long long`, i64), `C decimal` (`double`, f64), and `C string` (`const char *`, a NUL-terminated copy the call may read, or a returned pointer copied into Lagom text).
-//! Up to two arguments are supported; the shapes this build can marshal are listed in `call` and anything else is refused by name.
-//! Raw `C pointer` values and out-parameters are the next FFI slice.
+//! C boundary for the interpreter: dlopen/dlsym, then call with the C ABI.
+//! Scalars and C strings only, up to two arguments; missing symbols fail at the call.
 
-use std::ffi::{CStr, CString};
+use std::ffi::{c_char, c_void, CStr, CString};
 
 use lagom_mir::MirForeign;
 use lagom_sema::Type;
-use libc::{c_char, c_void};
 
 #[cfg(unix)]
 use libc::{dlopen, dlsym, RTLD_DEFAULT, RTLD_NOW};
@@ -24,8 +18,8 @@ extern "system" {
     fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
 }
 
-/// The spellings a declared library name can take on this platform.
-/// The declared name is the linker name (`libsqlite3`); `.dylib`/`.so` are the POSIX spellings, `.dll` the Windows one, so the same declaration loads the real library everywhere.
+/// Linker name -> platform file names (`libsqlite3` -> `.dylib`/`.so`/`.dll`).
+#[cfg(not(target_family = "wasm"))]
 fn library_names(library: &str) -> Vec<String> {
     let mut names = vec![library.to_string()];
     if cfg!(windows) {
@@ -65,14 +59,12 @@ fn symbol_in(handle: *mut c_void, sym: &CStr) -> *mut c_void {
     unsafe { GetProcAddress(handle, sym.as_ptr()) }
 }
 
-/// The process's own symbol table.
-/// This is the last lookup, where libc/libm live.
 #[cfg(unix)]
 fn symbol_in_process(sym: &CStr) -> *mut c_void {
     unsafe { dlsym(RTLD_DEFAULT, sym.as_ptr()) }
 }
 
-/// Windows has no `RTLD_DEFAULT`: the C runtime is a separate module, so a declaration `from the C library "libc"` resolves in the Universal CRT (`msvcrt.dll` on older installs) rather than the program image.
+/// Windows has no `RTLD_DEFAULT`; libc resolves in `ucrtbase.dll` / `msvcrt.dll`.
 #[cfg(windows)]
 fn symbol_in_process(sym: &CStr) -> *mut c_void {
     for name in ["ucrtbase.dll", "msvcrt.dll"] {
@@ -92,39 +84,44 @@ fn symbol_in_process(sym: &CStr) -> *mut c_void {
 
 use crate::Value;
 
-/// One marshalled C argument.
-/// `Str` borrows a `CString` kept alive by the caller's `keep` vector for the duration of the call.
+/// `Str` borrows a `CString` kept alive in the caller's `keep` vector.
 enum Arg {
     Int(i64),
     Dec(f64),
     Str(*const c_char),
 }
 
-/// Resolve `library`'s `symbol`.
-/// The declared name is the linker name (`libsqlite3`); the platform spellings and the process's own symbols are tried in that order, so libc/libm resolve through libSystem and a real shared library is loaded when it exists.
 fn resolve(library: &str, symbol: &str) -> Result<*mut c_void, String> {
-    let sym = CString::new(symbol).map_err(|_| "C symbol contains a NUL byte".to_string())?;
-    for name in library_names(library) {
-        let Ok(cname) = CString::new(name) else {
-            continue;
-        };
-        let handle = open_library(&cname);
-        if handle.is_null() {
-            continue;
-        }
-        let p = symbol_in(handle, &sym);
-        if !p.is_null() {
-            return Ok(p);
-        }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (library, symbol);
+        return Err("C libraries are not available in the browser build.".to_string());
     }
-    // libc/libm are part of the process's own symbol set (libSystem on macOS, the C runtime on Windows), so the process lookup is the final try.
-    let p = symbol_in_process(&sym);
-    if p.is_null() {
-        Err(format!(
-            "I could not find `{symbol}` in `{library}`. Check the C library's name and that it is installed."
-        ))
-    } else {
-        Ok(p)
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let sym = CString::new(symbol).map_err(|_| "C symbol contains a NUL byte".to_string())?;
+        for name in library_names(library) {
+            let Ok(cname) = CString::new(name) else {
+                continue;
+            };
+            let handle = open_library(&cname);
+            if handle.is_null() {
+                continue;
+            }
+            let p = symbol_in(handle, &sym);
+            if !p.is_null() {
+                return Ok(p);
+            }
+        }
+        // libc/libm live in the process itself (libSystem, UCRT): final try
+        let p = symbol_in_process(&sym);
+        if p.is_null() {
+            Err(format!(
+                "I could not find `{symbol}` in `{library}`. Check the C library's name and that it is installed."
+            ))
+        } else {
+            Ok(p)
+        }
     }
 }
 
@@ -165,8 +162,7 @@ fn string_result(sig: &MirForeign, p: *const c_char) -> Result<Value, String> {
     ))
 }
 
-/// Call a declared C function.
-/// The sema checker has already matched the signature; the remaining work is the machine bridge.
+/// Call a C function; sema already checked the signature.
 pub fn call(sig: &MirForeign, vals: &[Value]) -> Result<Value, String> {
     if vals.len() != sig.params.len() {
         return Err(format!(
@@ -303,7 +299,6 @@ mod tests {
         }
     }
 
-    /// Source → MIR through the whole frozen pipeline.
     fn build(src: &str) -> MirProgram {
         let (ast, pdiags) = parse(src);
         assert!(pdiags.is_empty(), "parse errors in test source: {pdiags:?}");
@@ -323,7 +318,7 @@ mod tests {
         m
     }
 
-    /// Removes a test environment variable even when a test panics.
+    /// Removes a test env var even if the test panics.
     struct EnvGuard(&'static str);
     impl Drop for EnvGuard {
         fn drop(&mut self) {
@@ -400,7 +395,6 @@ mod tests {
         let copied = string_result(&sig, text.as_ptr()).unwrap();
         assert!(matches!(&copied, Value::Text(s) if s == "hello, C"), "{copied:?}");
 
-        // Invalid UTF-8 is replaced, never rejected or left as raw bytes.
         let lossy = CString::new(vec![0xff, b'a']).unwrap();
         let copied = string_result(&sig, lossy.as_ptr()).unwrap();
         assert!(matches!(&copied, Value::Text(s) if s == "\u{fffd}a"), "{copied:?}");
@@ -499,7 +493,6 @@ mod tests {
         let length = foreign("c length", "strlen", "libc", vec![Type::CString], Type::CNumber);
         assert_eq!(call(&length, &[Value::Text("hello".into())]).unwrap().format(), "5");
         assert_eq!(call(&length, &[Value::Text(String::new())]).unwrap().format(), "0");
-        // strlen counts UTF-8 bytes, not characters.
         assert_eq!(call(&length, &[Value::Text("héllo".into())]).unwrap().format(), "6");
     }
 
@@ -508,7 +501,6 @@ mod tests {
         let floor = foreign("m floor", "floor", "libm", vec![Type::CDecimal], Type::CDecimal);
         assert_eq!(call(&floor, &[Value::Decimal(2.75)]).unwrap().format(), "2");
         assert_eq!(call(&floor, &[Value::Decimal(-2.75)]).unwrap().format(), "-3");
-        // A whole-number value widens to the C decimal argument.
         assert_eq!(call(&floor, &[Value::Number(3)]).unwrap().format(), "3");
 
         let power = foreign(
@@ -519,7 +511,6 @@ mod tests {
             Type::CDecimal,
         );
         assert_eq!(call(&power, &[Value::Decimal(2.0), Value::Decimal(3.0)]).unwrap().format(), "8");
-        // pow(3, 2) is 9, so a swapped argument pair cannot pass.
         assert_eq!(call(&power, &[Value::Decimal(3.0), Value::Decimal(2.0)]).unwrap().format(), "9");
     }
 

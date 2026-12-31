@@ -1,37 +1,13 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The Lagom runtime (M0 surface), linked into every native executable.
-//!
-//! Spec anchors: 21.1 (the `lagom_rt` row: "format, text/list boxing, i64 checked arithmetic traps, LOM ring shim"), 8.2 (single data language), 13.1 (errors are values; crashes abort), S-9 (one formatting place shared by `say`/interpolation/`text from`), D-10/D-30 (numeric rules, structural equality), §9 (value semantics), §26.5 (the LOM ring shim + release identity).
-//!
-//! # ABI contract with generated code
-//!
-//! Generated code never passes Rust values across the boundary.
-//! Every value is two i64s, `(tag, payload)`, so every signature is plain integers and pointers on every platform (no struct-return ABI questions).
-//!
-//! - `tag`: the `Value::TAG_*` discriminants below.
-//! - `payload`: number bits (i64), decimal bits (`f64::to_bits`), boolean 0/1, or a pointer to a heap box (`*mut Value`) for text/list/map/pair/struct. Boxes are created and owned by the runtime; the M0 bootstrap leaks them (ARC is the M1 milestone, docs/05, logged in the M0 report).
-//!
-//! - Producing operations: `rt_x(out: *mut i64, …) -> i64`. `out` points at a 16-byte caller stack area receiving `(tag, payload)`; the return is a status: `0` ok, `1` failed (the message is in the fail slot). Panics exit the process inside rt and never return.
-//! - Void operations (say, field set, LOM probes) return nothing.
-//! - User function calls (Cranelift → Cranelift) return three i64s `(tag, payload, failed)`; on `failed = 1` the message is in the fail slot. This convention never crosses into Rust.
-//!
-//! ## The error model (13.1)
-//!
-//! The fail slot is a thread-local holding the in-flight failure message.
-//! A failing instruction or `fail with` stores it; the innermost attempt's landing-pad code reads (and consumes) it with `rt_take_fail`.
-//! Propagation is "return `failed = 1` without touching the slot", so the message rides up the frame chain until a pad or the program boundary consumes it.
-//! At most one failure is in flight at a time (execution is sequential), so the slot needs no queueing.
-//!
-//! ## The LOM shim (§26.5)
-//!
-//! Dev builds emit probe calls (`rt_lom_*`) into a bounded [`lagom_mir::EventRing`]; release builds emit none, so the ring stays empty and the unhandled-failure output is the bare failure line.
-//! The release-identity invariant holds by construction.
-//! The failure report uses the same renderer as the interpreter (`lagom_mir::failure_report`), fed by `rt_lom_set_source` at program start.
-//!
-//! Panics print `panicked on line {line}: {message}` and exit 101, exactly the interpreter's `Trap::render` format (differential parity is a test).
+//! The Lagom runtime, linked into every native executable.
+//! Values cross the ABI as (tag, payload) i64 pairs; panics match the interpreter format.
 
+use lagom_batteries::{
+    current_time_millis, environment_variable, environment_variables, format_csv_rows,
+    format_utc_millis, monotonic_time_millis, parse_csv_text,
+};
 use lagom_mir::{failure_report, BinOp as MirBinOp, EventRing, LomEvent};
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
@@ -40,55 +16,43 @@ use std::os::raw::c_char;
 use std::rc::Rc;
 use std::sync::Mutex;
 
-// The boxed value (8.2's single data language)
 
 pub type ListRef = Rc<Vec<Value>>;
 pub type MapRef = Rc<Vec<(Value, Value)>>;
 pub type StructRef = Rc<(String, Vec<Value>)>;
 
-/// A class instance's shared, mutable field storage (10.2/9.3).
-/// The inner `RefCell` is what makes copies references: deep-clone clones the `Rc`, never the cells.
+/// Class instance fields shared through the Rc; RefCell makes copies references.
 pub type ObjectRef = Rc<(String, RefCell<Vec<Value>>)>;
 
-/// The compiled finalizer ABI (10.4): the one-parameter user ABI `(out, receiver_tag, receiver_payload)` writes the `(tag, payload, failed)` return triple through `out` (always `(nothing, 0, 0)`: finalizers return nothing and cannot fail, R-20.3).
+/// Finalizer ABI: (out, recv_tag, recv_pay) writes the return triple, always nothing (R-20.3).
 pub type DeinitFn = unsafe extern "C" fn(out: *mut i64, recv_tag: i64, recv_pay: i64);
 
-/// Class name → compiled `deinit <class>` function, registered by generated init before `lagom_main` runs.
 static DEINIT_FNS: Mutex<Vec<(String, DeinitFn)>> = Mutex::new(Vec::new());
 
-// Every constructed object of a class that has a finalizer, awaiting the final sweep.
-// The native backend's value boxes are leaked by design (the M0 bootstrap model), so an `Rc`-drop hook cannot fire there.
-// Instead the runtime remembers finalizable objects at construction and runs their `before last reference disappears` bodies when the program ends, after `lagom_main` unwinds, which is where a script body's locals go out of scope.
-// Classes without a finalizer never register, so release builds pay no overhead.
-// The interpreter backend implements the precise per-drop semantics and is the reference (see `lagom_interp`).
+// Finalizable objects run at program end since native boxes leak (M0).
 thread_local! {
     static PENDING_DEINITS: RefCell<Vec<ObjectRef>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The runtime value.
-/// Machine types stay unboxed; the general data language is boxed (§8.2).
-/// Text shares its `Rc<String>` on copy.
-/// Text is immutable at M0, so sharing it gives the same result as copying.
-/// Mutable containers deep-copy.
+/// Runtime value; scalars stay unboxed, text shares its Rc, containers deep-copy.
 #[derive(Clone, Debug)]
 pub enum Value {
-    /// D-10: `number` is i64.
     Number(i64),
-    /// D-10: `decimal` is f64.
     Decimal(f64),
     Text(Rc<String>),
     Boolean(bool),
-    /// The option sentinel (8.5, D-34).
     Nothing,
     List(ListRef),
     Map(MapRef),
     Pair(Box<Value>, Box<Value>),
     Struct(StructRef),
-    /// A class instance (10.2), an ARC'd reference (9.3): every copy shares the same `RefCell` field storage, so field writes through any alias mutate the one object; equality is identity (R-6, `Rc::ptr_eq`).
+    /// Class instance (Rc to shared fields); equality is identity (R-6).
     Object(ObjectRef),
-    /// A closure value (11.1): the synthetic function's interned name plus its captured values.
-    /// Calling one goes through `rt_call_closure`.
     Closure(Rc<(String, Vec<Value>)>),
+    /// Raw pointer: block index into the runtime memory table (18.3).
+    RawPointer(usize),
+    /// Atomic cell: table index plus is_boolean (14.5).
+    Atomic(usize, bool),
 }
 
 impl Value {
@@ -102,8 +66,10 @@ impl Value {
     pub const TAG_PAIR: i64 = 7;
     pub const TAG_STRUCT: i64 = 8;
     pub const TAG_OBJECT: i64 = 10;
-    /// The fail payload of a user-call return (`failed = 1`).
     pub const TAG_FAILED: i64 = 9;
+    pub const TAG_RAW_POINTER: i64 = 11;
+    /// Atomic payload: id << 1 | is_boolean.
+    pub const TAG_ATOMIC: i64 = 12;
 
     pub fn tag(&self) -> i64 {
         match self {
@@ -118,23 +84,22 @@ impl Value {
             Value::Struct(_) => Self::TAG_STRUCT,
             Value::Object(_) => Self::TAG_STRUCT,
             Value::Closure(_) => Self::TAG_STRUCT,
+            Value::RawPointer(_) => Self::TAG_RAW_POINTER,
+            Value::Atomic(..) => Self::TAG_ATOMIC,
         }
     }
 }
 
-/// Box a value: its payload is a stable heap pointer (leaked in the M0 bootstrap).
 fn box_value(v: Value) -> i64 {
     Box::into_raw(Box::new(v)) as i64
 }
 
 /// # Safety
-/// `pay` must be a pointer returned by [`box_value`] (a live heap box).
+/// `pay` must be a live box from [`box_value`].
 unsafe fn deref_value(pay: i64) -> &'static Value {
     &*(pay as *const Value)
 }
 
-/// Read a (tag, payload) pair back into a `Value`.
-/// Numbers/decimals/bools ride in the payload directly.
 unsafe fn unbox(tag: i64, pay: i64) -> Value {
     match tag {
         Value::TAG_NUMBER => Value::Number(pay),
@@ -147,13 +112,14 @@ unsafe fn unbox(tag: i64, pay: i64) -> Value {
         Value::TAG_PAIR => deref_value(pay).clone(),
         Value::TAG_STRUCT => deref_value(pay).clone(),
         Value::TAG_OBJECT => deref_value(pay).clone(),
+        Value::TAG_RAW_POINTER => Value::RawPointer(pay as usize),
+        Value::TAG_ATOMIC => Value::Atomic((pay >> 1) as usize, (pay & 1) != 0),
         _ => rt_panic("internal: a value with an unknown tag reached the runtime."),
     }
 }
 
-// S-9: one formatting place (shared by `say`, interpolation, `text from`)
 
-/// G-2: decimals print shortest-roundtrip; non-finite results render in words, so a student never sees a bare `NaN` (mirrors the interpreter).
+/// Shortest roundtrip; non-finite values print in words (G-2).
 fn format_decimal(d: f64) -> String {
     if d.is_nan() {
         return "not a number".to_string();
@@ -187,9 +153,9 @@ pub fn format_value(v: &Value) -> String {
             let inner: Vec<String> = s.1.iter().map(format_value).collect();
             format!("{}({})", s.0, inner.join(", "))
         }
-        // S-9's class rendering: the indefinite article marks the value as a reference object, not a struct: `a counter(5)`.
+        // objects print with an article: `a counter(5)`
         Value::Object(o) => {
-            // 14.3: a channel prints as the messages it still holds, so the student sees the queue instead of an opaque handle.
+            // channel prints its queued messages (14.3)
             if o.0 == "channel" {
                 let inner: Vec<String> = o.1.borrow().iter().map(format_value).collect();
                 return format!("a channel holding [{}]", inner.join(", "));
@@ -198,49 +164,71 @@ pub fn format_value(v: &Value) -> String {
             format!("a {}({})", o.0, inner.join(", "))
         }
         Value::Closure(_) => "a function".to_string(),
+        Value::RawPointer(_) => "a raw pointer".to_string(),
+        Value::Atomic(id, boolean) => {
+            let st = ATOMICS.with(|t| t.borrow().get(*id).copied());
+            match (st, boolean) {
+                (Some(AtomicState::Number(n)), _) => n.to_string(),
+                (Some(AtomicState::Boolean(b)), _) => (if b { "true" } else { "false" }).to_string(),
+                _ => if *boolean { "false" } else { "0" }.to_string(),
+            }
+        }
     }
 }
 
-// Panics: crashes, not errors (13.1).
-// Not catchable, distinct messages.
-// The line number comes from codegen (precomputed from the source span).
 
-/// The teaching-panic exit: the interpreter's exact `Trap::render` format.
+#[derive(Clone, Copy)]
+enum AtomicState {
+    Number(i64),
+    Boolean(bool),
+}
+
+struct RawBlock {
+    bytes: Vec<u8>,
+    alive: bool,
+}
+
+struct RuntimeMemory {
+    blocks: Vec<RawBlock>,
+    arena_frames: Vec<Vec<usize>>,
+}
+
+thread_local! {
+    static ATOMICS: RefCell<Vec<AtomicState>> = const { RefCell::new(Vec::new()) };
+    static MEMORY: RefCell<RuntimeMemory> = RefCell::new(RuntimeMemory {
+        blocks: Vec::new(),
+        arena_frames: Vec::new(),
+    });
+}
+
+// Panics: crashes, not errors; the line comes from codegen (13.1).
+
 pub fn rt_panic_at(message: &str, line: i64) -> ! {
     eprintln!("panicked on line {line}: {message}");
-    // 26.5's LOM test covers any unhandled failure in a dev build.
-    // A trap is one, and its report names the values that led to it.
     print_lom_report(message);
     std::process::exit(101);
 }
 
-/// Internal invariant failures have no line (the interpreter's default too).
 pub fn rt_panic(message: &str) -> ! {
     eprintln!("panicked: {message}");
     std::process::exit(101);
 }
 
-// The failure slot (13.1): errors are values, delivered via the landing pad
 
 thread_local! {
     static FAIL_SLOT: RefCell<Option<String>> = const { RefCell::new(None) };
-    /// Whether this build records LOM events (dev).
-    /// Release builds leave it false: the ring stays empty and the unhandled-failure output is the bare failure line (§26.5's release identity, by construction).
+    /// True in dev builds; release stays silent (§26.5).
     static DEV: RefCell<bool> = const { RefCell::new(false) };
 }
 
-/// Program init: select the observability mode.
-/// Dev generated code calls this with 1 before anything runs; release generated code calls it with 0 and never emits probe calls (zero observability code).
 #[no_mangle]
 pub extern "C" fn rt_set_dev(flag: i64) {
     DEV.with(|d| *d.borrow_mut() = flag != 0);
 }
 
-/// 17.3: run a generated library-initialization body exactly once, whichever entry point reaches it first (`lagom_main` or an exported C wrapper) and from whichever thread.
-/// Without this, a C host that never calls `lagom_main` would have no structure, closure, finalizer, or interface tables registered.
-///
+/// Run a generated library's init body once (17.3), from whichever entry comes first.
 /// # Safety
-/// `init` must be the address of a no-argument function that remains valid for the life of the process (generated code's `lagom_library_init`).
+/// `init` must be a no-arg function valid for the process lifetime.
 #[no_mangle]
 pub unsafe extern "C" fn rt_init_once(init: i64) {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -254,10 +242,7 @@ fn dev() -> bool {
     DEV.with(|d| *d.borrow())
 }
 
-/// Store a failure message and record the LOM failure event in dev builds.
-/// Recording lives here so instruction-level failures and explicit `fail with` each produce exactly one event.
-/// The backend drops the MIR `EventFail` probe; the interpreter records from the probe instead.
-/// The streams are equivalent, pinned by the differential tests.
+/// Store the failure message and record the dev LOM event (13.1).
 fn set_fail_message(m: String) {
     if dev() {
         let (function, stack) = failure_context();
@@ -272,8 +257,6 @@ fn set_fail_message(m: String) {
     FAIL_SLOT.with(|s| *s.borrow_mut() = Some(m));
 }
 
-/// The failing frame and the active called-function stack.
-/// `main` is the implicit root when no called frame is active.
 fn failure_context() -> (String, Vec<String>) {
     let stack = CALL_STACK.with(|s| s.borrow().clone());
     let function = stack
@@ -283,21 +266,18 @@ fn failure_context() -> (String, Vec<String>) {
     (function, stack)
 }
 
-/// Task lifecycle events (doc 06 §10), recorded on the same dev-only ring as function/binding/failure events so both backends produce one timeline.
 fn record_task(event: LomEvent) {
     if dev() {
         RING.with(|r| r.borrow_mut().push(event));
     }
 }
 
-/// `fail with`: the message operand arrives as a value.
 #[no_mangle]
 pub extern "C" fn rt_set_fail(msg_tag: i64, msg_pay: i64) {
     let m = format_value(&unsafe { unbox(msg_tag, msg_pay) });
     set_fail_message(m);
 }
 
-/// The attempt's landing pad: consume the stored failure.
 /// # Safety
 /// `out` must point at 16 writable bytes.
 #[no_mangle]
@@ -310,12 +290,11 @@ pub unsafe extern "C" fn rt_take_fail(out: *mut i64) -> i64 {
             *out.add(1) = box_value(v);
             0
         }
-        // Compiler bug: a landing pad read with no failure stored.
         None => rt_panic("internal: a failure handler ran with no failure recorded."),
     }
 }
 
-/// An index error (or other instruction failure) with no enclosing attempt: a crash with the failure's own message (13.1's honesty rule, G-19).
+/// Crash with the failure message for an unhandled instruction failure (G-19).
 #[no_mangle]
 pub extern "C" fn rt_panic_from_fail(line: i64) -> ! {
     let msg = FAIL_SLOT.with(|s| s.borrow_mut().take());
@@ -323,9 +302,7 @@ pub extern "C" fn rt_panic_from_fail(line: i64) -> ! {
     rt_panic_at(&m, line)
 }
 
-/// The unhandled-failure exit at the program boundary (S-10: non-zero exit).
-/// Dev builds print the LOM report first on stderr, the same channel the interpreter's `report_outcome` uses, so a failing program's stdout stays exactly what it printed (the differential contract compares stdout).
-/// Release builds have no probes and no source blob, so the ring is empty and the output is the bare failure line: release identity by structure.
+/// Unhandled-failure exit: dev prints the LOM report to stderr, release the bare line (S-10).
 pub fn rt_unhandled_failure() -> i32 {
     let msg = FAIL_SLOT.with(|s| s.borrow_mut().take());
     let m = msg.unwrap_or_else(|| "internal: unhandled failure with no message.".to_string());
@@ -334,9 +311,6 @@ pub fn rt_unhandled_failure() -> i32 {
     1
 }
 
-/// Print the dev-build LOM report (§26.5) for a failure that ended the program.
-/// The interpreter prints the same report to stderr through `report_outcome`; this is the native counterpart.
-/// A failure event is recorded here only when the ring does not already carry one (a boundary failure records it at `rt_set_fail`; a trap does not).
 fn print_lom_report(message: &str) {
     if !dev() {
         return;
@@ -359,9 +333,8 @@ fn print_lom_report(message: &str) {
     });
 }
 
-// The host: say/ask via the real process
 
-/// `say`: flush per line (a student watches output appear).
+/// Print a line and flush so output appears live.
 #[no_mangle]
 pub extern "C" fn rt_say(tag: i64, pay: i64) {
     let s = format_value(&unsafe { unbox(tag, pay) });
@@ -371,14 +344,12 @@ pub extern "C" fn rt_say(tag: i64, pay: i64) {
     let _ = lock.flush();
 }
 
-/// Strip one stdin line's trailing line ending (`\n`, `\r`, or `\r\n`).
 fn trim_line_ending(text: &mut String) {
     while text.ends_with('\n') || text.ends_with('\r') {
         text.pop();
     }
 }
 
-/// `ask`: the prompt prints (7.1's visible question), then one stdin line.
 /// # Safety
 /// `out` must point at 16 writable bytes.
 #[no_mangle]
@@ -400,10 +371,8 @@ pub unsafe extern "C" fn rt_ask(out: *mut i64, q_tag: i64, q_pay: i64, line: i64
     0
 }
 
-// Value semantics (§9): deep copy for mutable containers
 
-/// Deep-clone a value (§9's binding copy): scalars copy, text shares its immutable `Rc<String>`, mutable containers copy recursively.
-/// No two bindings ever share a mutable box, which is what makes in-place container mutation (`rt_index_set`, `rt_field_set`) value-semantic.
+/// Scalars copy, text shares its Rc, containers deep-copy.
 fn deep_clone(v: &Value) -> Value {
     match v {
         Value::Number(_) | Value::Decimal(_) | Value::Boolean(_) | Value::Nothing => v.clone(),
@@ -416,15 +385,16 @@ fn deep_clone(v: &Value) -> Value {
         Value::Struct(s) => {
             Value::Struct(Rc::new((s.0.clone(), s.1.iter().map(deep_clone).collect())))
         }
-        // An object clone is another reference to the same object (9.3): the refcount climbs, the cells never copy.
+        // objects clone the Rc (9.3)
         Value::Object(o) => Value::Object(o.clone()),
         Value::Closure(c) => {
             Value::Closure(Rc::new((c.0.clone(), c.1.iter().map(deep_clone).collect())))
         }
+        Value::RawPointer(_) => v.clone(),
+        Value::Atomic(..) => v.clone(),
     }
 }
 
-/// The binding-copy operation (`rt_clone`): every binding copy in generated code goes through this, so value semantics hold by construction.
 /// # Safety
 /// `out` must point at 16 writable bytes.
 #[no_mangle]
@@ -434,9 +404,8 @@ pub unsafe extern "C" fn rt_clone(out: *mut i64, tag: i64, pay: i64) -> i64 {
     0
 }
 
-// Text constants: the only values materialized from the data section
 
-/// A text immediate: copy the constant bytes into an owned box (payload is always a box pointer for text, never raw data-section addresses).
+/// Copy a data-section text constant into an owned box.
 /// # Safety
 /// `out` must point at 16 writable bytes; `ptr/len` a valid UTF-8 range.
 #[no_mangle]
@@ -448,10 +417,8 @@ pub unsafe extern "C" fn rt_const_text(out: *mut i64, ptr: *const u8, len: i64) 
     0
 }
 
-// Arithmetic and comparison (S-1/S-3, D-10): the binop table, mirrored from the interpreter exactly (differential parity is a test)
 
-/// 17.2: a text argument as a NUL-terminated copy for a C call.
-/// The caller frees it with [`rt_cstring_free`] immediately after the call.
+/// NUL-terminated copy for a C call; caller frees it with `rt_cstring_free`.
 /// # Safety
 /// `pay` must be a live text box pointer.
 #[no_mangle]
@@ -465,7 +432,6 @@ pub unsafe extern "C" fn rt_cstring_from_text(pay: i64) -> i64 {
     }
 }
 
-/// Free a copy made by [`rt_cstring_from_text`].
 /// # Safety
 /// `ptr` must be 0 or a pointer returned by `rt_cstring_from_text`.
 #[no_mangle]
@@ -475,11 +441,9 @@ pub unsafe extern "C" fn rt_cstring_free(ptr: i64) {
     }
 }
 
-/// 17.2: a C string result as Lagom text (copied; the C library keeps its storage).
-/// A null result is a runtime failure, since there is no text to make.
-/// So is a byte sequence that is not UTF-8: text is UTF-8 by definition, so replacing bad bytes silently would hand Lagom a different string than C returned.
+/// C string result as Lagom text; null or invalid UTF-8 fails (17.2).
 /// # Safety
-/// `out` must point at 16 writable bytes; `ptr` must be null or NUL-terminated and valid UTF-8.
+/// `out` has 16 writable bytes; `ptr` is null or NUL-terminated valid UTF-8.
 #[no_mangle]
 pub unsafe extern "C" fn rt_text_from_cstring(out: *mut i64, ptr: i64) -> i64 {
     if ptr == 0 {
@@ -494,10 +458,9 @@ pub unsafe extern "C" fn rt_text_from_cstring(out: *mut i64, ptr: i64) -> i64 {
     0
 }
 
-/// 17.3: an exported function's text result, handed to C as an owned NUL-terminated copy.
-/// The runtime consumes the returned value box (C now owns a copy); `lagom_free_string` on the caller's side releases it.
+/// Exported text result as an owned C string; the runtime consumes the value box.
 /// # Safety
-/// `pay` must be a live value-box pointer returned by an exported function.
+/// `pay` must be a live value-box pointer from an exported function.
 #[no_mangle]
 pub unsafe extern "C" fn rt_export_cstring(pay: i64) -> i64 {
     let value = Box::from_raw(pay as *mut Value);
@@ -510,7 +473,7 @@ pub unsafe extern "C" fn rt_export_cstring(pay: i64) -> i64 {
     }
 }
 
-/// `op` is the `MirBinOp` discriminant; `line` feeds the trap messages.
+/// `op` is the `MirBinOp` discriminant; `line` feeds trap messages.
 /// # Safety
 /// `out` must point at 16 writable bytes.
 #[no_mangle]
@@ -545,25 +508,29 @@ fn write_out(out: *mut i64, v: &Value) {
             Value::Decimal(d) => d.to_bits() as i64,
             Value::Boolean(b) => *b as i64,
             Value::Nothing => 0,
+            Value::RawPointer(id) => *id as i64,
+            Value::Atomic(id, boolean) => ((*id as i64) << 1) | (*boolean as i64),
             _ => box_value(v.clone()),
         };
     }
 }
 
-/// Encode a value into the (tag, payload) calling convention: scalars ride in the payload directly, heap values are boxed (the exact inverse of `unbox`; a mismatch corrupts every closure call's arguments).
+/// Encode a value as (tag, payload); inverse of `unbox`.
 fn encode_pair(v: &Value) -> (i64, i64) {
     match v {
         Value::Number(n) => (Value::TAG_NUMBER, *n),
         Value::Decimal(d) => (Value::TAG_DECIMAL, d.to_bits() as i64),
         Value::Boolean(b) => (Value::TAG_BOOLEAN, *b as i64),
         Value::Nothing => (Value::TAG_NOTHING, 0),
+        Value::RawPointer(id) => (Value::TAG_RAW_POINTER, *id as i64),
+        Value::Atomic(id, boolean) => (Value::TAG_ATOMIC, ((*id as i64) << 1) | (*boolean as i64)),
         other => (other.tag(), box_value(other.clone())),
     }
 }
 
 fn num_to_binop(op: i64) -> Option<MirBinOp> {
-    // The discriminant order of `lagom_mir::BinOp` (its derive order).
-    const ALL: [MirBinOp; 17] = [
+    // MirBinOp discriminant order
+    const ALL: [MirBinOp; 19] = [
         MirBinOp::Add,
         MirBinOp::Sub,
         MirBinOp::Mul,
@@ -581,12 +548,12 @@ fn num_to_binop(op: i64) -> Option<MirBinOp> {
         MirBinOp::Contains,
         MirBinOp::Max,
         MirBinOp::Min,
+        MirBinOp::StartsWith,
+        MirBinOp::EndsWith,
     ];
     ALL.get(op as usize).copied()
 }
 
-/// The binop table (S-1/S-3, D-10): `Div` promotes; `DivEvenly` floors.
-/// Integer overflow and division by zero are teaching traps (13.1).
 fn binop(op: MirBinOp, l: Value, r: Value, line: i64) -> Result<Value, String> {
     use MirBinOp::*;
     let overflow = || "a number grew past its largest possible value (overflow).".to_string();
@@ -610,8 +577,7 @@ fn binop(op: MirBinOp, l: Value, r: Value, line: i64) -> Result<Value, String> {
         (Mul, Value::Decimal(a), Value::Decimal(b)) => Ok(Value::Decimal(a * b)),
         (Mul, Value::Number(a), Value::Decimal(b)) => Ok(Value::Decimal(a as f64 * b)),
         (Mul, Value::Decimal(a), Value::Number(b)) => Ok(Value::Decimal(a * b as f64)),
-        // `divided by` always promotes (D-10).
-        // Decimal division by zero follows IEEE infinity; the integer rule is the teachable trap.
+        // `divided by` promotes; decimal /0 follows IEEE (D-10)
         (Div, Value::Number(a), Value::Number(b)) => {
             if b == 0 {
                 Err("cannot divide by zero.".to_string())
@@ -622,7 +588,6 @@ fn binop(op: MirBinOp, l: Value, r: Value, line: i64) -> Result<Value, String> {
         (Div, Value::Decimal(a), Value::Decimal(b)) => Ok(Value::Decimal(a / b)),
         (Div, Value::Number(a), Value::Decimal(b)) => Ok(Value::Decimal(a as f64 / b)),
         (Div, Value::Decimal(a), Value::Number(b)) => Ok(Value::Decimal(a / b as f64)),
-        // `divided evenly by` floors; `remainder of` pairs with it.
         (DivEvenly, Value::Number(a), Value::Number(b)) => {
             if b == 0 {
                 Err("cannot divide evenly by zero.".to_string())
@@ -641,7 +606,7 @@ fn binop(op: MirBinOp, l: Value, r: Value, line: i64) -> Result<Value, String> {
             if b == 0 {
                 Err("cannot take the remainder of zero.".to_string())
             } else {
-                // Python semantics: the remainder takes the divisor's sign.
+                // python: remainder takes the divisor's sign
                 Ok(Value::Number(a.rem_euclid(b.abs()) * b.signum()))
             }
         }
@@ -650,7 +615,6 @@ fn binop(op: MirBinOp, l: Value, r: Value, line: i64) -> Result<Value, String> {
         (Rem, Value::Decimal(a), Value::Number(b)) => Ok(Value::Decimal(a % b as f64)),
         (And, Value::Boolean(a), Value::Boolean(b)) => Ok(Value::Boolean(a && b)),
         (Or, Value::Boolean(a), Value::Boolean(b)) => Ok(Value::Boolean(a || b)),
-        // G-27: max/min of two numbers (§7.8's `bigger of a and b`).
         (Max, Value::Number(a), Value::Number(b)) => Ok(Value::Number(a.max(b))),
         (Max, Value::Decimal(a), Value::Decimal(b)) => Ok(Value::Decimal(a.max(b))),
         (Max, Value::Number(a), Value::Decimal(b)) => {
@@ -671,6 +635,18 @@ fn binop(op: MirBinOp, l: Value, r: Value, line: i64) -> Result<Value, String> {
             let d = b as f64;
             if a <= d { Ok(Value::Decimal(a)) } else { Ok(Value::Decimal(d)) }
         }
+        (StartsWith, Value::Text(h), Value::Text(n)) => {
+            Ok(Value::Boolean(h.starts_with(n.as_str())))
+        }
+        (EndsWith, Value::Text(h), Value::Text(n)) => {
+            Ok(Value::Boolean(h.ends_with(n.as_str())))
+        }
+        (op @ (StartsWith | EndsWith), l, r) => Err(format!(
+            "`{}` needs two texts, but got {} and {}.",
+            cmp_text(op),
+            format_value(&l),
+            format_value(&r)
+        )),
         (op, l, r) => match compare(op, &l, &r) {
             Some(b) => Ok(Value::Boolean(b)),
             None => Err(format!(
@@ -686,7 +662,6 @@ fn binop(op: MirBinOp, l: Value, r: Value, line: i64) -> Result<Value, String> {
     })
 }
 
-/// Comparisons: numbers/decimals mix and promote; text and booleans compare exactly; anything else falls to structural equality for Equal/NotEqual (D-30) and refuses the ordered comparisons.
 fn compare(op: MirBinOp, l: &Value, r: &Value) -> Option<bool> {
     let ord = match (l, r) {
         (Value::Number(a), Value::Number(b)) => Some(a.cmp(b)),
@@ -717,8 +692,7 @@ fn compare(op: MirBinOp, l: &Value, r: &Value) -> Option<bool> {
     }
 }
 
-/// Structural equality (D-30).
-/// Must match the interpreter exactly.
+/// Structural equality (D-30); must match the interpreter.
 pub fn values_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => x == y,
@@ -744,15 +718,16 @@ pub fn values_equal(a: &Value, b: &Value) -> bool {
                 && s1.1.len() == s2.1.len()
                 && s1.1.iter().zip(s2.1.iter()).all(|(x, y)| values_equal(x, y))
         }
-        // R-6: class equality is identity.
-        // Two distinct objects with equal fields are never `equal to`.
+        // R-6: class equality is identity (Rc::ptr_eq)
         (Value::Object(a), Value::Object(b)) => Rc::ptr_eq(a, b),
         (Value::Closure(c1), Value::Closure(c2)) => c1.0 == c2.0,
+        (Value::RawPointer(a), Value::RawPointer(b)) => a == b,
+        (Value::Atomic(a, ab), Value::Atomic(b, bb)) => a == b && ab == bb,
         _ => false,
     }
 }
 
-/// `op not value` / `minus value` (numeric negation with overflow traps).
+/// Unary `not` / negation (traps on overflow).
 /// # Safety
 /// `out` must point at 16 writable bytes.
 #[no_mangle]
@@ -771,10 +746,8 @@ pub unsafe extern "C" fn rt_unop(out: *mut i64, op: i64, v_tag: i64, v_pay: i64,
     0
 }
 
-// Conversions (D-39, S-7): `number from`/`decimal from` can fail
 
-/// `conv`: 0 = to number, 1 = to decimal, 2 = to text.
-/// Status 1 = failed (the message is in the fail slot).
+/// `conv`: 0 to number, 1 to decimal, 2 to text; status 1 = failed.
 /// # Safety
 /// `out` must point at 16 writable bytes.
 #[no_mangle]
@@ -815,7 +788,6 @@ pub unsafe extern "C" fn rt_convert(out: *mut i64, conv: i64, v_tag: i64, v_pay:
                 return 1;
             }
         },
-        // `text from <value>`: any M0 value formats (S-9).
         _ => Value::Text(Rc::new(format_value(&v))),
     };
     write_out(out, &result);
@@ -826,14 +798,12 @@ fn rt_set_fail_text(m: String) {
     set_fail_message(m);
 }
 
-// Structs: registration at program start + field access by name
 
 thread_local! {
-    /// (struct name, field names in declaration order), registered by the generated program init.
     static STRUCT_FIELDS: RefCell<Vec<(String, Vec<String>)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Register one structure: field names arrive as one `\n`-joined blob.
+/// Register one struct: `\n`-joined field names.
 /// # Safety
 /// `name_ptr/name_len` and `fields_ptr/fields_len` must be valid UTF-8.
 #[no_mangle]
@@ -873,7 +843,6 @@ fn field_index(sname: &str, field: &str, line: i64) -> usize {
     })
 }
 
-/// `name of player`: field read (the struct's own box shares its name).
 /// # Safety
 /// `out` must point at 16 writable bytes.
 #[no_mangle]
@@ -889,13 +858,11 @@ pub unsafe extern "C" fn rt_field_get(
     let result = match unbox(b_tag, b_pay) {
         Value::Struct(s) => {
             let ix = field_index(&s.0, &fname, line);
-            // A read hands out an owned value (deep clone, §9).
             deep_clone(&s.1[ix])
         }
         Value::Object(o) => {
             let s = o.1.borrow();
             let ix = field_index(&o.0, &fname, line);
-            // A read hands out an owned value (deep clone, §9).
             deep_clone(&s[ix])
         }
         other => rt_panic_at(
@@ -907,8 +874,7 @@ pub unsafe extern "C" fn rt_field_get(
     0
 }
 
-/// `set score of p to 50`: in-place field write.
-/// Boxes are never shared (every binding copy deep-clones via `rt_clone`), so in-place writes keep value semantics (§9): the rebuilt box replaces the base local's box directly.
+/// In-place field write on an unshared struct box (§9).
 /// # Safety
 /// `b_pay` must be a live struct box owned by exactly one slot.
 #[no_mangle]
@@ -935,8 +901,7 @@ pub unsafe extern "C" fn rt_field_set(
             }
         }
         Value::Object(o) => {
-            // A class reference writes through the shared object (9.3): the RefCell's cells change in place, so every alias sees the new value.
-            // No rebuild happens.
+            // class write mutates through the shared RefCell (9.3)
             let ix = field_index(&o.0, &fname, line);
             let mut cells = o.1.borrow_mut();
             cells[ix] = unbox(v_tag, v_pay);
@@ -948,7 +913,6 @@ pub unsafe extern "C" fn rt_field_set(
     }
 }
 
-// Lists, maps, pairs (S-13)
 
 /// # Safety
 /// `out` must point at 16 writable bytes.
@@ -958,7 +922,7 @@ pub unsafe extern "C" fn rt_list_new(out: *mut i64) -> i64 {
     0
 }
 
-/// Push onto a fresh list (constructor chaining; the box is unshared).
+/// Push onto a fresh unshared list (constructor chaining).
 /// # Safety
 /// `l_pay` must be a live list box just created by `rt_list_new`.
 #[no_mangle]
@@ -966,7 +930,6 @@ pub unsafe extern "C" fn rt_list_push(_l_tag: i64, l_pay: i64, v_tag: i64, v_pay
     match &mut *unbox_mut(l_pay) {
         Value::List(items) => {
             if let Some(vec) = Rc::get_mut(items) {
-                // Constructor chaining builds a fresh box; pushed elements deep-clone into it (§9).
                 vec.push(deep_clone(&unbox(v_tag, v_pay)));
             } else {
                 rt_panic("internal: `rt_list_push` on a shared list.");
@@ -984,7 +947,6 @@ pub unsafe extern "C" fn rt_map_new(out: *mut i64) -> i64 {
     0
 }
 
-/// Insert into a fresh map (constructor chaining).
 /// # Safety
 /// `m_pay` must be a live map box just created by `rt_map_new`.
 #[no_mangle]
@@ -1003,7 +965,7 @@ pub unsafe extern "C" fn rt_map_push(_m_tag: i64, m_pay: i64, k_tag: i64, k_pay:
     }
 }
 
-/// `dest = a player with name "bo" and score 7`: struct constructor chaining: `rt_struct_new` (no fields) then one `rt_struct_push` per field.
+/// New empty struct for constructor chaining.
 /// # Safety
 /// `out` must point at 16 writable bytes.
 #[no_mangle]
@@ -1013,12 +975,12 @@ pub unsafe extern "C" fn rt_struct_new(out: *mut i64, n_ptr: *const u8, n_len: i
     0
 }
 
-/// Push one field onto a fresh struct (constructor chaining; field order is the registration order, and the generated code emits fields in order).
+/// Push one field in declaration order (constructor chaining).
 /// # Safety
 /// `s_pay` must be a live struct box just created by `rt_struct_new`.
 #[no_mangle]
 pub unsafe extern "C" fn rt_struct_push(s_pay: i64, _f_ptr: *const u8, _f_len: i64, v_tag: i64, v_pay: i64) {
-    // Field names are not stored per-value: `field_index` resolves against the registration table at access time, so the push only appends the value in declaration order.
+    // field names resolve through the registration table at access time
     let v = deep_clone(&unbox(v_tag, v_pay));
     match &mut *unbox_mut(s_pay) {
         Value::Struct(s) => {
@@ -1038,7 +1000,7 @@ pub unsafe extern "C" fn rt_struct_push(s_pay: i64, _f_ptr: *const u8, _f_len: i
 pub unsafe extern "C" fn rt_object_new(out: *mut i64, n_ptr: *const u8, n_len: i64) -> i64 {
     let name = read_str(n_ptr, n_len);
     let object: ObjectRef = Rc::new((name, RefCell::new(Vec::new())));
-    // 10.4: only finalizable classes are remembered; `rt_register_deinit` runs before any user code, so this lookup is a tiny vec scan.
+    // only finalizable classes register; tiny vec scan
     let finalizable = DEINIT_FNS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1051,9 +1013,9 @@ pub unsafe extern "C" fn rt_object_new(out: *mut i64, n_ptr: *const u8, n_len: i
     0
 }
 
-/// Rebuild an object handle around a payload already owned elsewhere (finalizer receivers: the drain owns the payload; the receiver adds no hook, so cleanup cannot re-fire itself).
+/// Object handle around an owned payload, with no finalizer hook.
 
-/// Push one field onto a fresh object (constructor chaining; field order is the registration order, mirroring `rt_struct_push`).
+/// Push one field onto a fresh object (constructor chaining).
 /// # Safety
 /// `s_pay` must be a live object box just created by `rt_object_new`.
 #[no_mangle]
@@ -1061,8 +1023,6 @@ pub unsafe extern "C" fn rt_object_push(s_pay: i64, _f_ptr: *const u8, _f_len: i
     let v = deep_clone(&unbox(v_tag, v_pay));
     match &mut *unbox_mut(s_pay) {
         Value::Object(o) => {
-            // Objects are reference values (9.3): the cells mutate in place through any alias, including the finalizer registry, which holds its own handle.
-            // No exclusivity requirement here (that rule belongs to structs, whose push rebuilds the box).
             o.1.borrow_mut().push(v);
         }
         _ => rt_panic("internal: `rt_object_push` on a non-object."),
@@ -1079,8 +1039,7 @@ pub unsafe extern "C" fn rt_pair_new(out: *mut i64, a_tag: i64, a_pay: i64, b_ta
     0
 }
 
-/// Index read: lists trap on out-of-range unless a failure is wanted.
-/// The status protocol covers both: status 1 means the message is in the fail slot (the attempt's pad consumes it; with no pad codegen turns it into a crash via `rt_panic_from_fail`, matching the interpreter's G-19 rule).
+/// Index read; status 1 = failed (out-of-range list or missing key, G-19).
 /// # Safety
 /// `out` must point at 16 writable bytes.
 #[no_mangle]
@@ -1097,7 +1056,6 @@ pub unsafe extern "C" fn rt_index_get(
     match (b, i) {
         (Value::List(items), Value::Number(n)) => match index_of(items.len(), n) {
             Ok(ix) => {
-                // A read hands out an owned value (deep clone, §9).
                 write_out(out, &deep_clone(&items[ix]));
                 0
             }
@@ -1108,8 +1066,6 @@ pub unsafe extern "C" fn rt_index_get(
             }
         },
         (Value::Text(s), Value::Number(n)) => {
-            // §7.7: `greeting at 2` reads the Unicode code point by position (0-based, like list indexing).
-            // Out-of-range is a failure like the list case.
             let chars: Vec<char> = s.chars().collect();
             match index_of(chars.len(), n) {
                 Ok(ix) => {
@@ -1124,7 +1080,7 @@ pub unsafe extern "C" fn rt_index_get(
             }
         }
         (Value::Map(entries), key) => {
-            // A map read of a missing key gives `nothing` (S-13/D-34).
+            // missing map key gives `nothing` (S-13/D-34)
             let found = entries
                 .iter()
                 .find(|(k, _)| values_equal(k, &key))
@@ -1144,8 +1100,7 @@ pub unsafe extern "C" fn rt_index_get(
     }
 }
 
-/// Map iteration: the `(key, value)` pair at an insertion position.
-/// Numeric `rt_index_get` cannot serve this: on a map its index is a key lookup.
+/// Map entry at insertion position (key, value).
 /// # Safety
 /// `out` must point at 16 writable bytes.
 #[no_mangle]
@@ -1185,8 +1140,7 @@ pub unsafe extern "C" fn rt_map_entry_at(
     }
 }
 
-/// Index/entry write: in-place on the base local's box (never shared).
-/// Status 1 = out-of-range list write (message in the fail slot).
+/// In-place index/entry write on an unshared box; status 1 = out-of-range.
 /// # Safety
 /// `b_pay` must be a live list/map box owned by exactly one local.
 #[no_mangle]
@@ -1275,8 +1229,7 @@ fn index_of(len: usize, n: i64) -> Result<usize, String> {
     Ok(n)
 }
 
-/// The `Branch` terminator's condition check: a non-boolean condition is a crash (impossible in checked programs: the verifier's invariant).
-/// Returns 1 for true, 0 for false.
+/// Branch condition check; returns 1 for true, 0 for false.
 /// # Safety
 /// Operands must be live values.
 #[no_mangle]
@@ -1290,9 +1243,7 @@ pub unsafe extern "C" fn rt_branch_check(c_tag: i64, c_pay: i64) -> i64 {
     }
 }
 
-// The remaining builtin surface
 
-/// Interpolation: build a fresh text, then push literal/value parts.
 /// # Safety
 /// `out` must point at 16 writable bytes.
 #[no_mangle]
@@ -1301,7 +1252,6 @@ pub unsafe extern "C" fn rt_format_new(out: *mut i64) -> i64 {
     0
 }
 
-/// Push a literal chunk onto a fresh format text.
 /// # Safety
 /// `t_pay` fresh text box; `ptr/len` valid UTF-8.
 #[no_mangle]
@@ -1319,7 +1269,6 @@ pub unsafe extern "C" fn rt_format_push_lit(_t_tag: i64, t_pay: i64, ptr: *const
     }
 }
 
-/// Push a formatted value onto a fresh format text (S-9's one place).
 /// # Safety
 /// `t_pay` fresh text box.
 #[no_mangle]
@@ -1338,7 +1287,7 @@ pub unsafe extern "C" fn rt_format_push_val(_t_tag: i64, t_pay: i64, v_tag: i64,
     }
 }
 
-/// `random from lo to hi`: deterministic xorshift64* (interp parity).
+/// Deterministic xorshift64* in [lo, hi] (interpreter parity).
 /// # Safety
 /// `out` must point at 16 writable bytes.
 #[no_mangle]
@@ -1360,7 +1309,6 @@ pub unsafe extern "C" fn rt_random(out: *mut i64, lo_tag: i64, lo_pay: i64, hi_t
 }
 
 thread_local! {
-    /// Seed: the clock at startup (runs vary); the driver can pin it.
     static RNG: RefCell<u64> = const { RefCell::new(0x2545_F491_4F6C_DD1D) };
 }
 
@@ -1375,10 +1323,8 @@ fn next_random() -> u64 {
     })
 }
 
-/// Wall-clock seed at program start (runs play differently; `--seed` pins it; replay is an interpreter-side M0 capability, native parity excludes it).
+/// Seed from the clock; `--seed` / `LAGOM_SEED` pins it.
 pub fn init_random() {
-    // Replay determinism (26.5): `LAGOM_SEED=<u64>` pins the sequence, the same contract the interpreter's `Host::with_seed` offers.
-    // Unset, the seed comes from the clock, so two runs play differently.
     if let Ok(seed) = std::env::var("LAGOM_SEED") {
         if let Ok(n) = seed.parse::<u64>() {
             RNG.with(|r| *r.borrow_mut() = n | 1);
@@ -1392,7 +1338,6 @@ pub fn init_random() {
     RNG.with(|r| *r.borrow_mut() = nanos | 1);
 }
 
-/// `first of list`: the option-producing head query (S-13).
 /// # Safety
 /// `out` must point at 16 writable bytes.
 #[no_mangle]
@@ -1400,7 +1345,6 @@ pub unsafe extern "C" fn rt_first_of(out: *mut i64, l_tag: i64, l_pay: i64, line
     let l = unbox(l_tag, l_pay);
     match l {
         Value::List(items) => {
-            // A read hands out an owned value (deep clone, §9); an empty list gives `nothing` (S-13's option shape).
             let first = items.first().map(deep_clone).unwrap_or(Value::Nothing);
             write_out(out, &first);
             0
@@ -1412,7 +1356,6 @@ pub unsafe extern "C" fn rt_first_of(out: *mut i64, l_tag: i64, l_pay: i64, line
     }
 }
 
-/// `size of`: lists, maps, text.
 /// # Safety
 /// `out` must point at 16 writable bytes.
 #[no_mangle]
@@ -1431,7 +1374,6 @@ pub unsafe extern "C" fn rt_size_of(out: *mut i64, v_tag: i64, v_pay: i64, line:
     0
 }
 
-/// `join list`: concatenated S-9 renderings.
 /// # Safety
 /// `out` must point at 16 writable bytes.
 #[no_mangle]
@@ -1464,6 +1406,41 @@ pub unsafe extern "C" fn rt_textop(out: *mut i64, op: i64, v_tag: i64, v_pay: i6
         })),
         other => rt_panic_at(
             &format!("this text operation needs text, but got {}.", format_value(&other)),
+            line,
+        ),
+    };
+    write_out(out, &result);
+    0
+}
+
+/// M4 text module: `replace old with new in text`.
+/// # Safety
+/// `out` must point at 16 writable bytes; all payloads must be live values.
+#[no_mangle]
+pub unsafe extern "C" fn rt_text_replace(
+    out: *mut i64,
+    t_tag: i64,
+    t_pay: i64,
+    o_tag: i64,
+    o_pay: i64,
+    n_tag: i64,
+    n_pay: i64,
+    line: i64,
+) -> i64 {
+    let t = unbox(t_tag, t_pay);
+    let o = unbox(o_tag, o_pay);
+    let n = unbox(n_tag, n_pay);
+    let result = match (t, o, n) {
+        (Value::Text(t), Value::Text(o), Value::Text(n)) => {
+            Value::Text(Rc::new(t.replace(o.as_str(), n.as_str())))
+        }
+        (t, o, n) => rt_panic_at(
+            &format!(
+                "`replace` needs three texts, but got {}, {}, and {}.",
+                format_value(&t),
+                format_value(&o),
+                format_value(&n)
+            ),
             line,
         ),
     };
@@ -1513,11 +1490,11 @@ fn cmp_text(op: MirBinOp) -> &'static str {
         MirBinOp::Contains => "contains",
         MirBinOp::Max => "bigger of",
         MirBinOp::Min => "smaller of",
+        MirBinOp::StartsWith => "starts with",
+        MirBinOp::EndsWith => "ends with",
     }
 }
 
-/// `check that value`: G-4.
-/// A failed check renders the comparison, naming both sides, then the crash (a panic, not an error value).
 /// # Safety
 /// All payloads must be live values.
 #[no_mangle]
@@ -1547,17 +1524,12 @@ pub unsafe extern "C" fn rt_check(
     rt_panic_at(&detail, line);
 }
 
-// The LOM shim (§26.5): dev builds record into the shared ring; release builds make no calls at all, so the ring stays empty and output is bare.
 
 thread_local! {
     static RING: RefCell<EventRing> = RefCell::new(EventRing::new(256));
-    /// The program source, for line numbers in the report (set at init).
     static SOURCE: RefCell<String> = RefCell::new(String::new());
-    /// Scratch accumulating the current entry event's args.
     static ENTRY_ARGS: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
     static ENTRY_FN: RefCell<String> = RefCell::new(String::new());
-    /// Active called functions, outermost first (the entry frame `main` is implicit).
-    /// Failure events snapshot it for the report's call chain.
     static CALL_STACK: RefCell<Vec<String>> = RefCell::new(Vec::new());
 }
 
@@ -1565,7 +1537,6 @@ fn borrow_source() -> String {
     SOURCE.with(|s| s.borrow().clone())
 }
 
-/// Program init: hand the source text to the report renderer.
 /// # Safety
 /// Range must be valid initialized memory.
 #[no_mangle]
@@ -1573,7 +1544,6 @@ pub unsafe extern "C" fn rt_lom_set_source(ptr: *const u8, len: i64) {
     SOURCE.with(|s| *s.borrow_mut() = read_str(ptr, len));
 }
 
-/// Begin a function-entry event.
 /// # Safety
 /// Range must be valid UTF-8.
 #[no_mangle]
@@ -1583,7 +1553,6 @@ pub unsafe extern "C" fn rt_lom_entry(f_ptr: *const u8, f_len: i64) {
     ENTRY_ARGS.with(|a| a.borrow_mut().clear());
 }
 
-/// One argument of the current entry event.
 /// # Safety
 /// Range must be valid UTF-8.
 #[no_mangle]
@@ -1593,7 +1562,6 @@ pub unsafe extern "C" fn rt_lom_entry_arg(n_ptr: *const u8, n_len: i64, v_tag: i
     ENTRY_ARGS.with(|a| a.borrow_mut().push((name, format_value(&v))));
 }
 
-/// Flush the current entry event into the ring (called after the last arg).
 #[no_mangle]
 pub extern "C" fn rt_lom_entry_end() {
     let args = ENTRY_ARGS.with(|a| std::mem::take(&mut *a.borrow_mut()));
@@ -1607,7 +1575,6 @@ pub extern "C" fn rt_lom_entry_end() {
     }
 }
 
-/// Record a normal function exit with its returned value snapshot.
 /// # Safety
 /// `f_ptr` must point to `f_len` bytes of valid UTF-8; `v_pay` must be a live value box.
 #[no_mangle]
@@ -1625,8 +1592,6 @@ pub unsafe extern "C" fn rt_lom_exit(f_ptr: *const u8, f_len: i64, v_tag: i64, v
     }
 }
 
-/// A function is leaving by failure, not by a normal return.
-/// Pop its frame so a later failure in the caller records the caller's chain; the failure event itself was recorded before this hook, while the frame was active.
 #[no_mangle]
 pub extern "C" fn rt_lom_unwind() {
     if dev() {
@@ -1636,7 +1601,6 @@ pub extern "C" fn rt_lom_unwind() {
     }
 }
 
-/// A binding record (26.5's value provenance).
 /// # Safety
 /// Range must be valid UTF-8.
 #[no_mangle]
@@ -1652,7 +1616,6 @@ pub unsafe extern "C" fn rt_lom_bind(n_ptr: *const u8, n_len: i64, v_tag: i64, v
     });
 }
 
-/// A failure about to propagate (the ring's payoff record).
 #[no_mangle]
 pub extern "C" fn rt_lom_fail(m_tag: i64, m_pay: i64) {
     let m = unsafe { unbox(m_tag, m_pay) };
@@ -1666,9 +1629,8 @@ pub extern "C" fn rt_lom_fail(m_tag: i64, m_pay: i64) {
     });
 }
 
-// M1: kinds/match, closures, combinators, files, JSON (7.12/8.5/11/19.1)
 
-/// `match`'s scrutinee tag (7.12): the variant name of a variant value (a struct box shares its name), the text `nothing` for the option sentinel, and a panic for anything else (sema makes that unreachable).
+/// Variant tag: variant/struct name, `nothing`, or `something` (7.12/D-34).
 /// # Safety
 /// `out` must point at 16 writable bytes.
 #[no_mangle]
@@ -1677,14 +1639,12 @@ pub unsafe extern "C" fn rt_variant_tag(out: *mut i64, v_tag: i64, v_pay: i64, _
     let tag = match v {
         Value::Struct(s) => s.0.clone(),
         Value::Nothing => "nothing".to_string(),
-        // D-34: options are value-or-`nothing`: any plain value is the `something` case (the value level keeps no wrapper box).
         _ => "something".to_string(),
     };
     write_out(out, &Value::Text(Rc::new(tag)));
     0
 }
 
-/// Pair destructure (7.15's pair pattern).
 /// # Safety
 /// `out` must point at 16 writable bytes.
 #[no_mangle]
@@ -1710,8 +1670,6 @@ pub unsafe extern "C" fn rt_pair_get(
     0
 }
 
-/// Build a closure value: `(function name bytes, captures…)`.
-/// The captures arrive through the caller's out-area convention: one call with the count, then `rt_closure_push` per capture.
 /// # Safety
 /// `out` must point at 16 writable bytes.
 #[no_mangle]
@@ -1722,7 +1680,6 @@ pub unsafe extern "C" fn rt_closure_new(out: *mut i64, n_ptr: *const u8, n_len: 
     0
 }
 
-/// Push one captured value onto the closure being built (the struct-new chaining convention).
 #[no_mangle]
 pub unsafe extern "C" fn rt_closure_push(c_pay: i64, v_tag: i64, v_pay: i64) {
     let captured = unbox(v_tag, v_pay);
@@ -1735,13 +1692,11 @@ pub unsafe extern "C" fn rt_closure_push(c_pay: i64, v_tag: i64, v_pay: i64) {
     }
 }
 
-/// The user-function registry the closure ABI calls through: generated code registers every synthetic `%lambda N` function's address at init.
 static LAMBDA_FNS: Mutex<Vec<(String, LambdaFn)>> = Mutex::new(Vec::new());
 
-/// The uniform closure ABI (the out-pointer ABI's closure row, docs/14): one argument, the packed args list `[formals…, captures…]` (formals first, so a zero-capture closure is positionally identical to a direct call), plus the user-call return triple `(tag, payload, failed)` through the out pointer.
+/// Closure ABI: one packed args list [formals, captures], return triple via `out`.
 pub type LambdaFn = unsafe extern "C" fn(out: *mut i64, args_tag: i64, args_pay: i64) -> i64;
 
-/// Generated init registers one synthetic function by name.
 /// # Safety
 /// `name_ptr/name_len` must be valid UTF-8.
 #[no_mangle]
@@ -1757,8 +1712,6 @@ pub unsafe extern "C" fn rt_register_lambda(
     }
 }
 
-/// Apply a closure value (11.1): pack `[captures…, args…]` into a list and call the registered synthetic function.
-/// Status 1 = failed (the message rides the fail slot, like a user call).
 /// # Safety
 /// `out` must point at 24 writable bytes; `f_pay` a live closure box.
 #[no_mangle]
@@ -1780,7 +1733,6 @@ pub unsafe extern "C" fn rt_call_closure(
             line,
         );
     };
-    // Formals first, captures after (uniform closure ABI).
     let mut packed: Vec<Value> = Vec::new();
     for i in 0..argc as usize {
         let t = *args.add(i * 2);
@@ -1799,18 +1751,14 @@ pub unsafe extern "C" fn rt_call_closure(
     let Some(f) = entry else {
         rt_panic_at(&format!("internal: closure function `{}` was not registered.", c.0), line);
     };
-    // Call through the uniform ABI: (out, args tag, args pay).
-    // The status is the `failed` slot of the out triple (docs/14's closure row).
-    // The generated function writes the full triple before returning, so the register return carries nothing.
     f(out, l_tag, l_pay);
     unsafe { *out.add(2) }
 }
 
-/// 12.3/10.6 vtable dispatch: interface → `(class, method callee)` rows and class → function address, both registered at program init (the checker builds the tables; codegen emits the registrations, deinit-style).
+/// Interface dispatch tables, registered at init (12.3/10.6).
 static IFACE_ROWS: Mutex<Vec<(String, String, String, String)>> =
     Mutex::new(Vec::new());
-/// Callee name → (arity = number of user params, raw function address).
-/// Method implementations have the uniform direct user ABI (out triple + 2×params), so the address is transmuted per stored arity at dispatch.
+/// Callee name -> (user arity, raw address); methods use the direct user ABI.
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 pub struct IfaceFnPtr(pub *const ());
@@ -1818,7 +1766,6 @@ unsafe impl Send for IfaceFnPtr {}
 unsafe impl Sync for IfaceFnPtr {}
 static IFACE_FNS: Mutex<Vec<(String, usize, IfaceFnPtr)>> = Mutex::new(Vec::new());
 
-/// Register one vtable row: `(iface, class, method) → implementing callee` (own method, inherited, or copied default; checker resolution).
 /// # Safety
 /// pointers must be valid UTF-8 of the given lengths.
 #[no_mangle]
@@ -1845,10 +1792,8 @@ pub unsafe extern "C" fn rt_register_iface_method(
     }
 }
 
-/// Register the function address behind a callee name.
-/// Method implementations use the same uniform user ABI as every generated function (out triple + 2×params); `arity` is the callee's user-param count so dispatch can transmute the raw address to the right shape.
 /// # Safety
-/// pointers must be valid UTF-8 of the given lengths; `f` must have the direct user ABI for `arity` params.
+/// pointers are valid UTF-8; `f` uses the direct user ABI for `arity` params.
 #[no_mangle]
 pub unsafe extern "C" fn rt_register_iface_fn(
     f: IfaceFnPtr,
@@ -1863,10 +1808,8 @@ pub unsafe extern "C" fn rt_register_iface_fn(
     }
 }
 
-/// Dispatch `iface <I> <m>` on a receiver object: look up the receiver's class row for the interface, then call the registered implementation, the native counterpart of the interpreter's table lookup.
-/// Status is the failed slot of the out triple, exactly like `rt_call_closure`.
 /// # Safety
-/// `out` must point at 24 writable bytes; `args` at `2*argc` i64s; the receiver (arg 0) must be a live object box.
+/// `out` has 24 writable bytes; `args` has `2*argc` i64s; arg 0 is a live object box.
 #[no_mangle]
 pub unsafe extern "C" fn rt_call_iface(
     out: *mut i64,
@@ -1879,7 +1822,7 @@ pub unsafe extern "C" fn rt_call_iface(
 ) -> i64 {
     let iface = read_str(iface_ptr, iface_len);
     let method = read_str(method_ptr, method_len);
-    // The receiver's class name: every object value boxes an `Rc<(String, fields)>`; arg 0's payload is that box (same shape `deref_value` consumes).
+    // receiver arg 0 is an object box; its class name keys the vtable
     let recv = unbox(*args.add(0), *args.add(1));
     let Value::Object(object) = recv else {
         rt_panic_at(
@@ -1912,14 +1855,9 @@ pub unsafe extern "C" fn rt_call_iface(
     if code.is_null() {
         rt_panic_at(&format!("internal: method function `{callee}` was not registered."), 0);
     }
-    // The implementing function is a receiver-first user function with the direct call ABI: `(out, t0, p0, t1, p1, …)`.
-    // Every generated function shares it; the registered address is transmuted per stored arity.
-    // Extern "C" calls are arity-fixed at the call site, hence the arity arm (method arities here are receiver + at most a few extras).
     
-    // The implementing function is a receiver-first user function with the direct call ABI: `(out, t0, p0, t1, p1, …)`.
-    // Every generated function shares it.
-    // The pointer is transmuted to the exact fixed arity, never a variadic type: a `…`-typed indirect call sets up arguments under the variadic convention and the generated (fixed-arity) frame misreads them (observed: the receiver's tag landed as 0 while its payload survived).
-    // Failures ride the out triple, read after the call.
+    // direct ABI: (out, t0, p0, ...), returns the failed flag in out[2]
+    // transmute to the exact fixed arity: a variadic call misreads the generated frame
     let a = |i: i64| -> (i64, i64) {
         if i < argc {
             (*args.add((i * 2) as usize), *args.add((i * 2 + 1) as usize))
@@ -1981,14 +1919,10 @@ pub unsafe extern "C" fn rt_call_iface(
             0,
         ),
     };
-    // The failed flag lives in the out triple's third slot (every user function writes it there; the direct call itself returns nothing).
     unsafe { *out.add(2) }
 }
 
-// 14.2 structured tasks + 14.3 channels
 
-/// The task region: closures queued by `start a task`, in spawn order, with their supervision mode.
-/// One queue per program (the script body is the outermost region; a queued task runs at the next join).
 struct Task {
     function: String,
     captures: Vec<Value>,
@@ -1996,11 +1930,9 @@ struct Task {
 }
 thread_local! {
     static TASKS: RefCell<Vec<Task>> = const { RefCell::new(Vec::new()) };
-    /// The first failure of a non-`keep going` task since the last join.
     static TASK_FAILURE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-/// `start a task`: queue the closure value (the closure box's function name plus its captured values, the same shape `rt_call_closure` consumes).
 /// # Safety
 /// `f_pay` must be a live closure box.
 #[no_mangle]
@@ -2032,12 +1964,10 @@ pub unsafe extern "C" fn rt_spawn_task(f_tag: i64, f_pay: i64, keep_going: i64) 
     });
 }
 
-/// Drain queued tasks: run each to completion in spawn order through the uniform closure ABI, then report the first failure supervision did not consume (`keep going`): 1 with the message stored, 0 when all passed.
 fn drain_tasks(line: i64) -> i64 {
     let mut tasks: Vec<Task> = TASKS.with(|q| std::mem::take(&mut *q.borrow_mut()));
     let joined = tasks.len();
     for task in tasks.drain(..) {
-        // The uniform closure ABI: the packed args list is the synthetic function's one parameter (formals first, so a zero-param task body's list is exactly its captures).
         let list = Value::List(Rc::new(task.captures));
         let (l_tag, l_pay) = (Value::TAG_LIST, box_value(list));
         let entry = LAMBDA_FNS
@@ -2089,15 +2019,12 @@ fn drain_tasks(line: i64) -> i64 {
     }
 }
 
-/// `wait for all tasks` / the region's implicit join.
-/// Status is the failed flag (the re-raised first failure), exactly like a failing user call.
 #[no_mangle]
 pub extern "C" fn rt_drain_tasks(line: i64) -> i64 {
     drain_tasks(line)
 }
 
-/// `a channel of T`: build the FIFO queue value, an object-shaped box whose `RefCell<Vec<Value>>` is the queue (interior mutability so copies of the binding share one channel; the name slot carries the element type only for diagnostics).
-/// TAG_OBJECT reuses the object ABI; `format_value` renders a channel by its queued messages.
+/// `a channel of T`: object-shaped FIFO queue (`RefCell<Vec<Value>>`).
 #[no_mangle]
 pub extern "C" fn rt_new_channel(out: *mut i64) {
     unsafe {
@@ -2109,7 +2036,6 @@ pub extern "C" fn rt_new_channel(out: *mut i64) {
     }
 }
 
-/// `send value to channel`: queue a deep copy (values cross the boundary, R-8's teaching form).
 /// # Safety
 /// `ch`/`v` must be live value boxes.
 #[no_mangle]
@@ -2138,9 +2064,6 @@ pub unsafe extern "C" fn rt_send_channel(ch_tag: i64, ch_pay: i64, v_tag: i64, v
     o.1.borrow_mut().push(v);
 }
 
-/// `receive from channel`: dequeue the front message; an empty queue fails.
-/// Native tasks only run at joins, so an empty channel at a receive with no queued work is really empty; the interpreter's join-barrier wait collapses to the same rule.
-/// Status 1 = failed with the message stored.
 /// # Safety
 /// `out` must point at 16 writable bytes; `ch` a live channel box.
 #[no_mangle]
@@ -2182,8 +2105,6 @@ pub unsafe extern "C" fn rt_receive_channel(
     0
 }
 
-/// `map`/`keep` (11.2): one loop in the runtime; `is_map` selects.
-/// The predicate runs via `rt_call_closure` per element; a failing element call propagates (status 1).
 /// # Safety
 /// `out` must point at 24 writable bytes; `args` at `2*argc` i64s.
 #[no_mangle]
@@ -2221,8 +2142,6 @@ pub unsafe extern "C" fn rt_map_list(
     0
 }
 
-/// `combine` (11.2): the fold.
-/// Same failure propagation as `map`.
 /// # Safety
 /// `out` must point at 24 writable bytes.
 #[no_mangle]
@@ -2257,7 +2176,6 @@ pub unsafe extern "C" fn rt_combine_list(
     0
 }
 
-/// `split text and separator` (docs/07's student text set).
 /// # Safety
 /// `out` must point at 16 writable bytes.
 #[no_mangle]
@@ -2286,7 +2204,6 @@ pub unsafe extern "C" fn rt_split_text(
     0
 }
 
-/// `sort`: the same total order as the interpreter (mixed kinds rank by tag rather than crashing: a teaching sort stays total).
 /// # Safety
 /// `out` must point at 16 writable bytes.
 #[no_mangle]
@@ -2334,8 +2251,7 @@ fn value_order(a: &Value, b: &Value) -> std::cmp::Ordering {
 }
 
 // JSON (§19.1)
-/// `json from text`: parse (can fail; the message rides the fail slot).
-/// The value surface: objects→maps, arrays→lists, null→nothing.
+/// Parse JSON: objects -> maps, arrays -> lists, null -> nothing.
 /// # Safety
 /// `out` must point at 16 writable bytes.
 #[no_mangle]
@@ -2368,7 +2284,6 @@ pub unsafe extern "C" fn rt_json_parse(out: *mut i64, t_tag: i64, t_pay: i64, li
     }
 }
 
-/// `json text from value`: format (cannot fail).
 /// # Safety
 /// `out` must point at 16 writable bytes.
 #[no_mangle]
@@ -2407,7 +2322,162 @@ fn json_format_value(v: &Value) -> String {
         }
         Value::Object(_) => "null".to_string(),
         Value::Closure(_) => "null".to_string(),
+        Value::RawPointer(_) | Value::Atomic(..) => "null".to_string(),
     }
+}
+
+/// `parse csv`: rows of text cells; malformed quoting fails through the error slot.
+/// # Safety
+/// `out` must point at 16 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rt_csv_parse(
+    out: *mut i64,
+    t_tag: i64,
+    t_pay: i64,
+    line: i64,
+) -> i64 {
+    let t = unbox(t_tag, t_pay);
+    let Value::Text(s) = t else {
+        rt_panic_at(
+            &format!("`parse csv` needs text, but got {}.", format_value(&t)),
+            line,
+        );
+    };
+    match parse_csv_text(&s) {
+        Ok(rows) => {
+            let value = Value::List(Rc::new(
+                rows.into_iter()
+                    .map(|row| {
+                        Value::List(Rc::new(
+                            row.into_iter()
+                                .map(|cell| Value::Text(Rc::new(cell)))
+                                .collect(),
+                        ))
+                    })
+                    .collect(),
+            ));
+            write_out(out, &value);
+            0
+        }
+        Err(msg) => {
+            rt_set_fail_text(format!("this text is not valid CSV: {msg}"));
+            1
+        }
+    }
+}
+
+/// `csv text from`: rows of text cells to CSV text with a final newline per row.
+/// # Safety
+/// `out` must point at 16 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rt_csv_format(out: *mut i64, r_tag: i64, r_pay: i64) -> i64 {
+    let rows = unbox(r_tag, r_pay);
+    let Value::List(row_values) = rows else {
+        rt_panic_at(
+            &format!(
+                "`csv text from` needs a list of rows, but got {}.",
+                format_value(&rows)
+            ),
+            0,
+        );
+    };
+    let mut rows: Vec<Vec<String>> = Vec::with_capacity(row_values.len());
+    for row in row_values.iter() {
+        let Value::List(cells) = row else {
+            rt_panic_at(
+                &format!(
+                    "`csv text from` needs rows that are lists of text, but got {}.",
+                    format_value(row)
+                ),
+                0,
+            );
+        };
+        let mut cells_out = Vec::with_capacity(cells.len());
+        for cell in cells.iter() {
+            let Value::Text(cell_text) = cell else {
+                rt_panic_at(
+                    &format!(
+                        "`csv text from` needs text cells, but got {}.",
+                        format_value(cell)
+                    ),
+                    0,
+                );
+            };
+            cells_out.push(cell_text.as_str().to_string());
+        }
+        rows.push(cells_out);
+    }
+    write_out(out, &Value::Text(Rc::new(format_csv_rows(&rows))));
+    0
+}
+
+/// # Safety
+/// `out` must point at 16 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rt_env_get(
+    out: *mut i64,
+    n_tag: i64,
+    n_pay: i64,
+    line: i64,
+) -> i64 {
+    let n = unbox(n_tag, n_pay);
+    let Value::Text(name) = n else {
+        rt_panic_at(
+            &format!("`environment variable` needs text, but got {}.", format_value(&n)),
+            line,
+        );
+    };
+    let value = match environment_variable(&name) {
+        Some(v) => Value::Text(Rc::new(v)),
+        None => Value::Nothing,
+    };
+    write_out(out, &value);
+    0
+}
+
+/// # Safety
+/// `out` must point at 16 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rt_env_all(out: *mut i64) -> i64 {
+    let entries: Vec<(Value, Value)> = environment_variables()
+        .into_iter()
+        .map(|(k, v)| (Value::Text(Rc::new(k)), Value::Text(Rc::new(v))))
+        .collect();
+    write_out(out, &Value::Map(Rc::new(entries)));
+    0
+}
+
+/// # Safety
+/// `out` must point at 16 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rt_time_now(out: *mut i64, monotonic: i64) -> i64 {
+    let ms = if monotonic != 0 {
+        monotonic_time_millis()
+    } else {
+        current_time_millis()
+    };
+    write_out(out, &Value::Number(ms));
+    0
+}
+
+/// # Safety
+/// `out` must point at 16 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rt_format_utc(
+    out: *mut i64,
+    m_tag: i64,
+    m_pay: i64,
+    line: i64,
+) -> i64 {
+    let m = unbox(m_tag, m_pay);
+    let Value::Number(ms) = m else {
+        rt_panic_at(
+            &format!("`utc time from` needs a number, but got {}.", format_value(&m)),
+            line,
+        );
+    };
+    write_out(out, &Value::Text(Rc::new(format_utc_millis(ms))));
+    0
 }
 
 fn json_string_lit(s: &str) -> String {
@@ -2594,10 +2664,7 @@ fn json_string(b: &[char], pos: &mut usize) -> Result<String, String> {
     Err("the string never closed".to_string())
 }
 
-// Files (§19.1): every op but `exists`/`size`-ok can fail (13.1).
-/// `op`: 0 read, 1 write, 2 append, 3 delete, 4 exists, 5 size.
-/// `a` is the path; `b` (write/append) the content.
-/// Status 1 = failed.
+/// File op: 0 read, 1 write, 2 append, 3 delete, 4 exists, 5 size; status 1 = failed.
 /// # Safety
 /// `out` must point at 16 writable bytes.
 #[no_mangle]
@@ -2615,7 +2682,7 @@ pub unsafe extern "C" fn rt_file_op(
     let Value::Text(first) = pathv else {
         rt_panic_at("file operations need text paths.", line);
     };
-    // `write file <content> at <path>` carries the content first (the call's first argument); every other op's first argument is the path.
+    // write file puts content first; other ops put the path first
     let (path, content): (Rc<String>, Option<Rc<String>>) = if op == 1 || op == 2 {
         let pv = unbox(b_tag, b_pay);
         let Value::Text(p) = pv else {
@@ -2644,7 +2711,6 @@ pub unsafe extern "C" fn rt_file_op(
             }
         },
         1 | 2 => {
-            // The content was extracted up front (first argument); the path is the `at` argument.
             let Some(text) = content else {
                 rt_panic_at("internal: a write needs content", line);
             };
@@ -2659,8 +2725,7 @@ pub unsafe extern "C" fn rt_file_op(
                     .and_then(|mut f| f.write_all(text.as_ref().as_bytes()))
             }
             .or_else(|e| {
-                // A write into a not-yet-existing folder creates the folder (the files module's teaching rule; the file-organizer project's shape).
-                // Identical in both backends.
+                // write creates missing parent folders (both backends)
                 if e.kind() == std::io::ErrorKind::NotFound {
                     if let Some(parent) = std::path::Path::new(&full).parent() {
                         if std::fs::create_dir_all(parent).is_ok() {
@@ -2696,7 +2761,6 @@ pub unsafe extern "C" fn rt_file_op(
                 0
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Deleting an absent file already did the job.
                 write_out(out, &Value::Boolean(true));
                 0
             }
@@ -2723,13 +2787,8 @@ pub unsafe extern "C" fn rt_file_op(
     }
 }
 
-// Network (M2: the sockets/HTTP surface).
-// Handles are numbers; every op but `port`/`close` can fail (13.1).
-// The failure value is the message text (S-10), so an `attempt` composes over every op exactly as it does over file ops.
-// The message texts mirror the interpreter's net_op exactly (differential parity is a test).
+// network ops (M2): handles are numbers, failures are message text (S-10)
 
-/// The process's open endpoints: one registry per Lagom run (`lagom run` = one process = one registry; the interpreter keeps the same shape in `Interp::{net}`).
-/// Vec-backed so a `static` can construct it (HashMap::new is not const on this toolchain); entries stay small (a program opens a handful of endpoints).
 struct NetTable {
     next: u64,
     listeners: Vec<(u64, std::net::TcpListener, u16)>,
@@ -2742,9 +2801,7 @@ static NET_TABLE: std::sync::Mutex<NetTable> = std::sync::Mutex::new(NetTable {
     conns: Vec::new(),
 });
 
-/// `op`: 0 listen, 1 port, 2 accept, 3 connect, 4 put, 5 take, 6 close.
-/// `a` carries the port/host/text/handle; `b` the second argument where the op needs two (connect's port, put's connection handle).
-/// Status 1 = failed.
+/// Net op: 0 listen, 1 port, 2 accept, 3 connect, 4 put, 5 take, 6 close.
 /// # Safety
 /// `out` must point at 16 writable bytes.
 #[no_mangle]
@@ -2765,8 +2822,6 @@ pub unsafe extern "C" fn rt_net_op(
     let av = unbox(a_tag, a_pay);
     match op {
         0 => {
-            // `open listener at <port>`: bind.
-            // The bound port rides the handle (`port of` reads it back).
             let Value::Number(port) = av else {
                 rt_panic_at(
                     &format!(
@@ -2795,7 +2850,6 @@ pub unsafe extern "C" fn rt_net_op(
             }
         }
         1 => {
-            // `port of <listener>`: the port actually bound.
             let Value::Number(h) = av else {
                 rt_panic_at(
                     &format!(
@@ -2817,7 +2871,6 @@ pub unsafe extern "C" fn rt_net_op(
             }
         }
         2 => {
-            // `expect connection from <listener>`: block until a client arrives; the connection takes the next handle.
             let Value::Number(h) = av else {
                 rt_panic_at(
                     &format!(
@@ -2852,8 +2905,7 @@ pub unsafe extern "C" fn rt_net_op(
             }
         }
         3 => {
-            // `open connection at <port> to <host>`: connect out.
-            // The `at` slot is the port (a `to`-first flowing call does not parse; see the sema dispatch note).
+            // connect: `at` is the port (`to`-first does not parse)
             let Value::Number(port) = av else {
                 rt_panic_at(
                     &format!(
@@ -2891,7 +2943,6 @@ pub unsafe extern "C" fn rt_net_op(
             }
         }
         4 => {
-            // `put <text> at <connection>`: write all the bytes; the result is the byte count.
             let Value::Text(text) = av else {
                 rt_panic_at(
                     &format!("put needs text to send, but got {}.", format_value(&av)),
@@ -2927,8 +2978,6 @@ pub unsafe extern "C" fn rt_net_op(
             }
         }
         5 => {
-            // `take from <connection>`: one blocking read chunk (≤ 64 KiB), as text.
-            // An empty read means the connection closed.
             let Value::Number(h) = av else {
                 rt_panic_at(
                     &format!(
@@ -2965,8 +3014,6 @@ pub unsafe extern "C" fn rt_net_op(
             }
         }
         6 => {
-            // `close <listener or connection>`: stop the endpoint.
-            // Idempotent: closing twice (or a stale handle) does nothing.
             let Value::Number(h) = av else {
                 rt_panic_at(
                     &format!(
@@ -2994,24 +3041,18 @@ pub unsafe extern "C" fn rt_net_op(
     }
 }
 
-// The entry shim, linked into every executable (23.5: platform linker; the driver drives `rustc`, which drives the platform linker)
 
-// The generated program entry (crates/lagom_codegen): `() -> i64`, where the return is the failed flag (all struct-returning conventions stay Cranelift-internal).
-// Not declared in test builds: the rt unit tests exercise the runtime surface itself, not a linked Lagom program.
 #[cfg(not(test))]
 extern "C" {
     fn lagom_main() -> i64;
 }
 
-/// The Rust `main` the driver's shim calls; runs program init then the user script.
-/// Returns the process exit code (0 ok, 1 unhandled failure).
 #[cfg(not(test))]
 #[no_mangle]
 pub extern "C" fn __lagom_start() -> i32 {
     init_random();
     let failed = unsafe { lagom_main() };
-    // 10.4: the program's final drop sweep. lagom_main's locals (every object the script body still held) drop as its frame unwinds, so the last-reference finalizers queue here and run now, whether the program completed or ended with an unhandled failure.
-    // Deterministic cleanup is never skipped (10.4); R-20.3 keeps the bodies from failing.
+    // final drop sweep: queued finalizers run after lagom_main unwinds (10.4)
     drain_deinits();
     if failed == 0 {
         0
@@ -3020,7 +3061,6 @@ pub extern "C" fn __lagom_start() -> i32 {
     }
 }
 
-/// Generated init registers one class's finalizer body by address: the compiled `deinit <class>` function has the one-parameter user ABI, so a drained finalizer is a direct call with the receiver as its argument.
 /// # Safety
 /// `class_ptr/class_len` must be valid UTF-8.
 #[no_mangle]
@@ -3036,8 +3076,7 @@ pub unsafe extern "C" fn rt_register_deinit(
     }
 }
 
-/// Run every finalizable object's `deinit <class>` body once, in creation order, the order a scope-held program releases its objects in.
-/// A finalizer body's own constructions register during the sweep; those entries are discarded after, so a cleanup that allocates finalizable resources cannot recurse the drain (10.4's no-re-entrancy rule).
+/// Run finalizers once in creation order; entries made during the sweep are dropped.
 #[cfg(not(test))] // test builds have no `__lagom_start` caller (cfg above)
 fn drain_deinits() {
     let batch: Vec<ObjectRef> =
@@ -3052,17 +3091,372 @@ fn drain_deinits() {
         let (t, p) = (receiver.tag(), box_value(receiver));
         let mut out = [0i64; 3];
         unsafe { f(out.as_mut_ptr(), t, p) };
-        // R-20.3: the body cannot fail; `out[2]` must be 0.
-        // A nonzero flag here means the checker was bypassed.
-        // Crash.
+        // R-20.3: finalizers cannot fail; a nonzero flag is a checker bug
         if out[2] != 0 {
             rt_panic(
                 "internal: a finalizer body failed, but finalizers cannot fail (R-20.3).",
             );
         }
     }
-    // Constructions inside finalizer bodies land here; drop them (see doc).
     PENDING_DEINITS.with(|q| q.borrow_mut().clear());
+}
+
+// 18.3/9.8: raw memory and arenas; mirrors the interpreter's bounds checks
+
+/// # Safety
+/// `out` must point at 16 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rt_alloc(out: *mut i64, size_tag: i64, size_pay: i64, line: i64) {
+    let sv = unbox(size_tag, size_pay);
+    let Value::Number(n) = sv else {
+        rt_panic_at(
+            &format!("`allocate` needs a number of bytes, but got {}.", format_value(&sv)),
+            line,
+        );
+    };
+    if n < 0 {
+        rt_panic_at(&format!("raw allocation needs 0 or more bytes, got {n}."), line);
+    }
+    if n > 256 * 1024 * 1024 {
+        rt_panic_at(
+            &format!("raw allocation of {n} bytes is larger than the 256 MiB limit."),
+            line,
+        );
+    }
+    let id = MEMORY.with(|m| {
+        let mut m = m.borrow_mut();
+        let id = m.blocks.len();
+        m.blocks.push(RawBlock { bytes: vec![0; n as usize], alive: true });
+        if let Some(frame) = m.arena_frames.last_mut() {
+            frame.push(id);
+        }
+        id
+    });
+    *out = Value::TAG_RAW_POINTER;
+    *out.add(1) = id as i64;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_dealloc(tag: i64, pay: i64, line: i64) {
+    let p = unbox(tag, pay);
+    let Value::RawPointer(id) = p else {
+        rt_panic_at(
+            &format!("`deallocate` needs a raw pointer, but got {}.", format_value(&p)),
+            line,
+        );
+    };
+    let state = MEMORY.with(|m| {
+        let mut m = m.borrow_mut();
+        match m.blocks.get_mut(id) {
+            Some(b) if b.alive => {
+                b.alive = false;
+                b.bytes.clear();
+                0
+            }
+            Some(_) => 1,
+            None => 2,
+        }
+    });
+    match state {
+        0 => {}
+        1 => rt_panic_at("`deallocate` was given a pointer that was already freed.", line),
+        _ => rt_panic_at("`deallocate` was given a pointer that is not a live raw allocation.", line),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_store_raw(
+    p_tag: i64,
+    p_pay: i64,
+    v_tag: i64,
+    v_pay: i64,
+    is_byte: i64,
+    line: i64,
+) {
+    let pv = unbox(p_tag, p_pay);
+    let v = unbox(v_tag, v_pay);
+    let Value::RawPointer(id) = pv else {
+        rt_panic_at(
+            &format!("`store … at` needs a raw pointer, but got {}.", format_value(&pv)),
+            line,
+        );
+    };
+    let Value::Number(n) = v else {
+        rt_panic_at(
+            &format!("a raw store needs a number, but got {}.", format_value(&v)),
+            line,
+        );
+    };
+    if is_byte != 0 {
+        if !(0..=255).contains(&n) {
+            rt_panic_at(&format!("a byte store needs a value from 0 to 255, got {n}."), line);
+        }
+        let state = MEMORY.with(|m| {
+            let mut m = m.borrow_mut();
+            match m.blocks.get_mut(id) {
+                Some(b) if b.alive && !b.bytes.is_empty() => {
+                    b.bytes[0] = n as u8;
+                    0
+                }
+                Some(b) if b.alive => 1,
+                _ => 2,
+            }
+        });
+        match state {
+            0 => {}
+            1 => rt_panic_at("a raw store goes past the end of its allocation.", line),
+            _ => rt_panic_at(
+                "this store used a raw pointer whose allocation is no longer live (it was freed or its arena ended).",
+                line,
+            ),
+        }
+    } else {
+        let state = MEMORY.with(|m| {
+            let mut m = m.borrow_mut();
+            match m.blocks.get_mut(id) {
+                Some(b) if b.alive && b.bytes.len() >= 8 => {
+                    b.bytes[..8].copy_from_slice(&n.to_le_bytes());
+                    0
+                }
+                Some(b) if b.alive => 1,
+                _ => 2,
+            }
+        });
+        match state {
+            0 => {}
+            1 => rt_panic_at("a raw store goes past the end of its allocation.", line),
+            _ => rt_panic_at(
+                "this store used a raw pointer whose allocation is no longer live (it was freed or its arena ended).",
+                line,
+            ),
+        }
+    }
+}
+
+/// # Safety
+/// `out` must point at 16 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rt_load_byte(out: *mut i64, tag: i64, pay: i64, line: i64) {
+    let p = unbox(tag, pay);
+    let Value::RawPointer(id) = p else {
+        rt_panic_at(
+            &format!("`load byte` needs a raw pointer, but got {}.", format_value(&p)),
+            line,
+        );
+    };
+    let state = MEMORY.with(|m| {
+        let m = m.borrow();
+        match m.blocks.get(id) {
+            Some(b) if b.alive && !b.bytes.is_empty() => Some(b.bytes[0] as i64),
+            _ => None,
+        }
+    });
+    match state {
+        Some(byte) => write_out(out, &Value::Number(byte)),
+        None => {
+            let empty = MEMORY.with(|m| m.borrow().blocks.get(id).map_or(false, |b| b.alive));
+            if empty {
+                rt_panic_at("`load byte` read past the end of a zero-length allocation.", line);
+            }
+            rt_panic_at(
+                "`load byte` used a raw pointer whose allocation is no longer live (it was freed or its arena ended).",
+                line,
+            );
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rt_arena_enter(_line: i64) {
+    MEMORY.with(|m| m.borrow_mut().arena_frames.push(Vec::new()));
+}
+
+fn arena_free(ids: Vec<usize>) {
+    MEMORY.with(|m| {
+        let mut m = m.borrow_mut();
+        for id in ids {
+            if let Some(b) = m.blocks.get_mut(id) {
+                b.alive = false;
+                b.bytes.clear();
+            }
+        }
+    });
+}
+
+#[no_mangle]
+pub extern "C" fn rt_arena_exit(_line: i64) {
+    let ids = MEMORY.with(|m| m.borrow_mut().arena_frames.pop());
+    if let Some(ids) = ids {
+        arena_free(ids);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rt_arena_free_all(_line: i64) {
+    let ids = MEMORY.with(|m| {
+        let mut m = m.borrow_mut();
+        m.arena_frames.last_mut().map(|f| f.drain(..).collect::<Vec<_>>())
+    });
+    if let Some(ids) = ids {
+        arena_free(ids);
+    }
+}
+
+// 14.5: atomics; tasks are sequential, so every op is seq-cst
+
+/// # Safety
+/// `out` must point at 16 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rt_atomic_new(out: *mut i64, boolean: i64) {
+    let is_bool = boolean != 0;
+    let id = ATOMICS.with(|t| {
+        let mut t = t.borrow_mut();
+        let id = t.len();
+        t.push(if is_bool { AtomicState::Boolean(false) } else { AtomicState::Number(0) });
+        id
+    });
+    *out = Value::TAG_ATOMIC;
+    *out.add(1) = ((id as i64) << 1) | (is_bool as i64);
+}
+
+/// # Safety
+/// `out` must point at 16 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rt_atomic_load(out: *mut i64, tag: i64, pay: i64, line: i64) {
+    let v = unbox(tag, pay);
+    let Value::Atomic(id, _) = v else {
+        rt_panic_at(
+            &format!("`load` needs an atomic value, but got {}.", format_value(&v)),
+            line,
+        );
+    };
+    let st = ATOMICS.with(|t| t.borrow().get(id).copied());
+    match st {
+        Some(AtomicState::Number(n)) => write_out(out, &Value::Number(n)),
+        Some(AtomicState::Boolean(b)) => write_out(out, &Value::Boolean(b)),
+        None => rt_panic_at("internal: unknown atomic cell.", line),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_atomic_store(tag: i64, pay: i64, v_tag: i64, v_pay: i64, line: i64) {
+    let t = unbox(tag, pay);
+    let v = unbox(v_tag, v_pay);
+    let Value::Atomic(id, _) = t else {
+        rt_panic_at(
+            &format!("atomic `store` needs an atomic value, but got {}.", format_value(&t)),
+            line,
+        );
+    };
+    let st = ATOMICS.with(|a| a.borrow().get(id).copied());
+    let new_state = match (st, &v) {
+        (Some(AtomicState::Number(_)), Value::Number(n)) => AtomicState::Number(*n),
+        (Some(AtomicState::Boolean(_)), Value::Boolean(b)) => AtomicState::Boolean(*b),
+        (Some(AtomicState::Number(_)), other) => rt_panic_at(
+            &format!("this atomic holds a number, but the stored value is {}.", format_value(other)),
+            line,
+        ),
+        (Some(AtomicState::Boolean(_)), other) => rt_panic_at(
+            &format!("this atomic holds a boolean, but the stored value is {}.", format_value(other)),
+            line,
+        ),
+        _ => rt_panic_at("internal: unknown atomic cell.", line),
+    };
+    ATOMICS.with(|a| {
+        let mut a = a.borrow_mut();
+        if let Some(slot) = a.get_mut(id) {
+            *slot = new_state;
+        }
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_atomic_update(tag: i64, pay: i64, d_tag: i64, d_pay: i64, line: i64) {
+    let t = unbox(tag, pay);
+    let d = unbox(d_tag, d_pay);
+    let Value::Atomic(id, _) = t else {
+        rt_panic_at(
+            &format!("`increase atomic` needs an atomic number, but got {}.", format_value(&t)),
+            line,
+        );
+    };
+    let st = ATOMICS.with(|a| a.borrow().get(id).copied());
+    match (st, &d) {
+        (Some(AtomicState::Number(n)), Value::Number(delta)) => {
+            ATOMICS.with(|a| {
+                let mut a = a.borrow_mut();
+                if let Some(AtomicState::Number(slot)) = a.get_mut(id) {
+                    *slot = n.wrapping_add(*delta);
+                }
+            });
+        }
+        (Some(AtomicState::Number(_)), other) => rt_panic_at(
+            &format!("`increase atomic` needs a number to add, but got {}.", format_value(other)),
+            line,
+        ),
+        _ => rt_panic_at(
+            &format!("`increase atomic` needs an atomic number, but got {}.", format_value(&t)),
+            line,
+        ),
+    }
+}
+
+/// # Safety
+/// `out` must point at 16 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rt_atomic_compare_exchange(
+    out: *mut i64,
+    tag: i64,
+    pay: i64,
+    e_tag: i64,
+    e_pay: i64,
+    r_tag: i64,
+    r_pay: i64,
+    line: i64,
+) {
+    let t = unbox(tag, pay);
+    let e = unbox(e_tag, e_pay);
+    let r = unbox(r_tag, r_pay);
+    let Value::Atomic(id, _) = t else {
+        rt_panic_at(
+            &format!("`compare and exchange` needs an atomic value, but got {}.", format_value(&t)),
+            line,
+        );
+    };
+    let st = ATOMICS.with(|a| a.borrow().get(id).copied());
+    let ok = match (st, &e, &r) {
+        (Some(AtomicState::Number(cur)), Value::Number(exp), Value::Number(rep)) => {
+            if cur == *exp {
+                ATOMICS.with(|a| {
+                    let mut a = a.borrow_mut();
+                    if let Some(AtomicState::Number(slot)) = a.get_mut(id) {
+                        *slot = *rep;
+                    }
+                });
+                true
+            } else {
+                false
+            }
+        }
+        (Some(AtomicState::Boolean(cur)), Value::Boolean(exp), Value::Boolean(rep)) => {
+            if cur == *exp {
+                ATOMICS.with(|a| {
+                    let mut a = a.borrow_mut();
+                    if let Some(AtomicState::Boolean(slot)) = a.get_mut(id) {
+                        *slot = *rep;
+                    }
+                });
+                true
+            } else {
+                false
+            }
+        }
+        _ => rt_panic_at(
+            "`compare and exchange` needs an atomic value with expected and replacement values of its own type.",
+            line,
+        ),
+    };
+    write_out(out, &Value::Boolean(ok));
 }
 
 #[cfg(test)]
@@ -3134,7 +3528,6 @@ mod rt_extra_tests_a {
         assert_eq!(Value::Pair(Box::new(num(1)), Box::new(num(2))).tag(), Value::TAG_PAIR);
         let s = Value::Struct(Rc::new(("p".into(), vec![])));
         assert_eq!(s.tag(), Value::TAG_STRUCT);
-        // Objects and closures travel as boxed heap values and currently share the boxed-clone tag.
         let o = Value::Object(Rc::new(("b".into(), RefCell::new(vec![]))));
         assert_eq!(o.tag(), Value::TAG_STRUCT);
         let c = Value::Closure(Rc::new(("%f".into(), vec![])));
@@ -3366,7 +3759,6 @@ mod rt_extra_tests_a {
         assert_eq!(a.0, b.0);
         assert_eq!(format_value(&c), format_value(&c2));
 
-        // Scalars clone unchanged.
         for v in [num(1), dec(1.5), boolv(true), Value::Nothing] {
             assert!(values_equal(&v, &deep_clone(&v)));
         }
@@ -3393,12 +3785,14 @@ mod rt_extra_tests_a {
             B::Contains,
             B::Max,
             B::Min,
+            B::StartsWith,
+            B::EndsWith,
         ];
         for (i, expected) in all.iter().enumerate() {
             assert_eq!(num_to_binop(i as i64), Some(*expected), "index {i}");
         }
         assert_eq!(num_to_binop(-1), None);
-        assert_eq!(num_to_binop(17), None);
+        assert_eq!(num_to_binop(19), None);
         assert_eq!(num_to_binop(100), None);
     }
 }
@@ -3483,7 +3877,6 @@ mod rt_extra_tests_b {
         assert_eq!(format_value(&res(B::Rem, dec(2.5), num(2))), "0.5");
         assert_eq!(format_value(&res(B::Rem, num(5), dec(2.0))), "1");
         assert_eq!(format_value(&res(B::Rem, dec(2.5), dec(2.0))), "0.5");
-        // Unsupported operand combinations produce the ordering error.
         let msg = err(B::Add, num(1), txt("x"));
         assert!(msg.contains("these two values cannot be put in order: 1 and x."), "{msg}");
         assert!(binop(B::Sub, txt("a"), txt("b"), 1).is_err());
@@ -3495,11 +3888,9 @@ mod rt_extra_tests_b {
         assert_eq!(err(B::Div, num(1), num(0)), "cannot divide by zero.");
         assert_eq!(err(B::DivEvenly, num(1), num(0)), "cannot divide evenly by zero.");
         assert_eq!(err(B::Rem, num(1), num(0)), "cannot take the remainder of zero.");
-        // Decimal division by zero follows IEEE, not the integer trap.
         assert_eq!(format_value(&res(B::Div, dec(1.0), dec(0.0))), "infinity");
         assert_eq!(format_value(&res(B::Div, dec(-1.0), dec(0.0))), "-infinity");
         assert_eq!(format_value(&res(B::Div, dec(0.0), dec(0.0))), "not a number");
-        // Euclidean division/remainder with negative operands.
         assert_eq!(format_value(&res(B::DivEvenly, num(17), num(4))), "4");
         assert_eq!(format_value(&res(B::DivEvenly, num(-17), num(4))), "-5");
         assert_eq!(format_value(&res(B::DivEvenly, num(7), num(-2))), "-3");
@@ -3601,7 +3992,6 @@ mod rt_extra_tests_b {
         assert_eq!(compare(B::NotEqual, &list(vec![num(1)]), &list(vec![num(2)])), Some(true));
         assert_eq!(compare(B::Greater, &list(vec![]), &list(vec![])), None);
         assert_eq!(compare(B::Add, &num(1), &num(2)), None);
-        // NaN partial ordering returns None: ordered comparisons refuse, equality falls back to `==`.
         assert_eq!(compare(B::Greater, &dec(f64::NAN), &dec(1.0)), None);
         assert_eq!(compare(B::Less, &dec(f64::NAN), &dec(1.0)), None);
         assert_eq!(compare(B::AtLeast, &dec(f64::NAN), &dec(1.0)), None);
@@ -4215,7 +4605,6 @@ mod rt_extra_tests_e {
         assert_eq!(json_string_lit("a\nb\rc\td"), "\"a\\nb\\rc\\td\"");
         assert_eq!(json_string_lit("\u{1}"), "\"\\u0001\"");
         assert_eq!(json_string_lit("é"), "\"é\"");
-        // rt_json_format wraps the formatted value as text.
         let (vt, vp) = encode_pair(&map(vec![(txt("k"), num(7))]));
         let mut out = [0i64; 3];
         unsafe { rt_json_format(out.as_mut_ptr(), vt, vp) };
@@ -4573,7 +4962,6 @@ mod rt_extra_tests_f {
         rt_lom_unwind();
         assert_eq!(CALL_STACK.with(|s| s.borrow().clone()), vec!["a".to_string()]);
 
-        // With dev off, entry probes record nothing and leave the stack untouched.
         let count = RING.with(|r| r.borrow().len());
         DEV.with(|d| *d.borrow_mut() = false);
         unsafe { rt_lom_entry(f.as_ptr(), f.len() as i64) };
