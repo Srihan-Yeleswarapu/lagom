@@ -1,10 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! 16.2's value-level comptime at M3: evaluate each `at compile time` region with the same interpreter the REPL and tests use, then embed its exported constants into the program's entry so runtime never repeats the work.
-//!
-//! Scope of this slice: exported bindings may be numbers, decimals, text, or booleans (sema refuses anything else with E0409).
-//! Lists, maps, and aggregate constants are the constant-pool slice that follows; the region itself may still build and validate them at compile time.
+//! 16.2 value-level comptime: evaluate `at compile time` regions, embed exports in the entry.
 
 use std::collections::{HashMap, HashSet};
 
@@ -26,8 +23,7 @@ fn compile_time_error(f: &MirFunction, message: String) -> FrontendError {
     )])
 }
 
-/// Builds the MIR that materializes a computed constant, recursing through lists, maps, and pairs.
-/// Scalars are operands; aggregates get a fresh `%comptime` temporary whose construction instructions are emitted before the bind that uses it.
+/// Build MIR for a computed constant; aggregates get a fresh `%comptime` temp.
 struct ConstBuilder<'a> {
     locals: &'a mut Vec<Local>,
     seq: usize,
@@ -94,13 +90,12 @@ impl ConstBuilder<'_> {
                 out.push(Instr::PairNew { dest, first, second, span: self.span });
                 Some(Operand::Local(dest))
             }
-            // Class instances and closures carry identity; sema refuses them as exports (E0409), so this is unreachable for a clean program.
+            // class instances and closures carry identity; sema rejects them (E0409)
             _ => None,
         }
     }
 }
 
-/// Evaluate every comptime region and replace the placeholder bindings in the entry with the computed constants.
 pub fn evaluate(mir: &mut MirProgram, src: &str) -> Result<(), FrontendError> {
     let regions: Vec<MirFunction> = mir
         .items
@@ -114,7 +109,7 @@ pub fn evaluate(mir: &mut MirProgram, src: &str) -> Result<(), FrontendError> {
         return Ok(());
     }
     for f in regions {
-        // A standalone program whose entry is the region: functions stay callable, the runtime script and tests stay out of the way.
+        // standalone program: keep functions callable, drop the script and tests
         let mut tmp = mir.clone();
         tmp.items.retain(|i| matches!(i, MirItem::Function(_)));
         let mut entry = f.clone();

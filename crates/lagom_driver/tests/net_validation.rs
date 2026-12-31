@@ -1,18 +1,8 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The M2 validation gate (docs/10-roadmap.md): "a small HTTP client+server project passes validation".
-//! `validation/http_server.lagom` and `validation/http_client.lagom` run as real processes and runs, and every backend pairing must complete the same HTTP/1.1 exchange:
-//!
-//! - native server with native client,
-//! - native server with interpreted client,
-//! - interpreted server with native client,
-//! - interpreted server with interpreted client.
-//!
-//! The interpreter and the native runtime keep separate net registries with mirrored shapes and messages (`lagom_interp::net_op` ↔ `lagom_rt::rt_net_op`); these pairings assert the observable contract at both ends.
-//!
-//! Coordination: the server serves exactly two connections, so two client runs close its serve loop.
-//! A client that runs before the server binds reports the connect failure and the harness retries it (bounded), so readiness races are absorbed there, never by the programs.
+//! M2 gate: HTTP server and client validation programs across all native/interpreter pairings.
+//! Server serves two connections; clients retry until the server binds.
 
 use std::io::BufRead;
 use std::process::{Command, Stdio};
@@ -22,7 +12,6 @@ use std::time::Duration;
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
-/// The corpus sources.
 fn read_case(name: &str) -> String {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../validation")
@@ -31,8 +20,6 @@ fn read_case(name: &str) -> String {
     std::fs::read_to_string(dir.join(format!("{name}.lagom"))).expect("validation source")
 }
 
-/// Build a native executable from Lagom source (the differential suite's path).
-/// Returns the executable path.
 fn build_native_named(name: &str, src: &str, dev: bool) -> std::path::PathBuf {
     let suffix = if cfg!(windows) { ".exe" } else { "" };
     let n = SEQ.fetch_add(1, Ordering::SeqCst);
@@ -47,7 +34,6 @@ fn build_native_named(name: &str, src: &str, dev: bool) -> std::path::PathBuf {
         .unwrap_or_else(|e| panic!("building `{name}` failed: {e:?}"))
 }
 
-/// Run one native client against the server; returns its combined output.
 fn run_native_client(exe: &std::path::Path) -> String {
     let mut child = Command::new(exe)
         .stdin(Stdio::piped())
@@ -64,8 +50,6 @@ fn run_native_client(exe: &std::path::Path) -> String {
     )
 }
 
-/// The interpreted client run, in-process: the same backend `lagom run --trace` drives.
-/// Returns the program's output lines.
 fn run_interp_client(src: &str) -> Vec<String> {
     let (host, outcome) = lagom_driver::run_interpreted(src, Vec::new(), None);
     assert!(
@@ -76,7 +60,6 @@ fn run_interp_client(src: &str) -> Vec<String> {
     host.stdout
 }
 
-/// The response every client must report, whatever way `take` chunks it.
 fn assert_response(client_lines: &[String]) {
     let out = client_lines.join("\n");
     assert!(
@@ -95,16 +78,13 @@ fn assert_response(client_lines: &[String]) {
 
 const SUCCESS_MARK: &str = "served 2 connections";
 
-/// One pairing.
-/// `port_patch` rewrites the validation sources' port so parallel tests never bind the same one.
+/// One pairing; each test patches the port so parallel runs do not collide.
 fn pairing(server_native: bool, client_native: bool, port: u16) {
     let port = port.to_string();
     let server_src = read_case("http_server").replace("8093", &port);
     let client_src = read_case("http_client").replace("8093", &port);
 
-    // The server side.
-    // Native: a child process (compile → link → bind → accept).
-    // Interpreted: a thread owns the interpreter; the run's output and outcome land on a channel when it completes.
+    // native server is a child process; interpreted server runs on a thread
     enum ServerSide {
         Native(std::process::Child),
         Interpreted(mpsc::Receiver<(Vec<String>, lagom_interp::RunOutcome)>),
@@ -133,7 +113,6 @@ fn pairing(server_native: bool, client_native: bool, port: u16) {
         ServerSide::Interpreted(rx)
     };
 
-    // The client loops: two completed exchanges close the server's loop.
     let mut successes = 0;
     for attempt in 0..200 {
         let lines: Vec<String> = if client_native {
@@ -149,7 +128,7 @@ fn pairing(server_native: bool, client_native: bool, port: u16) {
                 break;
             }
         } else {
-            // Not ready yet (the server is still binding): retry.
+            // server still binding: retry
             assert!(
                 attempt < 199,
                 "the client never completed the exchange: {lines:?}"
@@ -158,9 +137,7 @@ fn pairing(server_native: bool, client_native: bool, port: u16) {
         }
     }
 
-    // The server must now have finished its serve loop and said the marker.
     match server {
-        // Native: read until the pipe closes, then exit.
         ServerSide::Native(mut child) => {
             let mut reader =
                 std::io::BufReader::new(child.stdout.take().expect("server stdout pipe"));
@@ -182,7 +159,6 @@ fn pairing(server_native: bool, client_native: bool, port: u16) {
                 "the native server must serve both connections: {text:?}"
             );
         }
-        // Interpreted: the thread's channel carries the run's full output.
         ServerSide::Interpreted(rx) => {
             let (lines, outcome) = rx.recv().expect("the interp server thread must finish");
             assert!(

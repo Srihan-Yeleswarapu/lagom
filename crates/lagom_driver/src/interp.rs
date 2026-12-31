@@ -1,21 +1,12 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The interpreter back end (tests; LOM failure reports).
-//! It runs the program's script body or its `test` blocks on the MIR in dev mode, where the LOM probes are live and an unhandled failure produces the failure report.
-//! It shares the front end with the native backend, so semantics cannot drift.
-//!
-//! Every entry point is a projection of one execution core (`run_full`), which front-ends the source, runs it once, and returns the host (output), the outcome, and the instrumented interpreter (the LOM ring).
-//! The projections exist so each caller reads as its intent; none of them runs the program twice.
+//! Interpreter backend: runs programs and tests on MIR; dev mode records the LOM ring.
 
 use crate::pipeline::{self, Frontend, FrontendError};
 use lagom_mir;
 
-/// The execution core.
-/// Runs an already-front-ended program once and returns the host (buffered output), the run outcome, and the interpreter itself.
-/// In dev mode the interpreter owns the LOM event ring (26.5's probes) and the entry frame's final named locals (26.4's REPL data).
-/// Every other runner in this module is a projection of this one; none runs the program twice.
-/// Callers that already front-ended (an entry check, a compile timer) hand the `Frontend` here instead of paying for it again.
+/// One execution core; every other runner projects from it and none runs twice.
 pub fn run_fe(
     fe: Frontend,
     src: &str,
@@ -25,8 +16,7 @@ pub fn run_fe(
     run_fe_with_profile(fe, src, stdin, seed, false)
 }
 
-/// The profiled projection: the same one execution as [`run_fe`], with per-function inclusive timing enabled before the program starts.
-/// Only `lagom profile` uses this; ordinary dev/debug runs pay no clock cost.
+/// Profiled projection of the same single execution (timing enabled).
 pub fn run_fe_profiled(
     fe: Frontend,
     src: &str,
@@ -55,8 +45,7 @@ fn run_fe_with_profile(
     (host, outcome, it)
 }
 
-/// One execution of the program from source: front end it, run it once on the core.
-/// `Err` reports the front-end rejection for the caller to render.
+/// Front-end the source and run it once; `Err` reports a front-end rejection.
 pub fn run_full(
     src: &str,
     stdin: Vec<String>,
@@ -67,7 +56,7 @@ pub fn run_full(
     Ok(run_fe(fe, src, stdin, seed))
 }
 
-/// Run the program's script body on the interpreter (the caller checked the source already; a front-end error here is a caller bug).
+/// Run the script body; the caller already checked the source, so a front-end error is a caller bug.
 pub fn run_interpreted(
     src: &str,
     stdin: Vec<String>,
@@ -79,8 +68,7 @@ pub fn run_interpreted(
     (host, outcome)
 }
 
-/// The trace projection of one execution: the LOM event timeline (`--trace`'s step/value history; 26.5: what the program did, in order, with the values it bound), together with the run's output and outcome from that one execution.
-/// Interpreter and native share the renderer through `lagom_mir`.
+/// Trace projection of one execution: event timeline, output, and outcome.
 pub fn run_traced_fe(
     fe: Frontend,
     src: &str,
@@ -105,28 +93,20 @@ pub fn run_traced_fe(
     (lagom_mir::trace_report(ring, &ended, src), host, outcome)
 }
 
-/// The trace timeline from source: the projection for a caller that wants just the post-mortem view (the tests, and anything without an entry/has_entry check to do first).
-/// `None` when the front end rejects the source.
+/// Trace timeline from source; `None` when the front end rejects it.
 pub fn run_traced(src: &str, stdin: Vec<String>, seed: Option<u64>) -> Option<lagom_mir::TraceReport> {
     let fe = pipeline::frontend(src).ok()?;
     Some(run_traced_fe(fe, src, stdin, seed).0)
 }
 
-/// Whether the program needs stdin: the interpreter's host pre-reads stdin (it cannot interact mid-run), so reading it eagerly blocks on a terminal until EOF.
-/// The CLI therefore asks this before running with `--trace`.
-///
-/// Known limitation, accepted for M0: this is a source-text heuristic.
-/// The word `ask` anywhere (a comment, a string literal) counts.
-/// A false positive only consumes piped or redirected input; a false negative would hang an interactive run, so the heuristic errs on the visible side.
+/// True when the source contains the word `ask` (source-text heuristic).
+/// `--trace` asks this first because the host pre-reads stdin; a false positive only consumes piped input.
 pub fn needs_input(src: &str) -> bool {
-    // The word `ask` (comments, strings, any word position), matching the documented heuristic.
-    // This is not a substring test: `task` must not read stdin (14.2's `start a task` made the substring form hang every task program on the traced path).
+    // word `ask`, not substring: `task` must not read stdin (14.2)
     src.split(|c: char| !c.is_alphanumeric()).any(|w| w == "ask")
 }
 
-/// Per-function call counts from one dev run: `lagom profile`'s data (26.5's events, M2's teaching profiler).
-/// A profiled run supplies its own exact counters, independent of the bounded ring's eviction; other dev runs fall back to the ring events.
-/// The counts come from the run the caller just showed (pass the returned `Interp`), not from a second execution.
+/// Per-function call counts from one dev run (`lagom profile`).
 pub fn call_counts(
     it: &lagom_interp::Interp,
 ) -> Option<Vec<(String, u64)>> {
@@ -146,7 +126,6 @@ pub fn call_counts(
     Some(counts)
 }
 
-/// Run every `test` block (S-12) on the interpreter, in declaration order.
 pub fn run_tests_interpreted(src: &str, seed: Option<u64>) -> Vec<lagom_interp::TestOutcome> {
     let Ok(mut fe) = pipeline::frontend(src) else {
         panic!("front-end error reaching the interpreter")
@@ -337,7 +316,6 @@ mod coverage_tests {
         let rendered = format!("{report}");
         assert!(rendered.contains("call double (`n` = 3)"), "{rendered}");
         assert!(rendered.contains("`double` returned 6"), "{rendered}");
-        // Two calls, each with entry and exit steps.
         assert_eq!(rendered.matches("call double").count(), 2, "{rendered}");
         assert_eq!(rendered.matches("`double` returned").count(), 2, "{rendered}");
     }

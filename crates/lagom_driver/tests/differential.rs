@@ -1,21 +1,14 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! Differential backend testing, live (docs/10-roadmap.md M2 gate; doc 08 §10 "differential backend testing from M2").
-//! Every validation project, the corpus the milestones are gated on, runs through both backends: the interpreter (dev run, seeded) and the native Cranelift build in both dev and release mode.
-//! The observed behavior must agree byte-identically: same stdout lines, same exit code, same outcome shape.
-//! A semantics change that a backend does not share cannot merge.
-//!
-//! Determinism rules, the same contract the replay story uses (26.5): `random` is pinned by the seed (interpreter `Host::with_seed`, native the `LAGOM_SEED` env var, the same value on both sides), `ask` is fed a scripted stdin that terminates every loop the program can enter, and file-working programs run in their own fresh directory via `Host::workdir` / the process `current_dir`, so runs cannot observe each other.
+//! Differential backend tests: every validation program must match on interpreter and native (dev + release).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// The pinned seed: every backend runs the same random sequence.
 const SEED: u64 = 42;
 
-/// The validation corpus root (`crates/lagom_driver/../../validation`).
 fn validation_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../validation")
@@ -23,7 +16,6 @@ fn validation_dir() -> PathBuf {
         .expect("validation dir")
 }
 
-/// One corpus program: name (file stem), scripted stdin, and fixture files the program reads or writes.
 struct Case {
     name: &'static str,
     stdin: String,
@@ -31,7 +23,7 @@ struct Case {
 }
 
 fn cases() -> Vec<Case> {
-    // Guesses 1..=100 in order: the guessing game finishes for any secret the seeded run draws, so termination never depends on the seed.
+    // guesses 1..=100: the game ends for any seeded secret
     let guesses = {
         let mut s = String::new();
         for n in 1..=100 {
@@ -40,19 +32,16 @@ fn cases() -> Vec<Case> {
         }
         s
     };
-            // Eleven `look`s: the lamp-oil meter reaches zero on iteration 10, the
-        // dark wins, and the adventure loop exits in every room the seed draws.
+            // eleven `look`s: lamp oil hits zero at 10, so the loop exits for every seed
     let looks = "look\n".repeat(11);
     vec![
         Case { name: "smoke", stdin: String::new(), fixtures: &[] },
-        // Two numbers and a division: fixes the decimal rendering.
+        // two numbers and a division pin the decimal rendering
         Case { name: "calculator", stdin: "3\n14\ndivide\n".into(), fixtures: &[] },
-        // Answers one per `ask`; every answer correct, in order.
         Case { name: "quiz", stdin: "12\nparis\n12\n".into(), fixtures: &[] },
         Case { name: "guessing_game", stdin: guesses, fixtures: &[] },
         Case { name: "text_adventure", stdin: looks, fixtures: &[] },
-        // A manifest of good rows (files that exist), one row whose file is missing (the failure branch), and one malformed row (the broken kind).
-        // The report and the moved counts are then fully pinned.
+        // rows cover good, missing-file, and malformed paths
         Case {
             name: "file_organizer",
             stdin: String::new(),
@@ -65,7 +54,7 @@ fn cases() -> Vec<Case> {
                 ("shopping.txt", "apples\nbread\n"),
             ],
         },
-        // A header, two well-formed rows (one with a quoted comma, which exercises quote parity), and one ragged row (the refusal path).
+        // rows: quoted comma and a ragged row (refusal path)
         Case {
             name: "csv_parser",
             stdin: String::new(),
@@ -74,16 +63,14 @@ fn cases() -> Vec<Case> {
                 "name,age,city\ngrace,26,dhaka\n\"ada, queen\",36,england\nbo,12\n",
             )],
         },
-        // 11.3's `does iterable` walk: the class poll reaches the interp's vtable dispatch and the native `rt_call_iface`, and a plain list walk rides the M0 desugaring.
-        // Any backend that drops the polled loop diverges here byte-for-byte.
+        // 11.3 iterable walk exercises the class poll on both backends
         Case { name: "iterator", stdin: String::new(), fixtures: &[] },
-        // The D-35 numeric suite (the benchmark program, D-35/D-8): its compiled result is a pure integer fold, so the two backends disagreeing here would be a grading failure in the arithmetic contract.
-        // Interpreted once at test scale; the benchmark number itself stays the D-35 measurement's job.
+        // D-35 numeric suite: integer fold must agree across backends
         Case { name: "d35_overflow", stdin: String::new(), fixtures: &[] },
     ]
 }
 
-/// The interpreter's outcome as the CLI reports it (`errors/args.rs report_outcome`): Completed = 0, Failed = 1, Panicked = 101.
+/// CLI exit codes: completed 0, failed 1, panic 101.
 fn outcome_code(outcome: &lagom_interp::RunOutcome) -> i32 {
     match outcome {
         lagom_interp::RunOutcome::Completed => 0,
@@ -92,8 +79,7 @@ fn outcome_code(outcome: &lagom_interp::RunOutcome) -> i32 {
     }
 }
 
-/// Run the program on the interpreter in `dir`, pinned seed, scripted stdin.
-/// Mirrors `lagom_driver::run_fe` (`Interp::dev`, the LOM ring live) with the workdir pinned so file programs stay in their own sandbox.
+/// Run the program on the interpreter in `dir` with the pinned seed and stdin.
 fn run_interpreted_in(src: &str, stdin: Vec<String>, dir: &Path) -> (Vec<String>, i32, String) {
     let mut fe = match lagom_driver::frontend(src) {
         Ok(fe) => fe,
@@ -115,8 +101,7 @@ fn run_interpreted_in(src: &str, stdin: Vec<String>, dir: &Path) -> (Vec<String>
     )
 }
 
-/// Build and run the native backend in `dev`/release mode inside `dir`, pinned seed, scripted stdin.
-/// Returns (exit code, stdout).
+/// Build and run the native backend in `mode` inside `dir`; returns (exit code, stdout).
 fn run_native_in(src: &str, name: &str, dev: bool, dir: &Path, stdin: &str) -> (i32, String) {
     let suffix = if cfg!(windows) { ".exe" } else { "" };
     let out = std::env::temp_dir().join(format!(
@@ -149,8 +134,7 @@ fn run_native_in(src: &str, name: &str, dev: bool, dir: &Path, stdin: &str) -> (
     )
 }
 
-/// Byte-identical backend agreement for every corpus program.
-/// The net validation programs (`http_server`, `http_client`) are deliberately absent: they need a coordinated peer process and are covered by `net_validation.rs` instead.
+/// Every corpus program matches across backends (net programs are in net_validation.rs).
 #[test]
 fn validation_corpus_agrees_on_every_backend() {
     let corpus = validation_dir();
@@ -176,9 +160,7 @@ fn validation_corpus_agrees_on_every_backend() {
         let (dev_code, dev_out) = run_native_in(&src, case.name, true, &dir, &case.stdin);
         let (rel_code, rel_out) = run_native_in(&src, case.name, false, &dir, &case.stdin);
 
-        // The interpreter buffers `say` fragments as separate `host.stdout` entries and the CLI's `--trace` projection adds a newline per entry, while the native binary appends the say newline itself.
-        // So the placement of newlines between fragments belongs to the projection, not the semantics (it is pinned per-feature by the `assert_says` suite).
-        // The differential invariant is therefore: the same text in the same order, newline-normalized, and the same exit code on every backend.
+        // interpreter buffers `say` fragments and `--trace` adds newlines; compare newline-normalized text and exit code
         fn canonical(a: &str) -> String {
             a.chars().filter(|c| *c != '\n').collect()
         }

@@ -1,47 +1,38 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The shared front end (doc 08's stage discipline): source → parse → check → HIR → MIR → (verify).
-//! One module owns the pipeline, so the stages are composed exactly once.
-//! Every backend (native, interpreter, tests) consumes the same output, so diagnostics and semantics cannot drift.
+//! Shared front end: source -> parse -> check -> HIR -> MIR (doc 08 §5).
 
 use lagom_diagnostics::{Diagnostic, SourceFile, Verbosity};
 use lagom_mir::MirProgram;
 
-/// Everything the back ends consume, produced by the shared front end.
 pub struct Frontend {
     pub mir: MirProgram,
-    /// Whether the program has a script body (top-level statements): the thing `lagom run` executes.
-    /// `false` for test-only or library files.
     pub has_entry: bool,
-    /// How many `test` blocks the program declares (0 when none).
     pub test_count: usize,
 }
 
-/// A compilation that stopped before code could run.
 #[derive(Debug)]
 pub enum FrontendError {
-    /// Source-level errors (parse or check), rendered for the user.
+    /// source errors, already rendered
     Diagnostics(Vec<Diagnostic>),
-    /// An internal invariant failure (verifier, lowering).
-    /// Never the user's fault; reported with the stage named.
+    /// internal bug (verifier/lowering), reported with the stage named
     Internal { stage: &'static str, message: String },
-    /// A toolchain/environment failure (missing runtime rlib, rustc, unwritable output).
-    /// This is the user's setup, not a compiler bug.
+    /// setup problem: missing runtime rlib, rustc, or unwritable output
     Tool(String),
 }
 
-/// Parse and check a program; stops at the first failing stage so the user sees the errors of one stage at a time (doc 08's stage discipline).
+/// Parse and check; stops at the first failing stage.
 pub fn frontend(src: &str) -> Result<Frontend, FrontendError> {
     let (program, parse_diags) = lagom_parser::parse(src);
-    // The parser only emits errors, so any diagnostic blocks the pipeline.
+    // parser only emits errors, so any diagnostic blocks the pipeline
     if !parse_diags.is_empty() {
         return Err(FrontendError::Diagnostics(parse_diags));
     }
     let checked = lagom_sema::check(&program, src);
     let diags = &checked.diags.items;
     if diags.iter().any(|d| is_error(d)) {
-        // Keep only errors and the notes attached to them: warnings during a failing compile are noise.
+        // keep errors and their notes; warnings are noise during a failing compile
         let errors: Vec<Diagnostic> = diags.iter().filter(|d| is_error(d)).cloned().collect();
         return Err(FrontendError::Diagnostics(errors));
     }
@@ -50,7 +41,7 @@ pub fn frontend(src: &str) -> Result<Frontend, FrontendError> {
     if let Err(message) = lagom_mir::verify(&mir) {
         return Err(FrontendError::Internal { stage: "MIR verify", message });
     }
-    // 16.2: compile-time regions run here, before any backend sees the program; their exported constants are embedded into the entry.
+    // 16.2: run compile-time regions before any backend sees the program
     crate::comptime::evaluate(&mut mir, src)?;
     let has_entry = mir
         .items
@@ -68,12 +59,10 @@ fn is_error(d: &Diagnostic) -> bool {
     matches!(d.severity, lagom_diagnostics::Severity::Error)
 }
 
-/// Render diagnostics the way the student CLI shows them (00 §26.2).
 pub fn render_diagnostics(file_name: &str, src: &str, diags: &[Diagnostic]) -> String {
     render_diagnostics_in(file_name, src, diags, Verbosity::Student)
 }
 
-/// Render diagnostics in a chosen verbosity mode (00 §26.2, docs/14 G-23).
 pub fn render_diagnostics_in(
     file_name: &str,
     src: &str,
@@ -150,7 +139,7 @@ mod coverage_tests {
 
     #[test]
     fn frontend_parse_error_stops_before_the_checker() {
-        // A lexical failure on line 1 and an unknown name on line 2: only the parse stage reports.
+        // only the parse stage reports; its errors hide the line 2 name error
         let err = frontend("say 'hi'\nsay mystery\n").err().expect("expected error");
         let codes = codes(&err);
         assert!(
@@ -181,7 +170,7 @@ mod coverage_tests {
 
     #[test]
     fn frontend_accepts_a_program_with_only_a_shadowing_warning() {
-        // W0332 is a warning: shadowing the attempt-bound name is allowed, so the pipeline proceeds.
+        // W0332 is a warning: shadowing the attempt-bound name still compiles
         let src = "make result equal to 1\nsay result\n";
         let fe = frontend(src).expect("warnings are not errors");
         assert!(fe.has_entry);
@@ -295,7 +284,7 @@ mod coverage_tests {
         let start = src.find("mystery").unwrap();
         let d = Diagnostic::error("E0344", "unknown", Span::new(start, start + 7));
         let expert = render_diagnostics_in("f.lagom", src, std::slice::from_ref(&d), Verbosity::Expert);
-        // `say "café" and ` is 15 characters (é counts as one) so `mystery` starts at column 16.
+        // é counts as one char: `mystery` starts at column 16
         assert_eq!(expert, "E0344: unknown at f.lagom:2:16\n\n");
     }
 }

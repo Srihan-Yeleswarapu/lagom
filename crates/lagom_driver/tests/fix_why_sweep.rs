@@ -1,26 +1,18 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The fix-why sweep (M2's causal guarantee, whole-surface): every code the compiler actually emits is triggered by an intentionally broken program (probed against the real binary), rendered through the real student renderer, and checked for the one property that can rot silently: a fix-why footer that merely restates the error line, a tautology that looks like a justification and teaches nothing.
-//! The renderer's fallback guard is tested separately; this file pins the hand-written explicit whys, so a future `with_fix_why("…the same sentence as the message…")` fails CI here.
-//!
-//! Coverage (every code with a `with_fix` in lexer/parser/sema, plus every code reachable from this broken-program corpus):
-//! - lexer  E0101 E0102 E0105 E0108  (indentation / quote / unknown word)
-//! - parser E0201–E0206, E0208–E0210 (structure/ambiguity/conversion forms)
-//! - sema   E0208, E0302, E0330–E0394 minus E0376 (the whole language check) E0376 is covered by construction (a duplicate finalizer parses to the code) though it carries no fix; X-codes have no emitters (the explain index's R-lesson rows are runtime failure reports, not compile errors).
+//! Fix-why sweep (M2): every emitted code must have a causal footer, not a restatement.
+//! Covers every code with `with_fix` in lexer, parser, and sema.
 
 use lagom_diagnostics::{SourceFile, Severity, Verbosity};
 
-/// One broken program per code, each probed to emit exactly that code.
 fn trigger(code: &str) -> &'static str {
     match code {
-        // lexer: indentation, quotes, unknown words
         "E0101" => "say 5 @ x\n\tif true\n        say 1\n",
         "E0102" => "if true\n say 1\n",
         "E0105" => "say \"oops\n",
         "E0108" => "make sum equal to 1 +\n2\nsay sum\n",
 
-        // parser: structure & ambiguity
         "E0201" => "make score 10\n",
         "E0202" => "if x is greater than 3\nsay \"a\"\n",
         "E0203" => "say greet who, \"!\"\n",
@@ -31,7 +23,6 @@ fn trigger(code: &str) -> &'static str {
         "E0209" => "make x equal to bigger of a and b or c\n",
         "E0210" => "make count equal to 2\nsay count is less than 3\n",
 
-        // sema: the whole language check (E0330–E0394)
         "E0302" => "make answer equal to ask \"pick: \"\nsay number from answer\n",
         "E0330" => "make count equal to 1\nmake count equal to 2\nsay count\n",
         "E0331" => "make total equal to 1\nmake total score equal to 2\nsay total score\n",
@@ -96,8 +87,6 @@ fn trigger(code: &str) -> &'static str {
     }
 }
 
-/// Every code the compiler emits at check time.
-/// Keep in step with the emitters; the test below fails if a trigger does not produce its code.
 const EMITTED: &[&str] = &[
     "E0101", "E0102", "E0105", "E0108",
     "E0201", "E0202", "E0203", "E0204", "E0205", "E0206", "E0208", "E0209", "E0210",
@@ -111,7 +100,6 @@ const EMITTED: &[&str] = &[
     "E0384", "E0390", "E0391", "E0393", "E0394",
 ];
 
-/// All errors a source produces across the whole front end.
 fn all_errors(src: &str) -> Vec<lagom_diagnostics::Diagnostic> {
     let (ast, parse_diags) = lagom_parser::parse(src);
     if !parse_diags.is_empty() {
@@ -128,7 +116,6 @@ fn all_errors(src: &str) -> Vec<lagom_diagnostics::Diagnostic> {
         .collect()
 }
 
-/// The rendered student page for `code`'s diagnostic.
 fn page_for(src: &str, code: &str) -> String {
     let diags = all_errors(src);
     let d = diags
@@ -144,7 +131,6 @@ fn page_for(src: &str, code: &str) -> String {
     Verbosity::Student.render(&file, d)
 }
 
-/// Normalized word bag: punctuation removed, lowercase, sorted words.
 fn bag(t: &str) -> Vec<String> {
     let mut words: Vec<String> = t
         .chars()
@@ -157,8 +143,7 @@ fn bag(t: &str) -> Vec<String> {
     words
 }
 
-/// Jaccard-style containment: does `a` mostly repeat inside `b`?
-/// 1.0 = a perfect word-for-word restatement (a tautology).
+/// Containment of `a`'s words in `b`: 1.0 = exact word-for-word restatement.
 fn restatement_score(a: &str, b: &str) -> f64 {
     let (wa, wb) = (bag(a), bag(b));
     if wa.is_empty() {
@@ -168,22 +153,20 @@ fn restatement_score(a: &str, b: &str) -> f64 {
     overlap as f64 / wa.len() as f64
 }
 
-/// The whole point of this file: render every emitted code's diagnostic and assert that any printed fix-why footer carries causal content beyond the error line and the explanation.
-/// A footer that a reader could have produced by copying the error is a tautology; it must not ship.
+/// Every emitted code's footer must add causal content beyond the error line.
 #[test]
 fn fix_why_footers_add_causes_not_restatements() {
     let mut failures = Vec::new();
     for code in EMITTED {
         let page = page_for(trigger(code), code);
         let Some(footer) = page.split("This fixes it because: ").nth(1) else {
-            continue; // no fix or no footer — nothing to check
+            continue; // no fix or no footer: nothing to check
         };
         let footer = footer.lines().next().unwrap_or("").trim();
         if footer.is_empty() {
             failures.push(format!("{code}: empty fix-why footer"));
             continue;
         }
-        // The footer must not restate the error line …
         let message_line = page
             .lines()
             .nth(2)
@@ -191,7 +174,6 @@ fn fix_why_footers_add_causes_not_restatements() {
             .trim()
             .to_string();
         let against_message = restatement_score(footer, &message_line);
-        // … and must not restate the explanation paragraph either (a paraphrase of the rule is still not a justification of the fix).
         let explanation = page
             .split("\n\n")
             .find(|p| {
@@ -222,10 +204,10 @@ fn fix_why_footers_add_causes_not_restatements() {
     );
 }
 
-/// The corpus itself cannot rot: every code with an explicit fix in the compiler must print a footer (the M2 rule: a suggestion ships with its reason), so a silently dropped explanation shows up here, not in a student's terminal.
+/// Every code with an explicit fix must print a footer.
 #[test]
 fn every_fixed_diagnostic_prints_a_footer() {
-    // Codes whose fix legitimately renders without a footer: the fix is an example fragment (`For example: …`) or a pointer, and the page carries the reasoning elsewhere (notes/explanation), reviewed in-place here.
+    // codes whose fix renders without a footer (example fragment or pointer); reviewed here
     const FOOTERLESS: &[&str] = &["E0101", "E0102", "E0105", "E0108", "E0205", "E0207", "E0210"];
     let mut missing = Vec::new();
     for code in EMITTED {
@@ -244,8 +226,7 @@ fn every_fixed_diagnostic_prints_a_footer() {
     );
 }
 
-/// The detector itself cannot rot: a word-for-word copy must score as a restatement, and a footer with genuinely different words must not.
-/// If this ever fails, the sweep's verdicts mean nothing.
+/// Detector self-check: a word-for-word copy scores as restatement, a paraphrase does not.
 #[test]
 fn the_tautology_detector_detects_tautologies() {
     let error_line = "This player is missing its `score` field.";
@@ -263,7 +244,7 @@ fn the_tautology_detector_detects_tautologies() {
     assert_eq!(restatement_score("", error_line), 0.0);
 }
 
-/// One full end-to-end page, asserted in full, so the sweep's mechanics are visible: E0337's footer must carry the causal content (the caller's knowledge) that the fix rests on, not the error line restated.
+/// Full E0337 page: footer carries the caller knowledge, not a restated error.
 #[test]
 fn the_footer_contract_is_visible_on_a_real_page() {
     let page = page_for(trigger("E0337"), "E0337");

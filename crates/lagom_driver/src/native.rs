@@ -1,38 +1,30 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The native back end: source → object → executable.
-//! It owns everything about producing a binary: codegen, the runtime rlib search order (including the rustc-version stamp that keeps shipped rlibs usable), the rustc link step, and the scratch build directory's lifecycle.
+//! Native backend: source -> object -> executable, runtime rlib lookup, and the rustc link step.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::pipeline::{frontend, FrontendError};
 
-/// The compiled object plus the front-end facts `lagom run` needs to report on a program with nothing to execute (test-only files).
+/// Compiled object plus front-end facts for test-only programs.
 pub struct CompiledObject {
     pub object: Vec<u8>,
-    /// Whether the program has a script body: the thing `run` executes.
     pub has_entry: bool,
-    /// How many `test` blocks the program declares.
     pub test_count: usize,
-    /// 17.2: system libraries the declared C calls link against, as linker names (`sqlite3`, `m`) in stable order.
-    /// Empty without C calls.
+    /// 17.2: system libraries to link (`sqlite3`, `m`), in order.
     pub link_libraries: Vec<String>,
-    /// 17.3: the C-ABI exports, in declaration order.
     pub exports: Vec<lagom_lir::LirExport>,
+    pub export_structs: Vec<lagom_lir::LirExportStruct>,
 }
 
-/// Compile source all the way to a native object file.
-///
-/// `no_pdb` controls whether debug-info emission is discarded at the object level.
-/// The default for user-facing builds is `true`: do not produce a `.pdb` unless the caller passes `--pdb`.
+/// `no_pdb` drops debug info at object level (default true).
 pub fn compile_object(src: &str, dev: bool, no_pdb: bool) -> Result<CompiledObject, FrontendError> {
     compile_object_target(src, dev, no_pdb, None)
 }
 
-/// Compile to an object for a specific target triple (or the host when `target` is `None`).
-/// This is the cross-target codegen path; linking an executable still requires a runtime built for that target.
+/// Cross-target object compile; linking still needs a runtime for that target.
 pub fn compile_object_target(
     src: &str,
     dev: bool,
@@ -40,8 +32,7 @@ pub fn compile_object_target(
     target: Option<&str>,
 ) -> Result<CompiledObject, FrontendError> {
     let mut fe = frontend(src)?;
-    // 26.5 / D-32: observability is a build mode, not a flag.
-    // The same pass the interpreter runs is applied here before lowering, so a native dev build records provenance and failures; release strips every probe and stays silent (the release-identity invariant doc 08 owns).
+    // 26.5/D-32: dev records provenance, release strips all probes (doc 08)
     lagom_mir::instrument(
         &mut fe.mir,
         if dev {
@@ -50,12 +41,15 @@ pub fn compile_object_target(
             lagom_mir::LomConfig::RELEASE
         },
     );
+    let target_is_windows = target.map(|t| t.contains("windows")).unwrap_or(cfg!(windows));
     let link_libraries: Vec<String> = if fe.mir.first_foreign_call().is_some() {
         let mut libs: Vec<String> = fe
             .mir
             .foreign
             .iter()
             .map(|f| f.library.strip_prefix("lib").unwrap_or(&f.library).to_string())
+            // C and math routines live in the CRT/MSVC libraries on Windows
+            .filter(|lib| !(target_is_windows && (lib == "c" || lib == "m")))
             .collect();
         libs.sort();
         libs.dedup();
@@ -63,7 +57,7 @@ pub fn compile_object_target(
     } else {
         Vec::new()
     };
-    // LIR bakes 1-based line numbers into traps from the source text.
+    // LIR traps carry 1-based source lines
     lagom_lir::set_source(src);
     let lir = lagom_lir::lower(&fe.mir, dev);
     let object =
@@ -77,10 +71,11 @@ pub fn compile_object_target(
         test_count: fe.test_count,
         link_libraries,
         exports: lir.exports.clone(),
+        export_structs: lir.export_structs.clone(),
     })
 }
 
-/// The rustc shim that becomes a Lagom binary's `main`: init the runtime, run the program, exit with its code (23.5: the driver drives the platform linker through rustc).
+/// Generates the rustc shim that becomes `main`: init, run, exit with code.
 const SHIM: &str = r#"
 fn main() {
     let code = lagom_rt::__lagom_start();
@@ -88,14 +83,11 @@ fn main() {
 }
 "#;
 
-// The rustc-version stamp
+// rustc-version stamp
 
-/// Crate metadata is rustc-version-specific: linking an rlib built by a different rustc dies with E0514.
-/// A package built by CI's rustc can never link under the user's rustc unless the versions match, so every shipped (or refreshed) bundle carries `lib/lagom/rustc.txt`.
-/// A bundle from a different rustc is treated as unusable rather than mislinked.
+/// rlibs are rustc-version-specific (E0514); shipped bundles carry `lib/lagom/rustc.txt`.
 const RUSTC_STAMP: &str = "rustc.txt";
 
-/// The exact compiler a bundle must have been built by to link here.
 fn local_rustc() -> Option<String> {
     let out = Command::new("rustc")
         .arg("--version")
@@ -108,18 +100,8 @@ fn local_rustc() -> Option<String> {
     Some(text.trim().to_string())
 }
 
-/// Locate the Lagom runtime rlib, building it in an isolated target directory when missing or stale.
-/// `LAGOM_RT_LIB` overrides the location; it is the escape hatch for installed builds of the CLI.
-///
-/// The isolated target dir matters because the workspace's shared `deps/` can hold several `liblagom_mir-*.rlib` variants (test units, feature sets), and rustc resolving the wrong one rejects the link (E0460).
-/// A dedicated `CARGO_TARGET_DIR` holds exactly one consistent closure, `lagom_rt` and everything beneath it, so resolution is deterministic.
-/// Freshness is a correctness requirement: a stale rlib's dependency metadata mismatches after a source edit, so the runtime is rebuilt when its sources are newer than the artifact.
-///
-/// Search order: `LAGOM_RT_LIB` → the bundled copy next to the binary (`<exe dir>/lib/lagom/`, the installed-build story, §26.1) → the workspace's isolated target dir (the developer story, rebuilt on edit).
-///
-/// The bundled copy is trusted only when it was built by this rustc (see the stamp above).
-/// On a mismatch, a workspace rebuild is attempted; a toolchain-free install falls back to the snapshot sources shipped in `lib/lagom/src/` (dependency-free, built once with plain rustc), then the bundle's own rlib as a last resort.
-/// That last resort fails with E0514 if the rlib is genuinely incompatible.
+/// Locate the runtime rlib: env `LAGOM_RT_LIB`, bundled `lib/lagom/`, workspace target dir.
+/// Isolated target dir avoids wrong shared deps (E0460); rebuilds when sources are newer and on rustc stamp mismatch.
 fn runtime_rlib() -> Result<(PathBuf, PathBuf), String> {
     if let Ok(path) = std::env::var("LAGOM_RT_LIB") {
         let p = PathBuf::from(path);
@@ -135,7 +117,7 @@ fn runtime_rlib() -> Result<(PathBuf, PathBuf), String> {
     if let Some(found) = bundled_rlib() {
         return Ok(found);
     }
-    // No usable bundle: try the workspace rebuild (developer story), and if that is impossible, fall back to building the package's snapshot sources with plain rustc (the toolchain-free install story).
+    // no usable bundle: try workspace rebuild, then snapshot sources with plain rustc
     let snapshot_available = snapshot_fallback_available();
     match workspace_rlib() {
         Ok(found) => Ok(found),
@@ -152,8 +134,7 @@ fn runtime_rlib() -> Result<(PathBuf, PathBuf), String> {
     }
 }
 
-/// The runtime for a target triple.
-/// The host path keeps the full bundled /snapshot search order; a cross target builds (or reuses) a runtime under `target/lagom-rt/<triple>/`, which requires the target's Rust std.
+/// Runtime for a target triple (cross builds live under target/lagom-rt/<triple>/).
 fn runtime_rlib_target(target: Option<&str>) -> Result<(PathBuf, PathBuf), String> {
     let Some(triple) = target else {
         return runtime_rlib();
@@ -172,12 +153,11 @@ fn runtime_rlib_target(target: Option<&str>) -> Result<(PathBuf, PathBuf), Strin
     cross_runtime_rlib(triple)
 }
 
-/// Build the runtime for `triple` with cargo.
-/// The artifact lives beside the host's isolated runtime dir, keyed by the triple so two targets never share an rlib (metadata is target-specific just as it is rustc-version-specific).
+/// Build runtime for `triple`; artifacts are keyed by triple, not shared.
 fn cross_runtime_rlib(triple: &str) -> Result<(PathBuf, PathBuf), String> {
     let manifest = env!("CARGO_MANIFEST_DIR");
     let workspace = Path::new(manifest).join("../..");
-    // An installed binary has no source checkout to run cargo in; its bundled snapshot sources build the target runtime with plain rustc.
+    // installed binary has no checkout: build from bundled snapshot sources
     if !workspace.join("Cargo.toml").is_file() {
         if let Some((rlib, deps)) = snapshot_rlib_for_target(triple) {
             if build_runtime_from_source(&rlib, Some(triple)).is_ok() {
@@ -228,13 +208,8 @@ fn cross_runtime_rlib(triple: &str) -> Result<(PathBuf, PathBuf), String> {
     ))
 }
 
-/// The bundled copies next to the binary, in preference order:
-///
-/// 1. `lib/lagom/built/<profile>/`: a runtime built from the package's snapshot sources by this rustc (it has its own stamp).
-/// 2. `lib/lagom/`: the rlib shipped with the package (its stamp is in `lib/lagom/rustc.txt`).
-///
-/// A candidate wins only when its stamp matches the local rustc (rlibs are rustc-version-specific; see the stamp note above) and, for the shipped copy, when it is newer than every runtime source file.
-/// That keeps a developer running a release binary from inside the workspace from linking a stale bundle.
+/// Bundled copies next to the binary: built snapshot first, then the shipped rlib.
+/// Candidate must match this rustc's stamp and, if shipped, be newer than runtime sources.
 fn bundled_rlib() -> Option<(PathBuf, PathBuf)> {
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     let lib_dir = exe_dir.join("lib/lagom");
@@ -244,7 +219,6 @@ fn bundled_rlib() -> Option<(PathBuf, PathBuf)> {
             .map(|s| Some(s.trim()) == local.as_deref())
             .unwrap_or(false)
     };
-    // 1. The self-built snapshot copy.
     let built = lib_dir.join("built").join(env!("LAGOM_RT_PROFILE"));
     let built_rlib = built.join("liblagom_rt.rlib");
     if built_rlib.exists() && stamped_for_this_rustc(&built.join(RUSTC_STAMP)) {
@@ -252,7 +226,6 @@ fn bundled_rlib() -> Option<(PathBuf, PathBuf)> {
             return Some((built_rlib, built));
         }
     }
-    // 2. The shipped copy.
     let rlib = lib_dir.join("liblagom_rt.rlib");
     if rlib.exists()
         && stamped_for_this_rustc(&lib_dir.join(RUSTC_STAMP))
@@ -265,7 +238,7 @@ fn bundled_rlib() -> Option<(PathBuf, PathBuf)> {
     None
 }
 
-/// Any runtime source file newer than `rlib` (sources of an installed package don't exist, so an installed build is never "stale").
+/// True if any runtime source is newer than `rlib`.
 fn newer_sources_exist(rlib: &Path) -> bool {
     let rm = match mtime(rlib) {
         Some(rm) => rm,
@@ -276,8 +249,7 @@ fn newer_sources_exist(rlib: &Path) -> bool {
         .any(|s| mtime(s).map(|sm| sm > rm).unwrap_or(false))
 }
 
-/// Whether the snapshot sources shipped inside a package exist.
-/// This is the condition under which the rustc-only rebuild fallback can run.
+/// True if the package ships snapshot sources (enables the rustc-only rebuild).
 fn snapshot_fallback_available() -> bool {
     std::env::current_exe()
         .ok()
@@ -286,7 +258,7 @@ fn snapshot_fallback_available() -> bool {
         .unwrap_or(false)
 }
 
-/// The workspace's isolated target dir, rebuilt when its sources are newer than the artifact (the developer story).
+/// Workspace isolated target dir runtime rlib; rebuilds when sources are newer.
 fn workspace_rlib() -> Result<(PathBuf, PathBuf), String> {
     let manifest = env!("CARGO_MANIFEST_DIR");
     let workspace = Path::new(manifest).join("../..");
@@ -308,8 +280,7 @@ fn workspace_rlib() -> Result<(PathBuf, PathBuf), String> {
     )
 }
 
-/// Last-resort rebuild source: the runtime snapshot shipped inside a package at `lib/lagom/src/` (the six dependency-free crates).
-/// The chain builds into `<bundled lib>/built/<profile>/`; the bundle stamp written on success routes later runs through the normal bundled path.
+/// Rebuild from the package snapshot at `lib/lagom/src/` with plain rustc, stamping `built/<profile>/`.
 fn snapshot_rlib() -> Option<(PathBuf, PathBuf)> {
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     let lib_dir = exe_dir.join("lib/lagom");
@@ -321,8 +292,7 @@ fn snapshot_rlib() -> Option<(PathBuf, PathBuf)> {
     Some((out_dir.join("liblagom_rt.rlib"), out_dir.clone()))
 }
 
-/// The snapshot runtime for a cross target, keyed under `built/<triple>/` so it never shadows the host rlib.
-/// Used when an installed `lagom` has no source checkout to run cargo in.
+/// Snapshot runtime for a cross target, keyed under `built/<triple>/`.
 fn snapshot_rlib_for_target(triple: &str) -> Option<(PathBuf, PathBuf)> {
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     let lib_dir = exe_dir.join("lib/lagom");
@@ -337,8 +307,7 @@ fn snapshot_rlib_for_target(triple: &str) -> Option<(PathBuf, PathBuf)> {
     Some((out_dir.join("liblagom_rt.rlib"), out_dir.clone()))
 }
 
-/// Compile one snapshot crate into `out_dir`, naming every previously built chain crate with an explicit `--extern`.
-/// Edition 2018 and later require it; `-L dependency` alone does not bind names.
+/// Compile one snapshot crate with plain rustc, naming earlier crates via `--extern`.
 fn compile_snapshot_crate(
     name: &str,
     src_dir: &Path,
@@ -368,18 +337,25 @@ fn compile_snapshot_crate(
     }
 }
 
-/// Build the full snapshot chain diagnostics → ast → sema → hir → mir → rt with plain rustc (no cargo), each crate compiled against the previous ones' outputs.
-/// `src_root/<crate>/lib.rs` are the sources; rlibs land in `out_dir`.
-/// Every crate in the runtime tree is dependency-free.
+/// Snapshot runtime crates in dependency order; builder and tests share this list.
+const SNAPSHOT_CHAIN: [&str; 7] = [
+    "lagom_diagnostics",
+    "lagom_ast",
+    "lagom_sema",
+    "lagom_hir",
+    "lagom_mir",
+    "lagom_batteries",
+    "lagom_rt",
+];
+
+/// Build the full snapshot chain (diagnostics through rt) with plain rustc into `out_dir`.
 fn build_snapshot_chain(
     src_root: &Path,
     out_dir: &Path,
     target: Option<&str>,
 ) -> Result<(), ()> {
-    const CHAIN: [&str; 6] =
-        ["lagom_diagnostics", "lagom_ast", "lagom_sema", "lagom_hir", "lagom_mir", "lagom_rt"];
     let mut built: Vec<(&str, PathBuf)> = Vec::new();
-    for name in CHAIN {
+    for name in SNAPSHOT_CHAIN {
         let externs: Vec<(&str, &Path)> =
             built.iter().map(|(n, p)| (*n, p.as_path())).collect();
         compile_snapshot_crate(name, &src_root.join(name), out_dir, &externs, target)?;
@@ -388,9 +364,9 @@ fn build_snapshot_chain(
     Ok(())
 }
 
-/// Rebuild the runtime from the package's snapshot sources into the `built/<profile>/` directory and stamp it so later runs take the normal bundle path.
+/// Rebuild the runtime from snapshot sources into `built/<profile>/` and stamp it.
 fn build_runtime_from_source(rt_rlib: &Path, target: Option<&str>) -> Result<(), ()> {
-    // `rt_rlib` lives under lib/lagom/built/...; find the `built` ancestor so both host (`built/<profile>`) and cross (`built/<triple>/<profile>`) layouts resolve to lib/lagom/src/.
+    // find the `built` ancestor: locates lib/lagom/src for host and cross layouts
     let out_dir = rt_rlib.parent().ok_or(())?;
     let lib_dir = out_dir
         .ancestors()
@@ -410,12 +386,10 @@ fn build_runtime_from_source(rt_rlib: &Path, target: Option<&str>) -> Result<(),
 mod tests {
     use super::*;
 
-    /// The scratch dir must separate builders launched inside one clock tick: same label (every `main.lagom` keys the stem), same tick, still distinct dirs.
-    /// The old clock-only salt let two racing `lagom run` processes share one exe path and execute each other's linked binary (observed live: a consumer printed the other consumer's output).
-    /// The pid salt closes that hole.
+    /// Unique scratch dir: pid salt stops racing builds from sharing an exe path.
     #[test]
     fn native_build_never_collides_within_one_tick() {
-        // Threads = same pid, simultaneous `new(label)` = one tick likely; collect every dir while the builds are alive.
+        // same pid + tick collision test: collect dirs while the builds are alive
         let hits = std::sync::Arc::new(std::sync::Mutex::new(
             std::collections::HashSet::<std::path::PathBuf>::new(),
         ));
@@ -440,8 +414,7 @@ mod tests {
         );
     }
 
-    /// The snapshot fallback's premise: the six runtime-tree crates build with plain rustc (no cargo, no registry, nothing else), and the result links against the shim exactly like a cargo-built rlib.
-    /// That is what lets a downloaded package work under a rustc that did not build it (the CI install-test pins the full flow).
+    /// Snapshot fallback premise: the seven runtime crates build with plain rustc and link like cargo rlibs.
     #[test]
     fn snapshot_chain_builds_and_links_the_shim() {
         let base = std::env::temp_dir().join(format!(
@@ -454,14 +427,7 @@ mod tests {
         let src_root = base.join("src");
         let out_dir = base.join("out");
         std::fs::create_dir_all(&out_dir).unwrap();
-        for name in [
-            "lagom_diagnostics",
-            "lagom_ast",
-            "lagom_sema",
-            "lagom_hir",
-            "lagom_mir",
-            "lagom_rt",
-        ] {
+        for name in SNAPSHOT_CHAIN {
             let dir = src_root.join(name);
             std::fs::create_dir_all(&dir).unwrap();
             let manifest = env!("CARGO_MANIFEST_DIR");
@@ -472,8 +438,7 @@ mod tests {
         build_snapshot_chain(&src_root, &out_dir, None).expect("snapshot chain builds");
         assert!(out_dir.join("liblagom_rt.rlib").exists());
 
-        // The proof: link the production shim against the snapshot rlibs.
-        // A real build's `lagom_main` comes from the compiled object; here a stub defines it so the link resolves exactly the same symbols.
+        // stub `lagom_main` (the real one comes from the object) and link the production shim
         let dir = base.join("link");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -502,11 +467,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// The installed-package fallback for cross builds: the same snapshot chain builds a target-specific runtime with plain rustc.
+    /// Cross-build snapshot fallback for installed packages.
     #[test]
     fn snapshot_chain_builds_a_cross_target_runtime() {
         let triple = "x86_64-apple-darwin";
-        // `--print target-libdir` succeeds even when the target's std was never installed, so look for the std rlib itself.
+        // --print target-libdir succeeds without std installed; check for the std rlib
         let installed = Command::new("rustc")
             .args(["--print", "target-libdir", "--target", triple])
             .output()
@@ -538,14 +503,7 @@ mod tests {
         let src_root = base.join("src");
         let out_dir = base.join("out");
         std::fs::create_dir_all(&out_dir).unwrap();
-        for name in [
-            "lagom_diagnostics",
-            "lagom_ast",
-            "lagom_sema",
-            "lagom_hir",
-            "lagom_mir",
-            "lagom_rt",
-        ] {
+        for name in SNAPSHOT_CHAIN {
             let dir = src_root.join(name);
             std::fs::create_dir_all(&dir).unwrap();
             let manifest = env!("CARGO_MANIFEST_DIR");
@@ -562,11 +520,12 @@ mod tests {
 }
 
 /// Runtime source files whose edits invalidate any prebuilt rlib.
-fn runtime_sources() -> [PathBuf; 2] {
+fn runtime_sources() -> [PathBuf; 3] {
     let manifest = env!("CARGO_MANIFEST_DIR");
     [
         Path::new(manifest).join("../lagom_rt/src/lib.rs"),
         Path::new(manifest).join("../lagom_mir/src/lib.rs"),
+        Path::new(manifest).join("../lagom_batteries/src/lib.rs"),
     ]
 }
 
@@ -574,23 +533,21 @@ fn mtime(p: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
-/// Build the runtime rlib in the matching profile: a release `lagom` binary must never be handed a debug rlib, and vice versa.
-/// The build is quiet, but a failure surfaces the compiler's own message in the driver error, so a broken toolchain is diagnosable from the CLI error alone.
-/// After a successful build, the bundled copy next to the binary (`<exe dir>/lib/lagom/`, §26.1) is refreshed on a best-effort basis, so an installed `lagom` keeps working after the source checkout is deleted.
+/// Build the runtime rlib in the matching profile and refresh the bundled copy.
 fn build_runtime(
     workspace: &Path,
     profile: &str,
     target_dir: &Path,
     toolchain: &[&str],
 ) -> Result<(), String> {
-    // `CARGO_TARGET_DIR` names the profile subdirectory's parent and cargo appends its own `debug`/`release`, so point it one level up.
+    // point CARGO_TARGET_DIR one level up: cargo appends `debug`/`release`
     let parent = target_dir
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| target_dir.to_path_buf());
     let mut cmd = Command::new("cargo");
     cmd.args(toolchain);
-    // `--message-format=json` names every file the build produced, which is the only layout-independent way to find the runtime's dependency rlibs (see `materialize_deps`); progress and errors stay on stderr.
+    // --message-format=json lists built files; only layout-independent way to find deps rlibs
     cmd.args(["build", "-p", "lagom_rt", "--message-format=json"]);
     if profile == "release" {
         cmd.arg("--release");
@@ -614,7 +571,6 @@ fn build_runtime(
 }
 
 /// Whether `<target_dir>/deps/` already holds the runtime's dependency rlibs.
-/// A fresh `liblagom_rt.rlib` with no `deps/` beside it cannot link a program (E0463 for `lagom_mir`), so a missing directory counts as stale.
 fn deps_ready(target_dir: &Path) -> bool {
     std::fs::read_dir(target_dir.join("deps"))
         .map(|entries| {
@@ -625,11 +581,8 @@ fn deps_ready(target_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Materialize the runtime's dependency rlibs as `<target_dir>/deps/`.
-///
-/// Cargo 1.100's build-dir layout keeps intermediate artifacts under `build/<package>/<unit-hash>/` and no longer maintains a shared `deps/` directory, so `rustc -L dependency=…` would have nothing to search (the program fails with E0463: \"can't find crate for `lagom_mir`\").
-/// Cargo's JSON messages name every file a build produced, which is a layout-independent contract.
-/// Those rlibs are copied into one flat directory, exactly the `deps` layout installed packages ship.
+/// Copy the runtime's dependency rlibs into `<target_dir>/deps/`.
+/// Cargo 1.100 no longer keeps a shared `deps/`: parse its JSON artifact list and flatten the rlibs.
 fn materialize_deps(target_dir: &Path, stdout: &[u8]) -> Result<(), String> {
     let deps = target_dir.join("deps");
     std::fs::create_dir_all(&deps).map_err(|e| format!("{}: {e}", deps.display()))?;
@@ -639,7 +592,7 @@ fn materialize_deps(target_dir: &Path, stdout: &[u8]) -> Result<(), String> {
         }
         for path in artifact_filenames(line) {
             let src = Path::new(&path);
-            // Skip the uplifted top-level copy: `--extern lagom_rt=` points at it directly, and a same-named file in `deps/` is noise.
+            // skip the top-level copy: --extern points at it directly
             if !src.is_file() || src.parent() == Some(target_dir) {
                 continue;
             }
@@ -657,7 +610,6 @@ fn materialize_deps(target_dir: &Path, stdout: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// The `.rlib` paths of one cargo `compiler-artifact` message.
 fn artifact_filenames(line: &str) -> Vec<String> {
     const KEY: &str = "\"filenames\":[";
     let Some(start) = line.find(KEY) else {
@@ -682,7 +634,7 @@ fn artifact_filenames(line: &str) -> Vec<String> {
     paths
 }
 
-/// Decode the JSON string that starts just past an opening quote; returns the text and the index just past its closing quote.
+/// Decode the JSON string at `i`; returns (text, index after closing quote).
 fn json_string(bytes: &[u8], mut i: usize) -> (String, usize) {
     let mut text = String::new();
     while i < bytes.len() {
@@ -725,7 +677,7 @@ fn json_string(bytes: &[u8], mut i: usize) -> (String, usize) {
     (text, i)
 }
 
-/// Copy a freshly built runtime into the bundle next to this binary, best-effort: the workspace build keeps working if the exe dir is not writable or the layout is unexpected.
+/// Copy a freshly built runtime into the bundle next to this binary (best-effort).
 fn refresh_bundle(workspace: &Path, rt_dir: &Path) {
     let Some(exe_dir) = std::env::current_exe()
         .ok()
@@ -733,9 +685,7 @@ fn refresh_bundle(workspace: &Path, rt_dir: &Path) {
     else {
         return;
     };
-    // Never write a bundle inside the workspace's target tree.
-    // Target dirs participate in link resolution (`-L dependency=…`), and a copy landing there races concurrently linking rustc processes (they mmap the rlib mid-write).
-    // This is exactly where test binaries run from.
+    // never write inside the target tree: racing links mmap the rlib mid-copy
     if exe_dir.starts_with(workspace.join("target")) {
         return;
     }
@@ -743,7 +693,7 @@ fn refresh_bundle(workspace: &Path, rt_dir: &Path) {
     let Ok(_) = std::fs::create_dir_all(bundle_dir.join("deps")) else {
         return;
     };
-    // Atomic per file: copy to a temp name, then rename over the target, so a concurrent reader never sees a partial rlib.
+    // copy to temp then rename, so concurrent readers never see a partial rlib
     let bundle_file = |src: &Path, dst: &Path| {
         let tmp = dst.with_extension("rlib.tmp");
         if std::fs::copy(src, &tmp).is_ok() {
@@ -759,14 +709,13 @@ fn refresh_bundle(workspace: &Path, rt_dir: &Path) {
             }
         }
     }
-    // Stamp the bundle with this rustc: a shipped rlib only links under the rustc that built it, and the stamp makes that checkable in one read.
+    // stamp the bundle with this rustc; shipped rlibs only link under the same rustc
     if let Some(host) = local_rustc() {
         let _ = std::fs::write(bundle_dir.join(RUSTC_STAMP), host);
     }
 }
 
-/// Link a Lagom object into an executable.
-/// `build_dir` receives the shim and the object; the result is the executable path.
+/// Link a Lagom object into an executable; returns its path.
 pub fn link(
     build_dir: &Path,
     object: &[u8],
@@ -777,8 +726,7 @@ pub fn link(
     link_target(build_dir, object, out, no_pdb, libraries, None)
 }
 
-/// Link a Lagom object for a specific target triple (or the host when `target` is `None`).
-/// The shim and runtime are built for that target too.
+/// Link a Lagom object for `target` (host when None).
 pub fn link_target(
     build_dir: &Path,
     object: &[u8],
@@ -788,7 +736,7 @@ pub fn link_target(
     target: Option<&str>,
 ) -> Result<PathBuf, String> {
     std::fs::create_dir_all(build_dir).map_err(|e| format!("build dir: {e}"))?;
-    // The `-o` path's parent may not exist yet (`lagom build -o out/x`).
+    // -o parent may not exist yet
     if let Some(parent) = out.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
@@ -800,8 +748,7 @@ pub fn link_target(
     std::fs::write(&shim_path, SHIM).map_err(|e| format!("shim: {e}"))?;
 
     let (rt_rlib, deps_dir) = runtime_rlib_target(target)?;
-    // 17.2: the declared C libraries as linker inputs.
-    // `-l<name>` reaches the platform linker through rustc, the same toolchain the object links with.
+    // 17.2: link declared C libraries via -l<name>
     let link_args: Vec<String> = libraries
         .iter()
         .flat_map(|lib| ["-C".to_string(), format!("link-arg=-l{lib}")])
@@ -810,8 +757,7 @@ pub fn link_target(
     if let Some(triple) = target {
         link.args(["--target", triple]);
     }
-    // Cross linkers are environment-provided: a musl target can link with rust-lld and its bundled crt objects (`LAGOM_TARGET_LINKER=rust-lld`, `LAGOM_TARGET_LINK_SELF_CONTAINED=1`), while a GNU target names its cross `cc`.
-    // The host path is unchanged when neither is set.
+    // cross linkers come from env (LAGOM_TARGET_LINKER, LAGOM_TARGET_LINK_SELF_CONTAINED)
     if let Ok(linker) = std::env::var("LAGOM_TARGET_LINKER") {
         link.args(["-C", &format!("linker={linker}")]);
     }
@@ -838,7 +784,7 @@ pub fn link_target(
         .output()
         .map_err(|e| format!("running rustc: {e} — is the Rust toolchain on PATH?"))?;
     if !output.status.success() {
-        // rustc prints the real reason (E0514 for a version-mismatched rlib, E0460 for stale metadata); surface its last lines so the CLI error alone is diagnosable.
+        // surface rustc's last lines: E0514 (rlib version) and E0460 (stale metadata) are the real reason
         let tail = String::from_utf8_lossy(&output.stderr);
         let tail: Vec<&str> = tail.lines().rev().take(60).collect();
         let tail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
@@ -853,8 +799,62 @@ pub fn link_target(
     Ok(out.to_path_buf())
 }
 
-/// 17.3: the generated C header for a library's exports.
-pub fn c_header(stem: &str, exports: &[lagom_lir::LirExport]) -> String {
+fn export_struct_c_name(name: &str) -> String {
+    lagom_lir::c_export_struct_symbol(name)
+}
+
+fn c_field_type(kind: lagom_lir::LirFieldKind) -> &'static str {
+    use lagom_lir::LirFieldKind::*;
+    match kind {
+        Unsigned(8) => "uint8_t",
+        Unsigned(16) => "uint16_t",
+        Unsigned(32) => "uint32_t",
+        Unsigned(_) => "uint64_t",
+        Signed(8) => "int8_t",
+        Signed(16) => "int16_t",
+        Signed(32) => "int32_t",
+        Signed(_) => "int64_t",
+        Decimal(32) => "float",
+        Decimal(_) => "double",
+    }
+}
+
+fn rust_field_type(kind: lagom_lir::LirFieldKind) -> &'static str {
+    use lagom_lir::LirFieldKind::*;
+    match kind {
+        Unsigned(8) => "u8",
+        Unsigned(16) => "u16",
+        Unsigned(32) => "u32",
+        Unsigned(_) => "u64",
+        Signed(8) => "i8",
+        Signed(16) => "i16",
+        Signed(32) => "i32",
+        Signed(_) => "i64",
+        Decimal(32) => "f32",
+        Decimal(_) => "f64",
+    }
+}
+
+fn c_identifier(raw: &str, fallback: String) -> String {
+    lagom_lir::c_identifier(raw, &fallback)
+}
+
+fn export_c_type(abi: lagom_lir::ExportAbi, structs: &[lagom_lir::LirExportStruct], param: bool) -> String {
+    match abi {
+        lagom_lir::ExportAbi::Struct(i) => export_struct_c_name(&structs[i].name),
+        other => other.c_type(param).to_string(),
+    }
+}
+
+fn export_struct_natural_align(layout: &lagom_lir::LirExportStruct) -> i64 {
+    layout.fields.iter().map(|f| f.size).max().unwrap_or(1).max(1)
+}
+
+pub fn c_header(
+    stem: &str,
+    exports: &[lagom_lir::LirExport],
+    export_structs: &[lagom_lir::LirExportStruct],
+) -> String {
     let guard: String = format!("LAGOM_{stem}_H")
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
@@ -863,6 +863,32 @@ pub fn c_header(stem: &str, exports: &[lagom_lir::LirExport]) -> String {
     out.push_str("/* Generated by `lagom build --library`. Do not edit. */\n");
     out.push_str(&format!("#ifndef {guard}\n#define {guard}\n\n"));
     out.push_str("#include <stdint.h>\n\n");
+    if export_structs.iter().any(|s| s.align > export_struct_natural_align(s) && s.packed.is_none()) {
+        out.push_str("#if defined(_MSC_VER)\n#define LAGOM_ALIGNED(n) __declspec(align(n))\n#else\n#define LAGOM_ALIGNED(n) __attribute__((aligned(n)))\n#endif\n\n");
+    }
+    for layout in export_structs {
+        let cname = export_struct_c_name(&layout.name);
+        if let Some(p) = layout.packed {
+            out.push_str(&format!("#pragma pack(push, {p})\n"));
+        }
+        let attr = if layout.packed.is_none() && layout.align > export_struct_natural_align(layout) {
+            format!("LAGOM_ALIGNED({}) ", layout.align)
+        } else {
+            String::new()
+        };
+        out.push_str(&format!("typedef struct {attr}{cname} {{\n"));
+        // Fields use C's natural alignment (or the pack/align clauses above), so
+        // the compiler derives the same offsets as sema's checked layout without
+        // synthetic pad members that would surprise aggregate initializers.
+        for (j, field) in layout.fields.iter().enumerate() {
+            let fname = c_identifier(&field.name, format!("f{j}"));
+            out.push_str(&format!("    {} {};\n", c_field_type(field.kind), fname));
+        }
+        out.push_str(&format!("}} {cname};\n\n"));
+        if layout.packed.is_some() {
+            out.push_str("#pragma pack(pop)\n\n");
+        }
+    }
     out.push_str("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
     for ex in exports {
         let params: Vec<String> = ex
@@ -870,18 +896,18 @@ pub fn c_header(stem: &str, exports: &[lagom_lir::LirExport]) -> String {
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                let ty = p.c_type(true);
+                let ty = export_c_type(*p, export_structs, true);
                 let sep = if ty.ends_with('*') { "" } else { " " };
                 format!("{ty}{sep}p{i}")
             })
             .collect();
-        // A strict C prototype: `f()` means "unspecified arguments", which is not what an exported zero-parameter function promises.
+        // strict prototype: `f()` means unspecified args, not zero args
         let params = if params.is_empty() {
             "void".to_string()
         } else {
             params.join(", ")
         };
-        let ret = ex.ret.c_type(false);
+        let ret = export_c_type(ex.ret, export_structs, false);
         let sep = if ret.ends_with('*') { "" } else { " " };
         out.push_str(&format!(
             "{ret}{sep}{symbol}({params});\n",
@@ -895,7 +921,6 @@ pub fn c_header(stem: &str, exports: &[lagom_lir::LirExport]) -> String {
     out
 }
 
-/// 17.3: the shared-library extension for a host or cross target.
 pub fn library_extension(target: Option<&str>) -> &'static str {
     let windows = target.map(|t| t.contains("windows"));
     let apple = target.map(|t| t.contains("apple"));
@@ -915,57 +940,113 @@ pub fn library_extension(target: Option<&str>) -> &'static str {
     }
 }
 
-/// The Rust shim that re-exports the object's C wrappers under their public names and supplies the one owned-string release function.
-/// `export_name` lets the Rust identifiers stay fixed even when a Lagom name is a Rust keyword; the C symbol is exactly the header's name.
-fn library_shim(exports: &[lagom_lir::LirExport]) -> String {
+/// Rust shim: re-exports C wrappers under their public names plus the owned-string release fn.
+fn library_shim(exports: &[lagom_lir::LirExport], export_structs: &[lagom_lir::LirExportStruct]) -> String {
     let mut out = String::from("/* Generated by `lagom build --library`. */\n");
     let rust_ty = |abi: lagom_lir::ExportAbi, param: bool| match abi {
-        lagom_lir::ExportAbi::Number => "i64",
-        lagom_lir::ExportAbi::Decimal => "f64",
-        lagom_lir::ExportAbi::Text if param => "*const std::os::raw::c_char",
-        lagom_lir::ExportAbi::Text => "*mut std::os::raw::c_char",
+        lagom_lir::ExportAbi::Number => "i64".to_string(),
+        lagom_lir::ExportAbi::Decimal => "f64".to_string(),
+        lagom_lir::ExportAbi::Text if param => "*const std::os::raw::c_char".to_string(),
+        lagom_lir::ExportAbi::Text => "*mut std::os::raw::c_char".to_string(),
+        lagom_lir::ExportAbi::Struct(i) => export_struct_c_name(&export_structs[i].name),
     };
+    for layout in export_structs {
+        let cname = export_struct_c_name(&layout.name);
+        let natural = export_struct_natural_align(layout);
+        let repr = match (layout.packed, layout.align > natural) {
+            (Some(1), _) => "C, packed".to_string(),
+            (Some(p), _) => format!("C, packed({p})"),
+            (None, true) => format!("C, align({})", layout.align),
+            (None, false) => "C".to_string(),
+        };
+        out.push_str(&format!("#[allow(dead_code)]\n#[repr({repr})]\npub struct {cname} {{\n"));
+        // `repr(C)` plus pack/align reproduces the checked layout natively.
+        for (j, field) in layout.fields.iter().enumerate() {
+            out.push_str(&format!("    pub f{j}: {},\n", rust_field_type(field.kind)));
+        }
+        out.push_str("}\n\n");
+    }
     for (i, ex) in exports.iter().enumerate() {
         let extern_params: Vec<String> = ex
             .params
             .iter()
             .enumerate()
-            .map(|(n, p)| format!("p{n}: {}", rust_ty(*p, true)))
+            .map(|(n, p)| {
+                let ty = match p {
+                    lagom_lir::ExportAbi::Struct(ix) => {
+                        format!("*const {}", export_struct_c_name(&export_structs[*ix].name))
+                    }
+                    other => rust_ty(*other, true),
+                };
+                format!("p{n}: {ty}")
+            })
             .collect();
-        out.push_str(&format!(
-            "extern \"C\" {{ fn lagom_c_export_{i}({}) -> {}; }}\n",
-            extern_params.join(", "),
-            rust_ty(ex.ret, false)
-        ));
+        let ret_struct_name = match ex.ret {
+            lagom_lir::ExportAbi::Struct(ix) => Some(export_struct_c_name(&export_structs[ix].name)),
+            _ => None,
+        };
+        if let Some(cname) = &ret_struct_name {
+            let mut ep = extern_params.clone();
+            ep.push(format!("out: *mut {cname}"));
+            out.push_str(&format!(
+                "extern \"C\" {{ fn lagom_c_export_{i}({}); }}\n",
+                ep.join(", ")
+            ));
+        } else {
+            out.push_str(&format!(
+                "extern \"C\" {{ fn lagom_c_export_{i}({}) -> {}; }}\n",
+                extern_params.join(", "),
+                rust_ty(ex.ret, false)
+            ));
+        }
         let params: Vec<String> = ex
             .params
             .iter()
             .enumerate()
             .map(|(n, p)| format!("p{n}: {}", rust_ty(*p, true)))
             .collect();
-        let args: Vec<String> = (0..ex.params.len()).map(|n| format!("p{n}")).collect();
-        out.push_str(&format!(
-            "#[export_name = \"{symbol}\"]\npub extern \"C\" fn __lagom_export_{i}({params}) -> {ret} {{\n    unsafe {{ lagom_c_export_{i}({args}) }}\n}}\n",
-            symbol = ex.symbol,
-            params = params.join(", "),
-            ret = rust_ty(ex.ret, false),
-            args = args.join(", ")
-        ));
+        let args: Vec<String> = ex
+            .params
+            .iter()
+            .enumerate()
+            .map(|(n, p)| match p {
+                lagom_lir::ExportAbi::Struct(ix) => {
+                    format!("&p{n} as *const {}", export_struct_c_name(&export_structs[*ix].name))
+                }
+                _ => format!("p{n}"),
+            })
+            .collect();
+        if let Some(cname) = &ret_struct_name {
+            let mut call_args = args.clone();
+            call_args.push("out.as_mut_ptr()".to_string());
+            out.push_str(&format!(
+                "#[export_name = \"{symbol}\"]\npub extern \"C\" fn __lagom_export_{i}({params}) -> {cname} {{\n    let mut out = std::mem::MaybeUninit::<{cname}>::uninit();\n    unsafe {{ lagom_c_export_{i}({args}); }}\n    unsafe {{ out.assume_init() }}\n}}\n",
+                symbol = ex.symbol,
+                params = params.join(", "),
+                args = call_args.join(", ")
+            ));
+        } else {
+            out.push_str(&format!(
+                "#[export_name = \"{symbol}\"]\npub extern \"C\" fn __lagom_export_{i}({params}) -> {ret} {{\n    unsafe {{ lagom_c_export_{i}({args}) }}\n}}\n",
+                symbol = ex.symbol,
+                params = params.join(", "),
+                ret = rust_ty(ex.ret, false),
+                args = args.join(", ")
+            ));
+        }
     }
-    // This call also forces rustc to link `lagom_rt`: the program object is a raw `link-arg`, so without a Rust-side reference the crate would be dropped as unused and every `rt_*` symbol would stay undefined.
+    // force-link lagom_rt: the object is a raw link-arg, so it needs a Rust-side ref
     out.push_str(
         "#[no_mangle]\npub unsafe extern \"C\" fn lagom_free_string(s: *mut std::os::raw::c_char) {\n    lagom_rt::rt_cstring_free(s as i64);\n}\n",
     );
     out
 }
 
-/// A built library and its generated header.
 pub struct LibraryArtifact {
     pub library: PathBuf,
     pub header: PathBuf,
 }
 
-/// Build a C-callable shared library (17.3): the object's exported wrappers plus the Lagom runtime, packaged with a generated header.
 pub fn build_library(src: &str, out: &Path, dev: bool, no_pdb: bool) -> Result<LibraryArtifact, FrontendError> {
     build_library_target(src, out, dev, no_pdb, None)
 }
@@ -990,27 +1071,27 @@ pub fn build_library_target(
         .unwrap_or("lagom_library")
         .to_string();
     let header = out.with_extension("h");
-    // Stage the header beside its final path, then publish it only after the link succeeds: a failed build must not leave a new header describing an artifact that was never written (or an old library).
+    // stage header and publish only after the link succeeds
     let temp_header = out.with_extension("h.tmp");
     if let Some(parent) = out.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| FrontendError::Tool(format!("{}: {e}", parent.display())))?;
         }
     }
-    std::fs::write(&temp_header, c_header(&stem, &compiled.exports))
+    std::fs::write(&temp_header, c_header(&stem, &compiled.exports, &compiled.export_structs))
         .map_err(|e| FrontendError::Tool(format!("writing {}: {e}", temp_header.display())))?;
     let file_name = out
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("lagom_library")
         .to_string();
-    // Link to a staged path too: a failed rebuild must leave the previous working artifact at `out` untouched, not half-replace it.
+    // link to a staged path; failed rebuilds keep the old artifact
     let temp_library = out.with_file_name(format!(".{file_name}.tmp"));
     let dir = NativeBuild::new(&stem)
         .map_err(|e| FrontendError::Tool(format!("preparing the build: {e}")))?;
     let object = compiled.object;
     let libraries = compiled.link_libraries.clone();
-    let shim = library_shim(&compiled.exports);
+    let shim = library_shim(&compiled.exports, &compiled.export_structs);
     if let Err(e) = link_library(
         &dir.dir,
         &object,
@@ -1061,7 +1142,7 @@ fn link_library(
     std::fs::write(&shim_path, shim).map_err(|e| format!("shim: {e}"))?;
 
     let (rt_rlib, deps_dir) = runtime_rlib_target(target)?;
-    // 17.2/17.3: a declared C library must reach the shared library's link line too, so an exported function can call out and be called back.
+    // 17.2/17.3: C libraries must be on the shared library's link line too
     let link_args: Vec<String> = libraries
         .iter()
         .flat_map(|lib| ["-C".to_string(), format!("link-arg=-l{lib}")])
@@ -1076,8 +1157,8 @@ fn link_library(
     if std::env::var("LAGOM_TARGET_LINK_SELF_CONTAINED").is_ok() {
         cmd.args(["-C", "link-self-contained=yes"]);
     }
-    // Empty on Windows (a DLL records no identity).
-    // It must be a `Vec`, not `unwrap_or_default()` on the array: that yields `["", ""]`, and rustc reads an empty argument as a second input filename.
+    // empty on Windows (DLLs record no identity)
+    // Vec, not ["", ""]: rustc treats an empty arg as another input file
     let identity: Vec<String> = library_identity(target, install_name)
         .map(|id| vec!["-C".to_string(), format!("link-arg={id}")])
         .unwrap_or_default();
@@ -1113,9 +1194,7 @@ fn link_library(
     ))
 }
 
-/// The identity a shared library records for itself.
-/// Without one, macOS bakes the absolute build path into the dylib, so a copied artifact cannot be loaded; ELF records a soname for the same reason.
-/// Windows resolves a DLL by file name next to the executable and needs neither.
+/// Shared-library identity (soname/install_name); empty on Windows.
 fn library_identity(target: Option<&str>, file_name: &str) -> Option<String> {
     let apple = target
         .map(|t| t.contains("apple"))
@@ -1132,8 +1211,7 @@ fn library_identity(target: Option<&str>, file_name: &str) -> Option<String> {
     }
 }
 
-/// Replace `final_path` with `temp` only now that the build succeeded.
-/// Unix `rename` replaces atomically; Windows refuses an existing destination, so the old file is removed at the last moment.
+/// Unix rename replaces atomically; Windows needs the old file removed first.
 fn replace_file(temp: &Path, final_path: &Path) -> std::io::Result<()> {
     match std::fs::rename(temp, final_path) {
         Ok(()) => Ok(()),
@@ -1145,8 +1223,7 @@ fn replace_file(temp: &Path, final_path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Remove a staged output and any sidecars rustc wrote beside it (codegen units share the staged name as a prefix).
-/// A failed build must not leave hidden litter next to the previous good artifact.
+/// Remove a staged output and sidecars rustc wrote beside it.
 fn remove_staged_artifact(path: &Path) {
     let _ = std::fs::remove_file(path);
     let (Some(dir), Some(name)) = (
@@ -1169,18 +1246,13 @@ fn remove_staged_artifact(path: &Path) {
     }
 }
 
-/// A prepared native build: the object plus a scratch directory to link in.
-/// The directory is removed when the build is done (Drop), so repeated builds do not accumulate scratch dirs in the system temp directory.
+/// Prepared native build: object plus scratch dir (removed on Drop).
 pub struct NativeBuild {
     pub dir: PathBuf,
 }
 
 impl NativeBuild {
-    /// A unique scratch directory for one build (never collides).
-    /// Three salts, each closing a real hole.
-    /// The counter keeps rapid builds inside one process distinct when the clock's real tick is coarser than the loop.
-    /// The pid separates concurrent `lagom run` processes that launched inside one tick (the package tests race several per loop); the clock-only salt once shared one scratch dir and exe path between them, so they executed each other's linked binary and printed each other's output.
-    /// The nanos keep long-lived processes from reusing names.
+    /// Unique scratch dir: counter + pid; the pid salt stops racing builds sharing an exe.
     pub fn new(label: &str) -> Result<NativeBuild, String> {
         static BUILD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let base = std::env::temp_dir();
@@ -1200,22 +1272,18 @@ impl NativeBuild {
 
 impl Drop for NativeBuild {
     fn drop(&mut self) {
-        // Best-effort: a failed removal only leaves a temp dir behind.
+        // best-effort cleanup
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
-/// Build a native executable from Lagom source.
-/// Returns the path of the produced binary.
-///
-/// `no_pdb` controls whether debug-info emission is discarded at the object level.
-/// The default for user-facing builds is `true`: `lagom build` does not create a `.pdb` unless the user passes `--pdb`.
+/// Build a native executable from Lagom source; returns its path.
+/// `no_pdb` drops debug info (default true).
 pub fn build_native(src: &str, out: &Path, dev: bool, no_pdb: bool) -> Result<PathBuf, FrontendError> {
     build_native_target(src, out, dev, no_pdb, None)
 }
 
-/// Build a native executable for a target triple.
-/// The target's runtime and standard library must be installed; the executable is not run here.
+/// Build an executable for `target`; its runtime and std must be installed.
 pub fn build_native_target(
     src: &str,
     out: &Path,
@@ -1284,7 +1352,7 @@ mod coverage_tests {
         ]
     }
 
-    // compile_object metadata (object emission only: no linker, no runtime)
+    // object emission (no linker or runtime)
 
     #[test]
     fn compile_object_reports_a_script_entry() {
@@ -1397,6 +1465,7 @@ mod coverage_tests {
         for triple in [
             "x86_64-unknown-linux-gnu",
             "aarch64-unknown-linux-gnu",
+            "riscv64gc-unknown-linux-gnu",
             "x86_64-apple-darwin",
             "aarch64-apple-darwin",
             "x86_64-pc-windows-msvc",
@@ -1408,11 +1477,11 @@ mod coverage_tests {
         }
     }
 
-    // c_header
+    // C header
 
     #[test]
     fn c_header_renders_every_abi_prototype_and_guard() {
-        let header = c_header("my lib-v1.2", &sample_exports());
+        let header = c_header("my lib-v1.2", &sample_exports(), &[]);
         assert!(header.starts_with("/* Generated by `lagom build --library`. Do not edit. */\n"));
         assert!(header.contains("#ifndef LAGOM_MY_LIB_V1_2_H\n#define LAGOM_MY_LIB_V1_2_H\n"));
         assert!(header.contains("#include <stdint.h>\n"));
@@ -1428,7 +1497,7 @@ mod coverage_tests {
 
     #[test]
     fn c_header_with_no_exports_has_only_the_preamble_and_free() {
-        let header = c_header("empty", &[]);
+        let header = c_header("empty", &[], &[]);
         assert!(header.contains("#ifndef LAGOM_EMPTY_H\n#define LAGOM_EMPTY_H\n"));
         assert!(header.contains("void lagom_free_string(char *s);\n"));
         assert!(!header.contains("int64_t"), "{header}");
@@ -1438,11 +1507,11 @@ mod coverage_tests {
 
     #[test]
     fn c_header_sanitizes_every_non_alphanumeric_guard_character() {
-        let header = c_header("a.b-c d/e", &[]);
+        let header = c_header("a.b-c d/e", &[], &[]);
         assert!(header.contains("LAGOM_A_B_C_D_E_H"), "{header}");
     }
 
-    // Library target helpers
+    // library helpers
 
     #[test]
     fn library_extension_uses_each_platform_convention() {
@@ -1479,7 +1548,7 @@ mod coverage_tests {
 
     #[test]
     fn library_shim_maps_every_abi_and_exports_the_symbol_names() {
-        let shim = library_shim(&sample_exports());
+        let shim = library_shim(&sample_exports(), &[]);
         assert!(shim.starts_with("/* Generated by `lagom build --library`. */\n"));
         assert!(shim.contains("extern \"C\" { fn lagom_c_export_0(p0: i64, p1: i64) -> i64; }"), "{shim}");
         assert!(shim.contains("#[export_name = \"lagom_add\"]"), "{shim}");
@@ -1494,7 +1563,7 @@ mod coverage_tests {
 
     #[test]
     fn library_shim_with_no_exports_still_provides_free_string() {
-        let shim = library_shim(&[]);
+        let shim = library_shim(&[], &[]);
         assert!(!shim.contains("lagom_c_export_"), "{shim}");
         assert!(shim.contains("lagom_free_string"), "{shim}");
     }
@@ -1525,7 +1594,7 @@ mod coverage_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // Cargo JSON parsing and runtime dependency materialization
+    // cargo JSON and runtime deps
 
     #[test]
     fn artifact_filenames_extracts_only_rlib_paths() {
@@ -1651,12 +1720,10 @@ mod coverage_tests {
         replace_file(&temp, &final_path).expect("replace existing");
         assert_eq!(std::fs::read_to_string(&final_path).unwrap(), "new");
         assert!(!temp.exists());
-        // Missing destination works too.
         std::fs::write(&temp, "fresh").unwrap();
         let fresh = dir.join("fresh.bin");
         replace_file(&temp, &fresh).expect("replace missing");
         assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "fresh");
-        // Missing temp is an error and leaves the destination alone.
         assert!(replace_file(&dir.join("missing.tmp"), &final_path).is_err());
         assert_eq!(std::fs::read_to_string(&final_path).unwrap(), "new");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1677,12 +1744,17 @@ mod coverage_tests {
     }
 
     #[test]
-    fn runtime_sources_point_at_the_two_runtime_crates() {
+    fn runtime_sources_point_at_the_three_runtime_crates() {
         let sources = runtime_sources();
-        assert_eq!(sources.len(), 2);
+        assert_eq!(sources.len(), 3);
         assert!(sources.iter().all(|p| p.is_file()), "{sources:?}");
         assert!(sources[0].ends_with("lagom_rt/src/lib.rs"), "{:?}", sources[0]);
         assert!(sources[1].ends_with("lagom_mir/src/lib.rs"), "{:?}", sources[1]);
+        assert!(
+            sources[2].ends_with("lagom_batteries/src/lib.rs"),
+            "{:?}",
+            sources[2]
+        );
     }
 
     #[test]

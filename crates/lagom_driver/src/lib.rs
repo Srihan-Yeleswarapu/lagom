@@ -1,16 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The Lagom driver (M0): pipeline orchestration (doc 08 §5, 21.5).
-//!
-//! Three modules, one concern each:
-//!
-//! - [`pipeline`]: the shared front end (parse → check → HIR → MIR) and diagnostic rendering. Every backend consumes its output.
-//! - [`native`]: the native back end. Object code, runtime discovery, and the rustc link step.
-//! - [`interp`]: the interpreter back end (run and tests on the MIR).
-//!
-//! This file is the public face.
-//! It re-exports the surface the CLI and the tests use, so the module split is internal structure, not API churn.
+//! The Lagom driver: shared front end, native backend, interpreter backend.
 
 mod comptime;
 mod interp;

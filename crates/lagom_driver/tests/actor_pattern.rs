@@ -1,9 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The M3 actor pattern (doc 06): an actor is a task that owns its state and has a typed channel inbox, not a stdlib module.
-//! `validation/actors.lagom` runs two independent actors, each with its own request/reply channels, joined by the structured-task region.
-//! Both backends must produce the same two replies.
+//! M3 actor pattern: `validation/actors.lagom` runs two actors with channels; both backends must agree.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

@@ -1,20 +1,14 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! End-to-end integration tests (§33.1's "corpus green"): the full pipeline from Lagom source through the driver to a native executable, then the observed output.
-//! Only frozen-spec-guaranteed behavior is asserted.
-//!
+//! End-to-end tests: Lagom source through the driver to a native executable.
 //! These tests compile and run real executables; each uses a distinct output path so parallel tests never collide.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-// Helpers
 
-/// Compile `src` to a native executable in the temp dir (dev mode).
-///
-/// The integration tests default to `no_pdb = true` so CI artifacts do not accumulate `.pdb` files unless a test explicitly opts into debug info.
 fn build_exe(name: &str, src: &str, dev: bool, no_pdb: bool) -> PathBuf {
     let suffix = if cfg!(windows) { ".exe" } else { "" };
     let out = std::env::temp_dir().join(format!(
@@ -30,7 +24,6 @@ fn build_exe(name: &str, src: &str, dev: bool, no_pdb: bool) -> PathBuf {
     }
 }
 
-/// Run an executable with scripted stdin; returns (exit code, stdout, stderr).
 fn run(exe: &Path, stdin: &str, envs: &[(&str, &str)]) -> (i32, String, String) {
     let mut cmd = Command::new(exe);
     cmd.stdin(Stdio::piped())
@@ -62,14 +55,13 @@ fn assert_says(name: &str, src: &str, want: &[&str]) {
     assert_eq!(lines, want, "stdout of `{name}`");
 }
 
-// The full pipeline: source → native code → behavior
+// full pipeline
 
 #[test]
 fn hello_world_to_native_code() {
     assert_says("hello", "say \"Hello, world!\"", &["Hello, world!"]);
 }
 
-/// 8.4 type aliases run end-to-end, identically on both backends: the alias is checked in sema and gone by HIR, so interpreter and native agree by construction, pinned here with the same program and the same output.
 #[test]
 fn type_aliases_run_on_both_backends() {
     let src = "\
@@ -89,15 +81,40 @@ repeat for each x in results
 say total results
 say best
 ";
-    // Interpreter parity: seeded dev run.
     let (host, outcome) = lagom_driver::run_interpreted(src, Vec::new(), Some(1));
     assert!(matches!(outcome, lagom_interp::RunOutcome::Completed), "{outcome:?}");
     assert_eq!(host.stdout, vec!["15", "9"], "interpreter output");
-    // Native parity: same program, same output.
     assert_says("alias_parity", src, &["15", "9"]);
 }
 
-/// Seeded replay parity, at the trace level: two runs with the same seed produce byte-identical timelines (26.5's replay story), so a trace taken from a failing run describes any replay of that run.
+#[test]
+fn top_level_finalizers_run_before_exit_on_both_backends() {
+    let src = "\
+class document
+    before last reference disappears
+        say \"document released\"
+
+make d equal to a new document
+say \"created\"
+say \"done\"
+";
+    let (host, outcome) = lagom_driver::run_interpreted(src, Vec::new(), Some(1));
+    assert!(
+        matches!(outcome, lagom_interp::RunOutcome::Completed),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        host.stdout,
+        vec!["created", "done", "document released"],
+        "interpreter output"
+    );
+    assert_says(
+        "finalizer_parity",
+        src,
+        &["created", "done", "document released"],
+    );
+}
+
 #[test]
 fn trace_replays_identically_with_a_seed() {
     let src = "\
@@ -114,14 +131,12 @@ say \"{a} then {b}\"
     assert_eq!(t1, t2, "same seed, same trace");
     let different = lagom_driver::run_traced(src, Vec::new(), Some(8)).expect("trace");
     assert_ne!(t1, different, "different seeds, different trace");
-    // The timeline names the bindings with their source lines (provenance).
     let rendered = format!("{t1}");
     assert!(rendered.contains("bound `a` ="), "{rendered}");
     assert!(rendered.contains("(line 5)"), "{rendered}");
     assert!(rendered.ends_with("end: the run completed.\n"), "{rendered}");
 }
 
-/// The trace says when it truncates: a run producing more events than the ring's budget shows the most recent steps and says how many were dropped, so it never looks complete when it is not.
 #[test]
 fn trace_reports_dropped_steps_when_history_exceeds_the_ring() {
     let src = "\
@@ -134,14 +149,11 @@ repeat 40 times
     if report.dropped > 0 {
         assert!(rendered.contains("oldest steps were dropped"), "{rendered}");
     } else {
-        // 40 events fit the budget; either way the trace states the real count.
         assert!(rendered.contains("end: the run completed."), "{rendered}");
     }
 }
 
-/// `--trace` executes the program exactly once: the driver's traced run returns output, outcome, and timeline from a single execution.
-/// The observable is an `append file` side effect: one run appends one line; a second execution would append two.
-/// (Regresses the double run where the CLI executed the program once for output and again for the trace.)
+/// regression: `--trace` used to run the program twice.
 #[test]
 fn trace_runs_the_program_exactly_once() {
     let path = std::env::temp_dir().join(format!("lagom_trace_once_{}.txt", std::process::id()));
@@ -150,21 +162,17 @@ fn trace_runs_the_program_exactly_once() {
     let src = format!(
         "\nattempt append file \"one\" at \"{ps}\" if it fails then\n    say problem\notherwise\n    say result\n"
     );
-    // The CLI's exact path: front end (entry check) → one traced execution.
     let fe = lagom_driver::frontend(&src).expect("frontend");
     let (report, host, outcome) = lagom_driver::run_traced_fe(fe, &src, Vec::new(), None);
     assert!(matches!(outcome, lagom_interp::RunOutcome::Completed), "{outcome:?}");
-    // On success `append file` binds `result` to the written text (S-10).
     assert_eq!(host.stdout, vec!["one"], "the otherwise branch ran");
-    // One execution appended one line; the timeline came from that same run.
     let contents = std::fs::read_to_string(&path).unwrap_or_default();
     let _ = std::fs::remove_file(&path);
     assert_eq!(contents, "one", "the program ran exactly once (no second append)");
     assert!(format!("{report}").contains("end:"), "timeline rendered");
 }
 
-/// Every validation program still checks clean (M2 regression: M1's `where` keyword silently broke text_adventure.lagom, which used `where` as a variable name, and no test noticed).
-/// A future reserved word must never retro-break a validation file again.
+/// regression: M1's `where` keyword broke validation files.
 #[test]
 fn all_validation_programs_check_clean() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -187,8 +195,7 @@ fn all_validation_programs_check_clean() {
     assert!(checked >= 8, "expected the validation corpus, found {checked}");
 }
 
-/// The profiler's data source: a dev run records a FunctionEntry per call, so per-function call counts are exact (not sampled).
-/// The ring is dev-only; a release-mode run must not record anything.
+/// Profiler call counts come from one dev run; release records nothing.
 #[test]
 fn profile_counts_function_calls_from_the_lom_ring() {
     let src = "\
@@ -213,7 +220,6 @@ say \"{apply twice 3}\"
 
 #[test]
 fn language_surface_runs_natively() {
-    // One program touching every M0 area the gate names: variables (both kinds), arithmetic, comparisons, and/or/not, if, all three loops, stop, lists, maps, structs, interpolation, functions, say/ask, `number from`, `can fail` + `attempt`.
     let src = r#"
 structure item
     has name of type text
@@ -272,7 +278,7 @@ otherwise
     );
 }
 
-/// 7.0.3 + 7.9 regression: a nested call with a name argument (`say greet who`) and the same call inside interpolation must print the value, not silently print `nothing` (the pre-fix behavior on both backends).
+/// regression: nested call with a name arg printed `nothing`.
 #[test]
 fn nested_call_with_name_argument_prints_value() {
     let src = r#"
@@ -288,7 +294,6 @@ say "{greet who}"
     assert_says("nested_call", src, &["Hello, bo!", "Hello, bo!"]);
 }
 
-/// 5.1/S-1: the call form `remainder of a and b` works natively and matches the infix form `a remainder of b`.
 #[test]
 fn remainder_of_call_form_runs_natively() {
     let src = r#"
@@ -302,8 +307,6 @@ say "{rest} {also}"
 
 #[test]
 fn comma_call_form_is_the_seven_nine_shape() {
-    // 7.9: flowing calls bind at the additive level; the frozen forms for a two-argument call are the flowing form (`most of a and b`), the mixed comma form (`most of a, b`), and the paren form (`most (a), b`).
-    // (G-27 made `bigger`/`smaller` math-module builtins, so the student function here uses a free name.)
     let src = r#"
 function biggest
     takes number called a
@@ -324,12 +327,10 @@ say "paren {biggest (3), 9}"
     );
 }
 
-// G-26/G-27 and text-`at`: the M0 surface the demo and corpus pin
+// G-26/G-27, text at
 
 #[test]
 fn pass_on_binds_result() {
-    // G-26: the readable `?` forwards the success value.
-    // Statements after `attempt … and pass the problem on` read it as `result`; the failure short-circuits to the caller.
     let fail_src = r#"
 function parse age
     takes text called answer
@@ -350,7 +351,6 @@ otherwise
 
 #[test]
 fn bigger_and_smaller_of_two_numbers() {
-    // G-27: §7.8's `bigger of a and b` (the maximum) and its `smaller` sibling, in the math module, riding the closed call grammar.
     assert_says(
         "bigger_smaller",
         "use math\nsay bigger of 3 and 4\nsay smaller of 3 and 4\nsay bigger of 9 and 2",
@@ -360,7 +360,6 @@ fn bigger_and_smaller_of_two_numbers() {
 
 #[test]
 fn text_at_reads_a_code_point() {
-    // §7.7: `greeting at 2`, the Unicode code point by position, 0-based.
     assert_says(
         "text_at",
         "make greeting equal to \"hello\"\nsay greeting at 1\nsay greeting at 0",
@@ -368,11 +367,10 @@ fn text_at_reads_a_code_point() {
     );
 }
 
-// Convert-failure vs index-error routing (the campaign's parity contract)
+// convert vs index errors
 
 #[test]
 fn convert_failure_flows_to_attempt_index_error_crashes() {
-    // Convert (text→number) propagates out of can-fail functions and is handled by `attempt`; an index past the end is a panic with a line.
     let src = r#"
 function parse raw
     takes text called raw
@@ -396,7 +394,7 @@ say xs at 9
     assert!(stderr.contains("past the end"), "stderr: {stderr}");
 }
 
-// LAGOM_SEED determinism (26.5 replay story)
+// LAGOM_SEED determinism
 
 #[test]
 fn lagom_seed_pins_the_random_sequence() {
@@ -427,7 +425,7 @@ fn interpreter_seed_replays_identically() {
     assert_eq!(a, b, "same seed must replay identically on the interpreter");
 }
 
-// `lagom test` semantics (S-12) at the driver level
+// lagom test
 
 #[test]
 fn test_blocks_report_pass_fail_and_explanation() {
@@ -456,13 +454,11 @@ test "a test that traps"
     assert!(msg.contains("left = 6"), "{msg}");
     assert!(msg.contains("right = 7"), "{msg}");
     assert!(!results[2].passed);
-    // Failing tests carry the LOM report (26.5): provenance, not only a panic.
     let report = results[2].report.clone().expect("LOM report for the trap");
     assert!(report.contains("`broken` became [1, 2] (line"), "{report}");
 }
 
-// A program with no script body (test-only or library) has no entry: `lagom run` has nothing to execute.
-// The native binary must still build and exit 0, with no phony "internal: unhandled failure" from reading an uninitialized fail slot.
+// test-only program: native binary builds and exits 0 without a failure report
 
 #[test]
 fn test_only_program_builds_and_runs_clean() {
@@ -478,7 +474,7 @@ fn test_only_program_builds_and_runs_clean() {
     assert_eq!(stderr, "", "a no-entry binary prints nothing to stderr");
 }
 
-// The LOM failure report (26.5) on the interpreter backend (D-32)
+// LOM failure report: interpreter
 
 #[test]
 fn unhandled_failure_produces_the_lom_report() {
@@ -501,7 +497,6 @@ say xs at 5
     assert!(report.contains("`xs` became [1] (line 3)"), "{report}");
 }
 
-/// The report's "what the program was doing" section names the active call chain, from the entry frame to the failing function, on both backends.
 #[test]
 fn failure_report_names_the_call_chain_on_both_backends() {
     let src = r#"
@@ -533,7 +528,6 @@ outer
     );
 }
 
-/// A handled failure unwinds its frame before the caller continues, so a later trap's chain must not still contain the handled function.
 #[test]
 fn handled_failure_unwinds_before_a_later_call_chain() {
     let src = r#"
@@ -573,8 +567,7 @@ handle
     );
 }
 
-// The LOM failure report (26.5) on the native backend (D-32's M3 item): provenance in native dev builds.
-// Same renderer, same source, same stderr channel as the interpreter; release carries no report at all.
+// LOM failure report: native dev
 
 #[test]
 fn native_dev_build_reports_provenance_and_release_stays_silent() {
@@ -602,8 +595,7 @@ fn native_dev_build_reports_provenance_and_release_stays_silent() {
     );
 }
 
-// 18.1: the `unsafe` region is accountable.
-// It has no runtime representation yet (the M3 slice ships the accountability contract; the raw-operation surface lands with FFI), so a reasoned region runs its body.
+// 18.1: `unsafe` region has no runtime representation yet
 
 #[test]
 fn unsafe_region_runs_and_keeps_its_reason() {
@@ -611,11 +603,9 @@ fn unsafe_region_runs_and_keeps_its_reason() {
     assert_says("unsafe_region", src, &["device"]);
 }
 
-// 14.4: shared fields + guard.
-// The method is the unit of atomicity: entering it holds the guard for the whole body, so a shared field is reachable only from its class's own methods.
-// The guard itself has no runtime work to do while tasks cannot overlap; the enforced shape is what this slice proves.
+// 14.4: shared field guard is held for the whole method body
 
-// 9.6: `within owning` is transparent at runtime (tiers change cost, not results), so the documented owned-parameter shape runs natively too.
+// 9.6: `within owning` is transparent at runtime
 #[test]
 fn owning_region_runs_natively() {
     let src = "function measure\n    takes an owned text called s\n    returns a number\n    within owning\n        gives back size of s\n\nwithin owning\n    make greeting equal to \"hello\"\n    say measure greeting\n";
@@ -628,7 +618,7 @@ fn shared_fields_are_touched_through_methods() {
     assert_says("shared_tally", src, &["1", "2"]);
 }
 
-// Invalid programs: student diagnostics, never a compiler crash
+// invalid programs
 
 fn expect_diagnostic(src: &str, code: &str, snippet: &str) {
     match lagom_driver::frontend(src) {
@@ -650,27 +640,22 @@ fn expect_diagnostic(src: &str, code: &str, snippet: &str) {
 
 #[test]
 fn invalid_programs_get_source_aware_diagnostics() {
-    // Parse error (E0203: expected end of line), with the offending words.
     expect_diagnostic(
         "say 1 then stop now",
         "E0203",
         "say 1 then stop now",
     );
-    // Unknown name (the checker's "make it first" lesson).
     expect_diagnostic("say mystery", "E0344", "mystery");
-    // A can-fail call that is not handled (E0302; E0333 is the missing-`gives back` rule).
     expect_diagnostic(
         "function f\n    takes number called n\n    returns a number\n    can fail\n    fail with \"no\"\n\nmake x equal to f 1",
         "E0302",
         "f 1",
     );
-    // `fail with` in a function that does not say `can fail` (E0337).
     expect_diagnostic(
         "function f\n    fail with \"no\"",
         "E0337",
         "fail with",
     );
-    // Arity: too few values for the parameters (E0354).
     expect_diagnostic(
         "function add\n    takes number called a\n    takes number called b\n    returns a number\n    gives back a plus b\n\nsay add 1",
         "E0354",
@@ -678,28 +663,25 @@ fn invalid_programs_get_source_aware_diagnostics() {
     );
 }
 
-/// 14.4/R-9: a shared field is readable only inside its class's methods: outside, the guard would not be held, so the read is refused.
 #[test]
 fn shared_field_read_outside_a_method_is_refused() {
     let src = "class tally\n    has shared count of type number guarded by a lock\n    can add one\n        increase count of myself by 1\n\nmake t equal to a new tally with count 0\nsay count of t\n";
     expect_diagnostic(src, "E0402", "count of t");
 }
 
-/// The write path is the same rule: `set` outside a method must not reach a shared field (the guard would be bypassed exactly as for a read).
 #[test]
 fn shared_field_write_outside_a_method_is_refused() {
     let src = "class tally\n    has shared count of type number guarded by a lock\n    can add one\n        increase count of myself by 1\n\nmake t equal to a new tally with count 0\nset count of t to 3\n";
     expect_diagnostic(src, "E0402", "count of t");
 }
 
-/// The pair rule: `shared` without its guard says nothing protects the field, so the declaration is a parse error at the field line.
 #[test]
 fn shared_field_without_a_guard_is_refused() {
     let src = "class tally\n    has shared count of type number\n    can add one\n        increase count of myself by 1\n";
     expect_diagnostic(src, "E0403", "shared");
 }
 
-// Release builds run the same program correctly (the silent mode)
+// release builds
 
 #[test]
 fn release_build_produces_a_working_binary() {
@@ -714,11 +696,9 @@ fn assert_says_release(name: &str, src: &str, want: &[&str]) {
     assert_eq!(lines, want);
 }
 
-// The friend flow (33.1's day-one gate): the runtime self-build must produce a rlib in the matching profile.
-// A release-compiled driver with a cold `target/lagom-rt/release` cache used to build a debug rlib and then fail to find it, breaking every `cargo install`-style use of the compiler.
+// release driver with a cold runtime cache must build a release rlib
 #[test]
 fn release_driver_self_builds_the_runtime_from_a_cold_cache() {
-    // Prove the release rlib really is absent, so the test exercises the self-build rather than a warm cache.
     let manifest = env!("CARGO_MANIFEST_DIR");
     let rt_rlib = Path::new(manifest)
         .join("../../target/lagom-rt/release/liblagom_rt.rlib");
@@ -726,7 +706,6 @@ fn release_driver_self_builds_the_runtime_from_a_cold_cache() {
     let result = std::panic::catch_unwind(|| {
         assert_says_release("cold_release", "say 5 plus 5", &["10"]);
     });
-    // Restore whatever we moved, even on failure.
     if saved.is_ok() {
         let _ = std::fs::rename(rt_rlib.with_extension("rlib.saved"), &rt_rlib);
     }
@@ -735,9 +714,7 @@ fn release_driver_self_builds_the_runtime_from_a_cold_cache() {
     }
 }
 
-// §11.1 function-value application: `f of x`, `f x`, `f of f of 3`.
-// A binding holding a function applies its arguments through the shared CallClosure path.
-// Both backends must agree.
+// §11.1 function application: `f of x`, `f x`
 
 #[test]
 fn function_value_application_of_form() {
@@ -756,7 +733,6 @@ say f of 21
 
 #[test]
 fn function_value_application_positional_form() {
-    // §11.1's own lambda example applied in S59's canonical form.
     let src = "\
 make f equal to a function taking n
     gives back n times 3
@@ -770,7 +746,6 @@ say f 5
 
 #[test]
 fn function_value_application_nested_of_calls() {
-    // §11.1's canonical `f of f of 3`.
     let src = "\
 function double
     takes number called n
@@ -786,7 +761,6 @@ say f of f of 3
 
 #[test]
 fn field_read_still_wins_for_structures() {
-    // The read forms are untouched by application: same shape, non-function callee binding.
     let src = "\
 structure player
     has name of type text
@@ -800,11 +774,10 @@ say xs at 1
     assert_eq!(host.stdout, vec!["bo", "8"]);
 }
 
-// §12.1 generics-beyond-anything: `anything` as the call-site-acceptable top type, and the option tail on a type parameter (`returns some type?`)
+// §12.1 anything and type parameters
 
 #[test]
 fn anything_accepts_any_single_value() {
-    // §12.1's frozen spellings: `takes anything called x` accepts a value of any type at the call site and flows it out unchanged.
     let src = "\
 function echo
     takes anything called value
@@ -821,7 +794,6 @@ say echo true
 
 #[test]
 fn anything_fills_containers_at_the_call_site() {
-    // `a list of anything` accepts a list of numbers (or text, …), the top type inside containers, per §12.1's `takes a list of anything`.
     let src = "\
 function biggest
     takes a list of anything called values
@@ -836,7 +808,6 @@ say biggest with values a list of 3, 7, 2
 
 #[test]
 fn some_type_option_tail_types_the_result() {
-    // `returns some type?`: the option tail composes with the type parameter, so `first of` inside the body types as the call site's element type.
     let src = "\
 function optional first
     takes a list of some type called items
@@ -851,13 +822,11 @@ say optional first list
     assert_says("some_type_opt", src, &["1"]);
 }
 
-// 14.2/14.3 structured tasks and channels
+// tasks and channels
 
-/// The capture ABI ground truth, pinned for both lambda shapes: the synthetic function unpacks its captures after its formals, so a task body that only sends on a captured channel (zero formals, statement-only body) reads the real channel, and an inline lambda reads its captured local.
-/// Regression: the unpack once covered formals only, so every capture read `nothing`.
+/// regression: captures unpack after formals; the unpack once covered formals only.
 #[test]
 fn task_and_lambda_captures_unpack_on_both_backends() {
-    // Zero-formal task body capturing a channel: the send must reach the main-side receive (the shared-queue rule, 14.3).
     let task_src = "\
 make messages equal to a channel of text
 start a task
@@ -870,7 +839,6 @@ say receive from messages
     assert_eq!(host.stdout, vec!["hello"], "interpreter: task capture");
     assert_says("task_capture", task_src, &["hello"]);
 
-    // Inline lambda capturing a local (11.1's environment).
     let lambda_src = "\
 make base equal to 10
 make f equal to taking n giving back n plus base
@@ -882,8 +850,7 @@ say f of 5
     assert_says("lambda_capture", lambda_src, &["15"]);
 }
 
-/// 14.2's join order and supervision, end to end: spawned tasks run in spawn order at the join; `keep going` consumes its failure; a supervised failure re-raises at the join and is catchable.
-/// Both backends agree.
+/// 14.2: tasks run in spawn order at the join; `keep going` consumes a failure.
 #[test]
 fn tasks_join_in_spawn_order_with_supervision_on_both_backends() {
     let src = "\
@@ -910,7 +877,6 @@ say \"survived\"
     assert_eq!(host.stdout, vec!["survived"], "interpreter: keep going");
     assert_says("task_keep_going", keep_src, &["survived"]);
 
-    // The catchable-join shape: the spawn+join live in a `can fail` function, called under `attempt` (the frozen one-line tail form).
     let fail_src = "\nfunction run tasks
     can fail
     start a task
@@ -928,7 +894,6 @@ otherwise
     assert_says("task_supervision", fail_src, &["caught: boom"]);
 }
 
-/// A handled failure propagates through several frames, but it is one failure: the trace groups the consecutive propagation events instead of printing the same line four times.
 #[test]
 fn trace_groups_repeated_failure_events() {
     let src = "\
@@ -957,7 +922,6 @@ attempt outer if it fails then
     );
 }
 
-/// Function exits (26.5's entry/exit snapshots) show the returned value in the teaching timeline, so a function call has both ends.
 #[test]
 fn trace_reports_function_returns() {
     let src = "\
@@ -972,7 +936,6 @@ say double of 3
     assert!(rendered.contains("`double` returned 6"), "{rendered}");
 }
 
-/// The exit event is part of the failure report too, and both backends emit it at the same point: a function returns, then a later failure is reported.
 #[test]
 fn function_exit_events_match_across_backends() {
     let src = "\
@@ -1006,8 +969,7 @@ say xs at 5
     );
 }
 
-/// LOM task events (doc 06 §10) are observational and identical across backends: spawn, start, failed end, completed join.
-/// The interpreter's report and the native dev build's stderr are the same renderer over the same event sequence, including the synthetic task's internal name.
+/// Task events match across backends, including the synthetic task's internal name.
 #[test]
 fn task_lom_events_match_across_backends() {
     let src = "\
@@ -1061,7 +1023,6 @@ wait for all tasks
         "both backends must emit the same task events:\nnative stderr:\n{stderr}"
     );
 
-    // The whole rendered report, not only the task lines, must match: the shared renderer is the contract, and the events feeding it include the task body's failure and the join's re-raise in the same order.
     let body = |text: &str| {
         let at = text
             .find("— what happened —")
@@ -1075,8 +1036,7 @@ wait for all tasks
     );
 }
 
-/// 14.2 nesting: a task inside a task and a task inside a function each join lexically: the inner wait joins only the inner spawn; the outer region joins the outer spawn.
-/// Both backends agree.
+/// Nested task joins are lexical; both backends agree.
 #[test]
 fn task_regions_nest_lexically_on_both_backends() {
     let nested = "\
@@ -1117,7 +1077,6 @@ say \"after function\"
     );
 }
 
-/// A task body is its own capability boundary (14.2's documented resolution): `fail with` is legal there without a function-level `can fail`, because the body has no caller to propagate to, so the supervision rule replaces it.
 #[test]
 fn task_body_is_its_own_capability_boundary() {
     let src = "\
@@ -1135,7 +1094,6 @@ say \"never\"
     }
 }
 
-/// `wait for all tasks` with no prior spawn is a misplaced join (E0390): the diagnostic names the region, why nothing is running, and the smallest correct fix, not a merely-silencing one.
 #[test]
 fn wait_without_spawn_names_the_misplaced_join() {
     let src = "\
@@ -1160,7 +1118,6 @@ wait for all tasks
     }
 }
 
-/// `send … to` / `receive from` on a non-channel (E0393/E0394): the diagnostics name what the value is, explain the channel model, and point at the construction the student skipped.
 #[test]
 fn channel_ops_on_non_channels_name_the_real_type() {
     let send_src = "\

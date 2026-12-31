@@ -1,9 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! Driver-level behavior coverage: public pipeline, interpreter, trace, profile, comptime, REPL,
-//! and native-object metadata exercised through the same API the CLI uses.
-//! Each test asserts exact results so a flipped condition in a driver or front-end stage fails it.
+//! Driver-level coverage: pipeline, interpreter, trace, profile, comptime, REPL, and native object metadata.
 
 use lagom_driver::{
     build_library, c_header, call_counts, compile_object, compile_object_target, frontend,
@@ -34,7 +32,7 @@ fn unique_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-// Front end and diagnostic rendering
+// front end
 
 #[test]
 fn frontend_reports_parse_and_checker_errors_with_their_codes() {
@@ -81,7 +79,6 @@ fn frontend_keeps_going_after_a_warning_only() {
 #[test]
 fn render_diagnostics_modes_follow_the_verbosity_contract() {
     let src = "say 1 then stop now\n";
-    // A real parse failure: the diagnostic has a span, a note, and the student header.
     let err = frontend(src).err().expect("expected error");
     let FrontendError::Diagnostics(ds) = err else { panic!("expected diagnostics") };
     assert!(ds.iter().any(|d| d.code == "E0203"), "{:?}", ds.iter().map(|d| d.code).collect::<Vec<_>>());
@@ -97,7 +94,6 @@ fn render_diagnostics_modes_follow_the_verbosity_contract() {
     assert!(expert.contains(" at prog.lagom:1:"), "{expert}");
     assert!(!expert.contains("To fix"), "{expert}");
 
-    // A synthetic diagnostic with every teaching field: all three modes differ exactly as designed.
     let rich = Diagnostic::error("E0203", "I expected the end of the line here.", Span::new(6, 10))
         .with_explanation("One statement per line.")
         .with_fix("say 1")
@@ -123,7 +119,7 @@ fn render_diagnostics_with_no_diagnostics_is_empty() {
     assert_eq!(render_diagnostics_in("f", "say 1\n", &[], Verbosity::Student), "");
 }
 
-// Core semantics through the shared front end + interpreter
+// core semantics
 
 #[test]
 fn boolean_and_or_not_follow_their_truth_tables() {
@@ -164,7 +160,6 @@ say \"after and 2\"
 say (false or boom)
 say \"after or 2\"
 ";
-    // The operand call runs before the operator produces its boolean result.
     assert_eq!(
         says(src),
         vec![
@@ -429,11 +424,11 @@ say (0 minus 7) divided evenly by 2
 say (0 minus 7) remainder of 2
 say 1.5 remainder of 1
 ";
-    // Floor division rounds toward negative infinity; the remainder stays non-negative.
+    // floor division rounds toward -inf; remainder stays non-negative
     assert_eq!(says(src), vec!["0", "-4", "1", "0.5"]);
 }
 
-// Interpreter runner projections
+// interpreter runners
 
 #[test]
 fn run_full_reports_front_end_errors_and_success() {
@@ -567,7 +562,7 @@ fn needs_input_is_a_word_boundary_check_with_the_documented_false_positives() {
     assert!(!needs_input("make Ask equal to 1\n"));
 }
 
-// Comptime end to end
+// comptime
 
 #[test]
 fn comptime_constants_are_embedded_before_execution() {
@@ -619,7 +614,7 @@ say extra
     assert_eq!(says(src), vec!["6", "5", "10"]);
 }
 
-// REPL session through the public API
+// REPL
 
 #[test]
 fn session_public_workflow_accumulates_reports_and_replays() {
@@ -663,7 +658,6 @@ fn session_rejection_of_a_bad_program_keeps_previous_bindings() {
         }
         other => panic!("expected rejected, got {other:?}"),
     }
-    // The rejected statement is not in the accepted source, and a later statement still runs.
     assert_eq!(s.accepted(), "make xs equal to a list of 1, 2\n");
     match s.submit("say xs at 1") {
         StepOutcome::Accepted { output, .. } => assert_eq!(output, vec!["2"]),
@@ -686,7 +680,7 @@ fn session_replay_with_a_seed_is_stable() {
     assert_eq!(s.replay(), output);
 }
 
-// Native object emission metadata (no linking)
+// object emission
 
 #[test]
 fn compile_object_reports_entry_tests_exports_and_libraries() {
@@ -777,6 +771,7 @@ fn compile_object_rejects_bad_sources_and_targets() {
     for triple in [
         "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
+        "riscv64gc-unknown-linux-gnu",
         "x86_64-apple-darwin",
         "aarch64-apple-darwin",
         "x86_64-pc-windows-msvc",
@@ -810,7 +805,7 @@ export function lagom answer
         true,
     )
     .expect("exports object");
-    let header = c_header("lagom demo", &compiled.exports);
+    let header = c_header("lagom demo", &compiled.exports, &compiled.export_structs);
     assert!(header.contains("#ifndef LAGOM_LAGOM_DEMO_H\n#define LAGOM_LAGOM_DEMO_H\n"), "{header}");
     assert!(header.contains("int64_t lagom_add(int64_t p0, int64_t p1);\n"), "{header}");
     assert!(header.contains("char *lagom_shout(const char *p0);\n"), "{header}");
@@ -818,7 +813,6 @@ export function lagom answer
     assert!(header.contains("void lagom_free_string(char *s);\n"), "{header}");
     assert!(header.ends_with("#endif /* LAGOM_LAGOM_DEMO_H */\n"), "{header}");
 
-    // The header can also be built from hand-made exports without compiling.
     let one = c_header(
         "unit",
         &[LirExport {
@@ -827,6 +821,7 @@ export function lagom answer
             params: vec![lagom_lir::ExportAbi::Decimal],
             ret: lagom_lir::ExportAbi::Decimal,
         }],
+        &[],
     );
     assert!(one.contains("double unit_f(double p0);"), "{one}");
     assert_eq!(one.matches("lagom_free_string").count(), 1, "{one}");
