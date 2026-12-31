@@ -1,36 +1,14 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The Lagom Cranelift backend (M0): LIR → machine-code object file.
-//!
-//! Spec anchors: 00 §23.1/§23.2 (Cranelift for instant builds; one IR, many backends), §22.3 (LIR's contract: "one LIR op = one lowering decision"; this file never re-derives semantics), 21.1 (`lagom_codegen`: LIR → Cranelift module → object → link), 23.5 (the driver drives the platform linker through `rustc`; this crate produces the object it links).
-//!
-//! # The value ABI (mirrored from `lagom_rt`)
-//!
-//! Every Lagom value is two i64s, `(tag, payload)`: number bits, decimal bits, boolean 0/1, or a pointer to a runtime-owned heap box.
-//! Every user function takes an out pointer plus `2×params` i64s and writes three i64s, `(tag, payload, failed)`, through that pointer (three i64s never fit a register-return ABI); the failed flag drives the error model (13.1).
-//!
-//! LIR frame slots become pairs of Cranelift variables (tag, payload) per slot; the FunctionBuilder's SSA machinery keeps branch structure correct.
-//! Runtime-produced results arrive through one shared 16-byte stack slot per frame (`rt_*` write `(tag, payload)` through an `*mut i64` out-pointer).
-//! Text immediates are materialized by `rt_const_text` from the data section (payloads must be heap boxes, never raw data addresses).
-//!
-//! # Landing pads (13.1)
-//!
-//! A failing instruction or `fail with` stores its message in the runtime's fail slot.
-//! A `catch_pads` entry means "at the entry of this block, read the slot into the message local"; codegen emits exactly one `rt_take_fail` there, and pads are only ever reached by a failure, so the read always consumes a live message.
-//!
-//! # LOM (§26.5)
-//!
-//! Dev builds emit the LIR's probe calls verbatim (`rt_lom_*`); release builds never see them (the LIR lowering strips them; the release-identity boundary is upstream of this file).
-//! `lagom_main` hands the runtime the source text in dev so failure reports can quote lines.
-//! `LomFail` LIR instructions are dropped: `rt_set_fail` already records the failure event in dev builds (exactly one event per failure; the backend comment contract in `lagom_rt`).
+//! The Lagom Cranelift backend (M0): LIR -> native object file.
+//! Spec anchor: 00 §23.1/§23.2, §22.3; 21.1; 23.5. Values are (tag, payload) pairs; calls return a 3-i64 out triple.
 
 use std::collections::HashMap;
 
-use cranelift::codegen::ir::types::{F64, I64};
+use cranelift::codegen::ir::types::{F32, F64, I16, I32, I64, I8};
 use cranelift::codegen::ir::{
-    // TODO: re-enable when GlobalValue is actually used (was imported for a reason).
-    // GlobalValue,
+    // TODO: re-enable when GlobalValue is used
     Function, StackSlot, TrapCode, UserFuncName,
 };
 use cranelift::codegen::settings;
@@ -46,25 +24,17 @@ use lagom_lir::{
     LirTerm, SlotId, StrId,
 };
 
-// Public entry point
+// public entry point
 
-/// Verification flags shared by the up-front function verifier (the flags values only matter for ISA-specific checks, which the verifier skips).
+/// Verifier flags; ISA-specific values are skipped.
 static VERIFY_FLAGS: std::sync::OnceLock<settings::Flags> = std::sync::OnceLock::new();
 
 fn verify_flags() -> &'static settings::Flags {
     VERIFY_FLAGS.get_or_init(|| settings::Flags::new(settings::builder()))
 }
 
-/// Compile a lowered LIR program to a native object file.
-///
-/// `source` is the program text (embedded for the LOM failure report in dev builds; never embedded in release).
-/// `dev` selects the build mode the runtime reports.
-/// `no_pdb` controls whether debug info may be emitted into the object file.
-///
-/// The default for end-user builds is `no_pdb = true`: users should not see debug-info files unless they explicitly ask for them with `--pdb`.
-///
-/// PDB generation is controlled at the object-backend level, not by a Cranelift codegen setting.
-/// The link step passes `/DEBUG:NONE` on Windows when `no_pdb = true`; the object backend leaves debug-info flags at their default on all platforms.
+/// Compile a lowered LIR program to a native object file. `source` is embedded for dev failure reports.
+/// `dev` selects the runtime build mode; `no_pdb` keeps debug-info files out of the output.
 pub fn compile(
     lir: &LirProgram,
     source: &str,
@@ -73,7 +43,7 @@ pub fn compile(
     target: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let mut sb = settings::builder();
-    // Position-independent code: the object is linked by the platform linker on every OS (ELF and Mach-O default to PIE, and the runtime rlib rustc builds is PIC), so absolute relocations (R_X86_64_64) against rt_* symbols are rejected on Linux/macOS without this.
+    // PIC required: PIE linkers on Linux/macOS reject absolute rt_* relocations
     let _ = sb.set("is_pic", "true");
     let flags = settings::Flags::new(sb);
     let isa_builder = match target {
@@ -85,7 +55,7 @@ pub fn compile(
                 format!("`{triple}` is not a target triple: {e}")
             })?;
             let name = triple.to_string();
-            // cranelift-object 0.122 panics on AArch64 Windows COFF relocations (Aarch64AdrGotPage21); refuse it as a target instead of surfacing an internal compiler panic.
+            // cranelift-object 0.122 panics on AArch64 Windows COFF; refuse the target
             if matches!(
                 triple.architecture,
                 target_lexicon::Architecture::Aarch64(_)
@@ -131,7 +101,7 @@ pub fn compile(
         struct_blobs: Vec::new(),
     };
 
-    // Data section: one NUL-terminated string pool laid out exactly as `LirProgram::string_offset` expects, then per-struct and source blobs.
+    // data section: string pool, then struct and source blobs
     let pool: Vec<u8> = lir
         .strings
         .iter()
@@ -153,7 +123,6 @@ pub fn compile(
         ));
     }
 
-    // Declare all user functions first so every call site resolves.
     for f in &lir.functions {
         let sig = user_signature(call_conv, f.params);
         let symbol = mangle_symbol(&f.name);
@@ -164,8 +133,7 @@ pub fn compile(
         bx.fn_ids.insert(f.name.clone(), id);
     }
 
-    // 17.3: one C-ABI wrapper per export.
-    // The wrapper's public name is supplied later by the library shim (`export_name`), which forwards to this symbol; keeping the wrapper's own name internal avoids colliding with the Rust shim's definition.
+    // 17.3: one internal C-ABI wrapper per export; the library shim gives it its public name
     for (i, ex) in lir.exports.iter().enumerate() {
         let sig = export_signature(call_conv, ex);
         let symbol = format!("lagom_c_export_{i}");
@@ -179,7 +147,7 @@ pub fn compile(
     for f in &lir.functions {
         bx.define_function(f)?;
     }
-    // The one-time registration body must exist before the wrappers: each export runs it through `rt_init_once` before touching the function.
+    // registration body must exist before wrappers; each export calls it via rt_init_once
     let init_id = bx.define_library_init()?;
     for (i, ex) in lir.exports.iter().enumerate() {
         bx.define_export(i, ex, init_id)?;
@@ -193,8 +161,7 @@ pub fn compile(
         .map_err(|e| format!("object emission failed: {e}"))
 }
 
-/// A Lagom function name becomes a legal object symbol: spaces and anything non-identifier-shaped become `_`.
-/// Collision-free within one object is guaranteed by sema's unique function names modulo this mangling; a suffix makes even mangled collisions safe (deterministic: same program, same symbols).
+/// Mangle a function name into an object symbol; deterministic suffix avoids collisions.
 fn mangle_symbol(name: &str) -> String {
     let safe: String = name
         .chars()
@@ -203,12 +170,11 @@ fn mangle_symbol(name: &str) -> String {
     format!("lagom_fn_{safe}")
 }
 
-/// 17.3: the C signature of an exported wrapper.
-/// The machine types are C's own: `int64_t`/`char *` are i64, `double` is f64.
+/// 17.3: C signature of an exported wrapper (i64/f64).
 fn export_machine_type(abi: ExportAbi) -> cranelift::codegen::ir::Type {
     match abi {
         ExportAbi::Decimal => F64,
-        ExportAbi::Number | ExportAbi::Text => I64,
+        ExportAbi::Number | ExportAbi::Text | ExportAbi::Struct(_) => I64,
     }
 }
 
@@ -217,23 +183,25 @@ fn export_signature(call_conv: CallConv, ex: &LirExport) -> Signature {
     for p in &ex.params {
         sig.params.push(AbiParam::new(export_machine_type(*p)));
     }
-    sig.returns.push(AbiParam::new(export_machine_type(ex.ret)));
+    if let ExportAbi::Struct(_) = ex.ret {
+        // internal wrapper writes the C layout through a trailing out pointer
+        sig.params.push(AbiParam::new(I64));
+    } else {
+        sig.returns.push(AbiParam::new(export_machine_type(ex.ret)));
+    }
     sig
 }
 
 fn user_signature(call_conv: CallConv, params: usize) -> Signature {
-    // The out-pointer ABI: `(out: *mut i64, tag, payload)` per parameter, no register returns.
-    // A user function writes its `(tag, payload, failed)` triple through `out`.
-    // Three i64s never fit a register ABI, and this matches the `rt_*` convention already used at the runtime boundary.
+    // out-pointer ABI: (out, tag, payload) per param; three i64s never fit a register return
     let mut sig = Signature::new(call_conv);
     sig.params = vec![AbiParam::new(I64); 1 + 2 * params];
     sig
 }
 
-// The runtime imports
+// runtime imports
 
-/// The `rt_*` surface, declared once per module.
-/// Each entry is the FuncId of the imported runtime function (resolved by the linker against the runtime library the driver links in).
+/// The imported rt_* functions; the linker resolves them against the runtime library.
 struct RtFns {
     say: FuncId,
     ask: FuncId,
@@ -241,7 +209,7 @@ struct RtFns {
     const_text: FuncId,
     cstring_from_text: FuncId,
     cstring_free: FuncId,
-    /// 17.3: consume a text result and hand C an owned NUL-terminated copy.
+    // 17.3: consume a text result into an owned C string
     export_cstring: FuncId,
     text_from_cstring: FuncId,
     binop: FuncId,
@@ -252,6 +220,7 @@ struct RtFns {
     size_of: FuncId,
     join: FuncId,
     textop: FuncId,
+    text_replace: FuncId,
     mathop: FuncId,
     check: FuncId,
     field_get: FuncId,
@@ -288,10 +257,23 @@ struct RtFns {
     closure_new: FuncId,
     closure_push: FuncId,
     call_closure: FuncId,
-    // 14.2/14.3: tasks and channels.
+    // 14.2/14.3: tasks and channels
     spawn_task: FuncId,
     drain_tasks: FuncId,
     new_channel: FuncId,
+    // 18.3/14.5: raw memory, arenas, atomics
+    alloc: FuncId,
+    dealloc: FuncId,
+    store_raw: FuncId,
+    load_byte: FuncId,
+    arena_enter: FuncId,
+    arena_exit: FuncId,
+    arena_free_all: FuncId,
+    atomic_new: FuncId,
+    atomic_load: FuncId,
+    atomic_store: FuncId,
+    atomic_update: FuncId,
+    atomic_compare_exchange: FuncId,
     send_channel: FuncId,
     receive_channel: FuncId,
     map_list: FuncId,
@@ -300,8 +282,14 @@ struct RtFns {
     sort_list: FuncId,
     json_parse: FuncId,
     json_format: FuncId,
+    csv_parse: FuncId,
+    csv_format: FuncId,
+    env_get: FuncId,
+    env_all: FuncId,
+    time_now: FuncId,
+    format_utc: FuncId,
     file_op: FuncId,
-    // M2: the sockets/HTTP surface (handles are numbers).
+    // M2 sockets (handles are numbers)
     net_op: FuncId,
     lom_set_source: FuncId,
     lom_entry: FuncId,
@@ -329,7 +317,6 @@ impl RtFns {
             ask: imp(module, "rt_ask", 4, 1),
             clone: imp(module, "rt_clone", 3, 1),
             const_text: imp(module, "rt_const_text", 3, 1),
-            // 17.2: native C-string marshalling (text is a boxed Rc<String>).
             cstring_from_text: imp(module, "rt_cstring_from_text", 1, 1),
             cstring_free: imp(module, "rt_cstring_free", 1, 0),
             export_cstring: imp(module, "rt_export_cstring", 1, 1),
@@ -342,6 +329,7 @@ impl RtFns {
             size_of: imp(module, "rt_size_of", 4, 1),
             join: imp(module, "rt_join", 4, 1),
             textop: imp(module, "rt_textop", 5, 1),
+            text_replace: imp(module, "rt_text_replace", 8, 1),
             mathop: imp(module, "rt_mathop", 5, 1),
             check: imp(module, "rt_check", 9, 0),
             field_get: imp(module, "rt_field_get", 6, 1),
@@ -369,9 +357,9 @@ impl RtFns {
             init_once: imp(module, "rt_init_once", 1, 0),
             register_struct: imp(module, "rt_register_struct", 4, 0),
             register_lambda: imp(module, "rt_register_lambda", 3, 0),
-            // 10.4: the class→finalizer hook (function address + class name).
+            // 10.4: class -> finalizer hook
             register_deinit: imp(module, "rt_register_deinit", 3, 0),
-            // 12.3/10.6 vtables: rows (iface, class, method) and the callee addresses behind them, plus the dispatcher itself.
+            // 12.3/10.6: vtable rows, callee addresses, dispatcher
             register_iface_method: imp(module, "rt_register_iface_method", 8, 0),
             register_iface_fn: imp(module, "rt_register_iface_fn", 4, 0),
             call_iface: imp(module, "rt_call_iface", 7, 1),
@@ -380,10 +368,23 @@ impl RtFns {
             closure_new: imp(module, "rt_closure_new", 3, 1),
             closure_push: imp(module, "rt_closure_push", 3, 0),
             call_closure: imp(module, "rt_call_closure", 6, 1),
-            // 14.2/14.3: tasks and channels.
+            // 14.2/14.3: tasks and channels
             spawn_task: imp(module, "rt_spawn_task", 3, 0),
             drain_tasks: imp(module, "rt_drain_tasks", 2, 1),
             new_channel: imp(module, "rt_new_channel", 1, 0),
+            // 18.3/14.5: raw memory, arenas, atomics
+            alloc: imp(module, "rt_alloc", 4, 0),
+            dealloc: imp(module, "rt_dealloc", 3, 0),
+            store_raw: imp(module, "rt_store_raw", 6, 0),
+            load_byte: imp(module, "rt_load_byte", 4, 0),
+            arena_enter: imp(module, "rt_arena_enter", 1, 0),
+            arena_exit: imp(module, "rt_arena_exit", 1, 0),
+            arena_free_all: imp(module, "rt_arena_free_all", 1, 0),
+            atomic_new: imp(module, "rt_atomic_new", 2, 0),
+            atomic_load: imp(module, "rt_atomic_load", 4, 0),
+            atomic_store: imp(module, "rt_atomic_store", 5, 0),
+            atomic_update: imp(module, "rt_atomic_update", 5, 0),
+            atomic_compare_exchange: imp(module, "rt_atomic_compare_exchange", 8, 0),
             send_channel: imp(module, "rt_send_channel", 5, 0),
             receive_channel: imp(module, "rt_receive_channel", 4, 1),
             map_list: imp(module, "rt_map_list", 7, 1),
@@ -392,6 +393,12 @@ impl RtFns {
             sort_list: imp(module, "rt_sort_list", 4, 1),
             json_parse: imp(module, "rt_json_parse", 4, 1),
             json_format: imp(module, "rt_json_format", 3, 1),
+            csv_parse: imp(module, "rt_csv_parse", 4, 1),
+            csv_format: imp(module, "rt_csv_format", 3, 1),
+            env_get: imp(module, "rt_env_get", 4, 1),
+            env_all: imp(module, "rt_env_all", 1, 1),
+            time_now: imp(module, "rt_time_now", 2, 1),
+            format_utc: imp(module, "rt_format_utc", 4, 1),
             file_op: imp(module, "rt_file_op", 8, 1),
             net_op: imp(module, "rt_net_op", 8, 1),
             lom_set_source: imp(module, "rt_lom_set_source", 2, 0),
@@ -405,7 +412,7 @@ impl RtFns {
     }
 }
 
-// The backend state
+// backend state
 
 struct Backend<'a> {
     module: ObjectModule,
@@ -414,24 +421,22 @@ struct Backend<'a> {
     dev: bool,
     source_len: usize,
     fn_ids: HashMap<String, FuncId>,
-    /// One wrapper FuncId per `lir.exports` entry, in declaration order.
     export_ids: Vec<FuncId>,
     rt: RtFns,
     strings_blob: Option<DataId>,
     source_blob: Option<DataId>,
-    /// (name data, name len, fields data, fields len) per struct.
+    // (name data, name len, fields data, fields len) per struct
     struct_blobs: Vec<(DataId, i64, DataId, i64)>,
 }
 
-/// Per-function emission state that must not borrow the backend (the backend is passed `&mut` next to it for runtime-import resolution).
+/// Per-function emission state (kept separate so calls can borrow &mut Backend).
 struct FnState {
     blocks: Vec<Block>,
     vars: Vec<(Variable, Variable)>,
-    /// Shared 24-byte `(tag, payload, failed)` out-area for `rt_*` calls and user calls alike (`rt_*` use only the first 16 bytes).
+    /// Shared 24-byte (tag, payload, failed) out-area for runtime and user calls.
     out_slot: StackSlot,
-    /// The function's out-pointer parameter (the returned triple's target).
     out_ptr: Variable,
-    /// Attempt landing pads: `(LIR block, slot receiving the message)`.
+    /// Attempt pads: (LIR block, message slot).
     pads: HashMap<usize, SlotId>,
 }
 
@@ -449,7 +454,7 @@ impl<'a> Backend<'a> {
         id
     }
 
-    /// The runtime-visible address of a data blob (declared into the function first; a `GlobalValue` is per-function in 0.122).
+    /// Runtime address of a data blob; GlobalValue is per-function in 0.122.
     fn data_ptr(&mut self, fb: &mut FunctionBuilder, id: DataId) -> Value {
         let gv = self.module.declare_data_in_func(id, fb.func);
         fb.ins().global_value(I64, gv)
@@ -470,7 +475,6 @@ impl<'a> Backend<'a> {
         (ptr, len)
     }
 
-    /// Call an imported `rt_*` function; `args` are already lowered.
     fn rt_call(
         &mut self,
         fb: &mut FunctionBuilder,
@@ -482,11 +486,10 @@ impl<'a> Backend<'a> {
         fb.inst_results(call).to_vec()
     }
 
-    // Function bodies
+    // function bodies
 
     fn define_function(&mut self, f: &'a LirFunction) -> Result<(), String> {
         let id = self.fn_ids[&f.name];
-        // The uniform ABI: out pointer, then (tag, payload) per param.
         let mut sig = Signature::new(self.call_conv);
         sig.params = vec![AbiParam::new(I64); 1 + 2 * f.params];
         let mut func = Function::with_name_signature(
@@ -497,7 +500,6 @@ impl<'a> Backend<'a> {
         let mut fbx = FunctionBuilderContext::new();
         let mut fb = FunctionBuilder::new(&mut func, &mut fbx);
 
-        // One Cranelift block per LIR block; two variables per slot.
         let blocks: Vec<Block> = f.blocks.iter().map(|_| fb.create_block()).collect();
         let out_ptr = fb.declare_var(I64);
         let mut vars: Vec<(Variable, Variable)> = Vec::with_capacity(f.slots);
@@ -510,8 +512,7 @@ impl<'a> Backend<'a> {
         let pads: HashMap<usize, SlotId> =
             f.catch_pads.iter().map(|(b, l)| (b.0, *l)).collect();
 
-        // Entry block: parameters arrive as (tag, payload) pairs; every slot starts as `nothing`.
-        // The verifier's initialization guarantee makes this value dead on all real paths, but SSA variables need defs.
+        // entry block: params as (tag, payload) pairs; slots start as nothing (SSA needs defs)
         fb.switch_to_block(blocks[0]);
         let out_param = fb.append_block_param(blocks[0], I64);
         fb.def_var(out_ptr, out_param);
@@ -538,11 +539,10 @@ impl<'a> Backend<'a> {
         };
 
         for (bi, block) in f.blocks.iter().enumerate() {
-            // Block 0 is already the current block (we emitted the slot initialization there); re-switching would trip the builder's unfilled-block assertion.
+            // block 0 is already current; do not re-switch
             if bi != 0 {
                 fb.switch_to_block(st.blocks[bi]);
             }
-            // A landing pad consumes the failure message into its local first.
             if let Some(msg) = st.pads.get(&bi) {
                 self.take_fail_into(&mut fb, &st, *msg);
             }
@@ -555,7 +555,7 @@ impl<'a> Backend<'a> {
         fb.seal_all_blocks();
         fb.finalize();
 
-        // Verify up front so internal emission bugs report what is wrong (define_function's error otherwise hides the verifier's list).
+        // verify up front so emission bugs report clearly
         let foi: cranelift::codegen::settings::FlagsOrIsa = verify_flags().into();
         if let Err(errors) = cranelift::codegen::verify_function(&mut func, foi) {
             return Err(format!(
@@ -581,9 +581,7 @@ impl<'a> Backend<'a> {
             })
     }
 
-    /// 17.3: emit the C-ABI wrapper for one `export function`.
-    /// It runs the one-time registration body (a C host never calls `lagom_main`), converts C scalars into the internal `(tag, payload)` ABI, calls the ordinary Lagom function, and converts the result back.
-    /// The wrapper is the only place the two ABIs meet, so an exported call cannot change the semantics of the function's Lagom callers.
+    /// 17.3: C-ABI wrapper for one export: init once, convert scalars both ways, call the Lagom function.
     fn define_export(
         &mut self,
         index: usize,
@@ -605,20 +603,29 @@ impl<'a> Backend<'a> {
         for abi in &ex.params {
             params.push(fb.append_block_param(block, export_machine_type(*abi)));
         }
+        let ret_struct_ptr = match ex.ret {
+            ExportAbi::Struct(_) => Some(fb.append_block_param(block, I64)),
+            _ => None,
+        };
         fb.switch_to_block(block);
 
-        // The C host may call any export first, so this is the initialization point: `rt_init_once` makes the registration body idempotent and thread-safe across the first calls.
+        // C host may call any export first; rt_init_once makes registration idempotent
         let init_ref = self.module.declare_func_in_func(init, fb.func);
         let init_addr = fb.ins().func_addr(I64, init_ref);
         self.rt_call(&mut fb, self.rt.init_once, &[init_addr]);
 
-        // Scratch for the internal call's (tag, payload, failed) triple and for the C-string-to-text conversion, which writes through the same 16-byte prefix.
         let out_slot = fb.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
             24,
             3,
         ));
         let out = fb.ins().stack_addr(I64, out_slot, 0);
+        let scratch_slot = fb.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            24,
+            3,
+        ));
+        let scratch = fb.ins().stack_addr(I64, scratch_slot, 0);
         let mut args = Vec::with_capacity(1 + ex.params.len() * 2);
         args.push(out);
         for (abi, value) in ex.params.iter().zip(params) {
@@ -639,6 +646,77 @@ impl<'a> Backend<'a> {
                     args.push(fb.ins().stack_load(I64, out_slot, 0));
                     args.push(fb.ins().stack_load(I64, out_slot, 8));
                 }
+                ExportAbi::Struct(idx) => {
+                    // Build the Lagom structure value from the C-layout bytes.
+                    let layout = self.lir.export_structs[*idx].clone();
+                    let name_blob = self.declare_ro(layout.name.as_bytes());
+                    let nptr = self.data_ptr(&mut fb, name_blob);
+                    let nlen = fb.ins().iconst(I64, layout.name.len() as i64);
+                    self.rt_call(&mut fb, self.rt.struct_new, &[scratch, nptr, nlen]);
+                    let s_tag = fb.ins().stack_load(I64, scratch_slot, 0);
+                    let s_pay = fb.ins().stack_load(I64, scratch_slot, 8);
+                    let zero = fb.ins().iconst(I64, 0);
+                    for field in &layout.fields {
+                        let off = field.offset as i32;
+                        let flags = MemFlags::new();
+                        let (tag, payload) = match field.kind {
+                            lagom_lir::LirFieldKind::Unsigned(bits) => {
+                                let v = match bits {
+                                    8 => {
+                                        let r = fb.ins().load(I8, flags, value, off);
+                                        fb.ins().uextend(I64, r)
+                                    }
+                                    16 => {
+                                        let r = fb.ins().load(I16, flags, value, off);
+                                        fb.ins().uextend(I64, r)
+                                    }
+                                    32 => {
+                                        let r = fb.ins().load(I32, flags, value, off);
+                                        fb.ins().uextend(I64, r)
+                                    }
+                                    _ => fb.ins().load(I64, flags, value, off),
+                                };
+                                (fb.ins().iconst(I64, 0), v)
+                            }
+                            lagom_lir::LirFieldKind::Signed(bits) => {
+                                let v = match bits {
+                                    8 => {
+                                        let r = fb.ins().load(I8, flags, value, off);
+                                        fb.ins().sextend(I64, r)
+                                    }
+                                    16 => {
+                                        let r = fb.ins().load(I16, flags, value, off);
+                                        fb.ins().sextend(I64, r)
+                                    }
+                                    32 => {
+                                        let r = fb.ins().load(I32, flags, value, off);
+                                        fb.ins().sextend(I64, r)
+                                    }
+                                    _ => fb.ins().load(I64, flags, value, off),
+                                };
+                                (fb.ins().iconst(I64, 0), v)
+                            }
+                            lagom_lir::LirFieldKind::Decimal(32) => {
+                                let r = fb.ins().load(I32, flags, value, off);
+                                let f = fb.ins().bitcast(F32, MemFlags::new(), r);
+                                let d = fb.ins().fpromote(F64, f);
+                                let bits = fb.ins().bitcast(I64, MemFlags::new(), d);
+                                (fb.ins().iconst(I64, 1), bits)
+                            }
+                            lagom_lir::LirFieldKind::Decimal(_) => {
+                                let bits = fb.ins().load(I64, flags, value, off);
+                                (fb.ins().iconst(I64, 1), bits)
+                            }
+                        };
+                        self.rt_call(
+                            &mut fb,
+                            self.rt.struct_push,
+                            &[s_pay, zero, zero, tag, payload],
+                        );
+                    }
+                    args.push(s_tag);
+                    args.push(s_pay);
+                }
             }
         }
 
@@ -650,7 +728,7 @@ impl<'a> Backend<'a> {
         let fref = self.module.declare_func_in_func(callee, fb.func);
         fb.ins().call(fref, &args);
 
-        // Sema refuses `can fail` on exports, so a failed flag here is a compiler bug; trap rather than return a value that never existed.
+        // sema refuses can fail on exports; a failed flag here is a compiler bug
         let failed = fb.ins().stack_load(I64, out_slot, 16);
         fb.ins().trapnz(failed, TrapCode::unwrap_user(3));
 
@@ -673,6 +751,49 @@ impl<'a> Backend<'a> {
                 let ptr = fb.inst_results(call)[0];
                 fb.ins().return_(&[ptr]);
             }
+            ExportAbi::Struct(idx) => {
+                // Copy the returned Lagom structure into the C-layout out pointer.
+                let layout = self.lir.export_structs[idx].clone();
+                let dst = ret_struct_ptr.expect("struct return has an out pointer");
+                let s_tag = fb.ins().stack_load(I64, out_slot, 0);
+                let s_pay = fb.ins().stack_load(I64, out_slot, 8);
+                let zero_line = fb.ins().iconst(I64, 0);
+                for field in &layout.fields {
+                    let name_blob = self.declare_ro(field.name.as_bytes());
+                    let nptr = self.data_ptr(&mut fb, name_blob);
+                    let nlen = fb.ins().iconst(I64, field.name.len() as i64);
+                    self.rt_call(
+                        &mut fb,
+                        self.rt.field_get,
+                        &[scratch, s_tag, s_pay, nptr, nlen, zero_line],
+                    );
+                    let fpay = fb.ins().stack_load(I64, scratch_slot, 8);
+                    let off = field.offset as i32;
+                    let flags = MemFlags::new();
+                    match field.kind {
+                        lagom_lir::LirFieldKind::Unsigned(bits) | lagom_lir::LirFieldKind::Signed(bits) => {
+                            let v = match bits {
+                                8 => fb.ins().ireduce(I8, fpay),
+                                16 => fb.ins().ireduce(I16, fpay),
+                                32 => fb.ins().ireduce(I32, fpay),
+                                _ => fpay,
+                            };
+                            fb.ins().store(flags, v, dst, off);
+                        }
+                        lagom_lir::LirFieldKind::Decimal(32) => {
+                            let d = fb.ins().bitcast(F64, MemFlags::new(), fpay);
+                            let f = fb.ins().fdemote(F32, d);
+                            let bits = fb.ins().bitcast(I32, MemFlags::new(), f);
+                            fb.ins().store(flags, bits, dst, off);
+                        }
+                        lagom_lir::LirFieldKind::Decimal(_) => {
+                            let d = fb.ins().bitcast(F64, MemFlags::new(), fpay);
+                            fb.ins().store(flags, d, dst, off);
+                        }
+                    }
+                }
+                fb.ins().return_(&[]);
+            }
         }
 
         fb.seal_all_blocks();
@@ -692,9 +813,7 @@ impl<'a> Backend<'a> {
             .map_err(|e| e.to_string())
     }
 
-    /// 17.3: the one-time registration body shared by `lagom_main` and every exported wrapper.
-    /// It hands the build mode and source to the runtime, registers structures, closures, finalizers, and interface tables, and is run exactly once per process through `rt_init_once`.
-    /// Keeping it here (rather than inline in `lagom_main`) so a C host that never calls `lagom_main` still sees the same runtime as a Lagom executable.
+    /// 17.3: one-time registration body shared by lagom_main and export wrappers; runs once via rt_init_once.
     fn define_library_init(&mut self) -> Result<FuncId, String> {
         let source_len = self.source_len;
         let sig = Signature::new(self.call_conv);
@@ -711,11 +830,9 @@ impl<'a> Backend<'a> {
         let block = fb.create_block();
         fb.switch_to_block(block);
 
-        // Observability mode (§26.5): a build-mode fact, set before anything runs.
         let dev = fb.ins().iconst(I64, if self.dev { 1 } else { 0 });
         self.rt_call(&mut fb, self.rt.set_dev, &[dev]);
 
-        // Structure registration (field access resolves against this table).
         for (name, name_len, fields, fields_len) in self.struct_blobs.clone() {
             let np = self.data_ptr(&mut fb, name);
             let nl = fb.ins().iconst(I64, name_len);
@@ -724,8 +841,7 @@ impl<'a> Backend<'a> {
             self.rt_call(&mut fb, self.rt.register_struct, &[np, nl, fp, fl]);
         }
 
-        // Closure registration (11.1): every synthetic lambda's address is registered by name so `rt_call_closure` calls through it.
-        // The compiled lambda has the uniform one-list ABI `(out, tag, payload)` and writes the return triple through `out`.
+        // 11.1: register synthetic lambdas by name for rt_call_closure
         for f in &self.lir.functions {
             if !f.name.starts_with("%lambda") {
                 continue;
@@ -741,8 +857,7 @@ impl<'a> Backend<'a> {
             self.rt_call(&mut fb, self.rt.register_lambda, &[addr, nptr, nlen]);
         }
 
-        // 10.4 finalizers: every class with a `before last reference disappears` clause registers its deinit function by address and class name; the runtime calls it when an object of that class is dropped from its last reference.
-        // Same mechanics as lambda registration (uniform user ABI; the runtime supplies the receiver).
+        // 10.4: register deinit functions by class name
         for (class_name, fn_name) in self.lir.deinits.clone() {
             let Some(&id) = self.fn_ids.get(&fn_name) else {
                 continue;
@@ -755,13 +870,12 @@ impl<'a> Backend<'a> {
             self.rt_call(&mut fb, self.rt.register_deinit, &[addr, cptr, clen]);
         }
 
-        // 12.3/10.6 vtables: one row per (interface, class, method-callee) plus the callee's own address+arity, so `rt_call_iface` resolves the receiver's runtime class to the implementing function, the native counterpart of the interpreter's `iface_dispatch` map.
+        // 12.3/10.6: register (interface, class, method) rows and callee addresses
         for (iface, rows) in self.lir.iface_dispatch.clone() {
             for (class, fn_name) in rows {
                 let ip = self.declare_ro(iface.as_bytes());
                 let cp = self.declare_ro(class.as_bytes());
-                // The row's method is the requirement name: the callee is `method <class> <method>`, the trailing words after the class.
-                // Both are registered: the method matches the dispatch request, the callee names the implementing function.
+                // row method is the requirement name; callee is the implementing function
                 let m = fn_name
                     .strip_prefix(&format!("method {class} "))
                     .map(|m| m.to_string())
@@ -783,7 +897,6 @@ impl<'a> Backend<'a> {
                 );
             }
         }
-        // Callee addresses: every function a vtable row points at registers its address and user-param arity (the direct user ABI is transmuted per arity at dispatch).
         for (_, rows) in self.lir.iface_dispatch.clone() {
             for fn_name in rows.into_iter().map(|(_, f)| f).collect::<std::collections::BTreeSet<_>>() {
                 let Some(&id) = self.fn_ids.get(&fn_name) else {
@@ -812,7 +925,6 @@ impl<'a> Backend<'a> {
             }
         }
 
-        // Dev: hand the source to the failure-report renderer.
         if let Some(src) = self.source_blob {
             let ptr = self.data_ptr(&mut fb, src);
             let len = fb.ins().iconst(I64, source_len as i64);
@@ -831,8 +943,7 @@ impl<'a> Backend<'a> {
         Ok(init_id)
     }
 
-    /// The program entry the runtime shim calls: one-time init, then the user script.
-    /// A library (no script body) still initializes and exits 0.
+    /// Program entry called by the runtime shim: init once, then the script; a library inits and exits 0.
     fn define_lagom_main(&mut self, init: FuncId) -> Result<(), String> {
         let entry = self.lir.entry.clone();
         let entry_fn = self.fn_ids.get(&entry).copied();
@@ -851,13 +962,12 @@ impl<'a> Backend<'a> {
         let block = fb.create_block();
         fb.switch_to_block(block);
 
-        // Same owner as the export wrappers; a program with a script and an export initializes once, whichever entry point runs first.
+        // same init owner as the export wrappers, whichever entry runs first
         let init_ref = self.module.declare_func_in_func(init, fb.func);
         let init_addr = fb.ins().func_addr(I64, init_ref);
         self.rt_call(&mut fb, self.rt.init_once, &[init_addr]);
 
-        // Call the entry with no arguments (absent in a library); the return is the failed flag read from the out area (16 bytes in: the triple's third slot).
-        // With no entry there is no call and no slot: the runtime init above is the whole program, so report success; loading the flag anyway would read uninitialized memory.
+        // call the script body if present; no body means success (the out slot would be uninitialized)
         let failed = if let Some(entry_fn) = entry_fn {
             let slot = fb
                 .create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 24, 3));
@@ -887,11 +997,9 @@ impl<'a> Backend<'a> {
             })
     }
 
-    // Emission
+    // emission
 
-    /// A frame slot's (tag, payload) operand pair.
-    ///
-    /// `pad` is the current LIR block's failure edge (`pad_on_fail`): text immediates materialize through the runtime and can therefore fail route (nothing can fail in practice, but the protocol is uniform).
+    /// Lower a slot's (tag, payload) pair; pad is the block's failure edge.
     fn operand(
         &mut self,
         fb: &mut FunctionBuilder,
@@ -921,7 +1029,7 @@ impl<'a> Backend<'a> {
                 (t, p)
             }
             LirOperand::Str(id) => {
-                // A text immediate: the runtime boxes a pointer into the string pool (payloads must be heap boxes).
+                // text immediate: runtime boxes a pointer from the string pool
                 let (ptr, len) = self.declare_ro_i(fb, *id);
                 let out = fb.ins().stack_addr(I64, st.out_slot, 0);
                 let status = {
@@ -950,7 +1058,7 @@ impl<'a> Backend<'a> {
         fb.def_var(p, pair.1);
     }
 
-    /// The failure-status protocol: `status == 1` routes to the current block's pad, or (outside any attempt) crashes with the failure's message (G-19's honesty rule).
+    /// Failure protocol: status == 1 routes to the pad, or crashes with the message (G-19).
     fn route_failure(
         &mut self,
         fb: &mut FunctionBuilder,
@@ -962,7 +1070,7 @@ impl<'a> Backend<'a> {
         self.route_failure_mode(fb, st, pad, status, line, false);
     }
 
-    /// `propagate_when_no_pad`: a failure of this instruction with no enclosing attempt propagates to the caller (the interpreter's rule for `convert`, 13.1) instead of crashing (G-19's index rule).
+    /// True: no-pad failures propagate to the caller (convert); false: crash (G-19).
     fn route_failure_mode(
         &mut self,
         fb: &mut FunctionBuilder,
@@ -984,8 +1092,7 @@ impl<'a> Backend<'a> {
                 fb.ins().jump(st.blocks[pad.0], &[]);
             }
             None if propagate_when_no_pad => {
-                // Propagate to the caller: failed = 1, the message rides the fail slot (13.1; the interpreter's `Exit::Fail`).
-                // The failure was recorded while this frame was active; unwind before returning so the caller's next failure sees the caller's chain.
+                // propagate to caller: failed = 1; message stays in the fail slot
                 let zero = fb.ins().iconst(I64, 0);
                 let out = fb.use_var(st.out_ptr);
                 fb.ins().store(MemFlags::new(), zero, out, 0);
@@ -997,7 +1104,6 @@ impl<'a> Backend<'a> {
                 fb.ins().return_(&[]);
             }
             None => {
-                // An instruction failure with no enclosing attempt is a crash whose message is the stored failure (G-19).
                 let ln = fb
                     .ins()
                     .iconst(I64, line.unwrap_or(0).max(0));
@@ -1020,7 +1126,6 @@ impl<'a> Backend<'a> {
         self.call_out_status_mode(fb, st, pad, id, rest, line, false)
     }
 
-    /// [`call_out_status`] with an explicit no-pad policy (see [`Backend::route_failure_mode`]).
     #[allow(clippy::too_many_arguments)]
     fn call_out_status_mode(
         &mut self,
@@ -1041,12 +1146,10 @@ impl<'a> Backend<'a> {
         self.load_out(fb, st)
     }
 
-    /// A landing pad: consume the stored failure into the message slot.
     fn take_fail_into(&mut self, fb: &mut FunctionBuilder, st: &FnState, slot: SlotId) {
         let out = fb.ins().stack_addr(I64, st.out_slot, 0);
         let results = self.rt_call(fb, self.rt.take_fail, &[out]);
         let status = results[0];
-        // `rt_take_fail` cannot fail (a pad with no failure is a compiler bug that panics inside the runtime).
         let zero = fb.ins().iconst(I64, 0);
         let failed = fb.ins().icmp(IntCC::NotEqual, status, zero);
         fb.ins().trapnz(failed, TrapCode::unwrap_user(2));
@@ -1103,7 +1206,6 @@ impl<'a> Backend<'a> {
                 self.store_pair(fb, st, *dest, (t, p));
             }
             LirInstr::Call { dest, callee, args, .. } => {
-                // Flatten the (tag, payload) pairs.
                 let mut call_args = Vec::with_capacity(args.len() * 2);
                 for a in args {
                     let (t, p) = self.operand(fb, st, pad, a);
@@ -1121,7 +1223,7 @@ impl<'a> Backend<'a> {
                 let p = fb.ins().stack_load(I64, st.out_slot, 8);
                 let failed = fb.ins().stack_load(I64, st.out_slot, 16);
 
-                // Propagation (13.1): with a pad, jump; without one, return the failed flag untouched (the message rides the fail slot).
+                // 13.1: with a pad jump; without one return the failed flag
                 let one = fb.ins().iconst(I64, 1);
                 let is_failed = fb.ins().icmp(IntCC::Equal, failed, one);
                 let on_fail = fb.create_block();
@@ -1134,7 +1236,6 @@ impl<'a> Backend<'a> {
                         fb.ins().jump(st.blocks[pad.0], &[]);
                     }
                     None => {
-                        // Propagate to the caller: failed = 1, no value.
                         let z = fb.ins().iconst(I64, 0);
                         let out = fb.use_var(st.out_ptr);
                         fb.ins().store(MemFlags::new(), z, out, 0);
@@ -1156,8 +1257,7 @@ impl<'a> Backend<'a> {
                 ret_string,
                 ..
             } => {
-                // 17.2: a direct C call.
-                // The declared library is linked by the driver; here the symbol is just an external function whose Cranelift signature is the C signature (i64/f64).
+                // 17.2: direct C call; driver links the declared library
                 let mut sig = self.module.make_signature();
                 sig.call_conv = self.call_conv;
                 for dec in arg_decimals {
@@ -1174,7 +1274,6 @@ impl<'a> Backend<'a> {
                 for ((a, dec), is_string) in args.iter().zip(arg_decimals).zip(arg_strings) {
                     let (tag, payload) = self.operand(fb, st, pad, a);
                     if *is_string {
-                        // Make a NUL-terminated copy the C call may read; it is freed as soon as the call returns.
                         let fref = self
                             .module
                             .declare_func_in_func(self.rt.cstring_from_text, fb.func);
@@ -1185,9 +1284,7 @@ impl<'a> Backend<'a> {
                         continue;
                     }
                     call_args.push(if *dec {
-                        // The declared parameter is `C decimal`.
-                        // A Lagom decimal's payload is its f64 bits; a Lagom number must be converted numerically (sema allows the widening).
-                        // The runtime tag picks the right one.
+                        // C decimal param: number widens to decimal bits; tag picks the conversion
                         let is_decimal = fb.ins().icmp_imm(IntCC::Equal, tag, 1);
                         let bits = fb.ins().bitcast(F64, MemFlags::new(), payload);
                         let widened = fb.ins().fcvt_from_sint(F64, payload);
@@ -1218,7 +1315,7 @@ impl<'a> Backend<'a> {
                     };
                     self.store_pair(fb, st, *dest, (tag, payload));
                 }
-                // Free the argument copies only after the result is copied: a C function may legally return a pointer into its input.
+                // free arg copies after copying the result: C may return a pointer into its input
                 for ptr in string_ptrs {
                     let fref = self
                         .module
@@ -1227,8 +1324,7 @@ impl<'a> Backend<'a> {
                 }
             }
             LirInstr::CallIface { dest, iface, method, args, line } => {
-                // 12.3/10.6 vtable dispatch: pack the (tag, payload) pairs into a stack array (arg 0 is the receiver) and let the runtime resolve the receiver's class to the implementing function.
-                // Failure rides the out triple exactly like a user call.
+                // 12.3/10.6: pass (tag, payload) pairs on the stack; runtime resolves the receiver's class
                 let mut packed = Vec::with_capacity(args.len() * 2);
                 for a in args {
                     let (t, p) = self.operand(fb, st, pad, a);
@@ -1285,7 +1381,6 @@ impl<'a> Backend<'a> {
                 self.store_pair(fb, st, *dest, (t, p));
             }
             LirInstr::ObjectNew { dest, name, fields, line } => {
-                // Same call shape as struct construction; the runtime builds the shared, mutable object instead of a struct value.
                 let (nptr, nlen) = self.declare_ro_i(fb, *name);
                 let (t, p) = self.call_out_status(fb, st, pad, self.rt.object_new, &[nptr, nlen], Some(*line));
                 for (fname, value) in fields {
@@ -1339,7 +1434,7 @@ impl<'a> Backend<'a> {
                     results[0]
                 };
                 self.route_failure(fb, st, pad, status, Some(*line));
-                // The base box is rebuilt in place through its payload pointer; the (tag, payload) pair is unchanged.
+                // field set rebuilds the box in place; tag/payload pair unchanged
             }
             LirInstr::ListNew { dest, elements, line } => {
                 let (t, p) = self.call_out_status(fb, st, pad, self.rt.list_new, &[], Some(*line));
@@ -1383,7 +1478,6 @@ impl<'a> Backend<'a> {
             LirInstr::Convert { dest, conv, value, line } => {
                 let (vt, vp) = self.operand(fb, st, pad, value);
                 let conv_v = fb.ins().iconst(I64, *conv);
-                // A failed conversion propagates like a can-fail call (13.1); outside any attempt the caller crashes with the failure.
                 let (t, p) = self.call_out_status_mode(
                     fb,
                     st,
@@ -1430,6 +1524,21 @@ impl<'a> Backend<'a> {
                 let line_v = fb.ins().iconst(I64, *line);
                 let (t, p) =
                     self.call_out_status(fb, st, pad, self.rt.textop, &[op_v, vt, vp, line_v], Some(*line));
+                self.store_pair(fb, st, *dest, (t, p));
+            }
+            LirInstr::TextReplace { dest, text, old, new, line } => {
+                let (tt, tp) = self.operand(fb, st, pad, text);
+                let (ot, op) = self.operand(fb, st, pad, old);
+                let (nt, np) = self.operand(fb, st, pad, new);
+                let line_v = fb.ins().iconst(I64, *line);
+                let (t, p) = self.call_out_status(
+                    fb,
+                    st,
+                    pad,
+                    self.rt.text_replace,
+                    &[tt, tp, ot, op, nt, np, line_v],
+                    Some(*line),
+                );
                 self.store_pair(fb, st, *dest, (t, p));
             }
             LirInstr::MathOp { dest, op, value, line } => {
@@ -1483,7 +1592,6 @@ impl<'a> Backend<'a> {
             LirInstr::CallClosure { dest, f, args, line } => {
                 let (ft, fp) = self.operand(fb, st, pad, f);
                 let line_v = fb.ins().iconst(I64, *line);
-                // Build the argument array on the stack: 2*argc i64s.
                 let argc = args.len();
                 let arg_slot = fb.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
@@ -1508,7 +1616,6 @@ impl<'a> Backend<'a> {
                 );
                 self.store_pair(fb, st, *dest, (t, p));
             }
-            // 14.2/14.3: tasks and channels: the runtime owns the queue(s); the generated code only marshals value boxes.
             LirInstr::SpawnTask { f, keep_going, .. } => {
                 let (ft, fp) = self.operand(fb, st, pad, f);
                 let kg = fb.ins().iconst(I64, *keep_going as i64);
@@ -1525,7 +1632,6 @@ impl<'a> Backend<'a> {
                     Some(*line),
                     true,
                 );
-                // DrainTasks produces no value; `dest` is unused on this arm.
             }
             LirInstr::SendChannel { value, channel, line } => {
                 let (ct, cp) = self.operand(fb, st, pad, channel);
@@ -1550,6 +1656,100 @@ impl<'a> Backend<'a> {
             LirInstr::NewChannel { dest, .. } => {
                 let out = fb.ins().stack_addr(I64, st.out_slot, 0);
                 self.rt_call(fb, self.rt.new_channel, &[out]);
+                let t = fb.ins().stack_load(I64, st.out_slot, 0);
+                let p = fb.ins().stack_load(I64, st.out_slot, 8);
+                self.store_pair(fb, st, *dest, (t, p));
+            }
+            LirInstr::Alloc { dest, size, line } => {
+                let out = fb.ins().stack_addr(I64, st.out_slot, 0);
+                let (st_, sp) = self.operand(fb, st, pad, size);
+                let line_v = fb.ins().iconst(I64, *line);
+                let fid = self.rt.alloc;
+                self.rt_call(fb, fid, &[out, st_, sp, line_v]);
+                let t = fb.ins().stack_load(I64, st.out_slot, 0);
+                let p = fb.ins().stack_load(I64, st.out_slot, 8);
+                self.store_pair(fb, st, *dest, (t, p));
+            }
+            LirInstr::Dealloc { ptr, line } => {
+                let (pt, pp) = self.operand(fb, st, pad, ptr);
+                let line_v = fb.ins().iconst(I64, *line);
+                let fid = self.rt.dealloc;
+                self.rt_call(fb, fid, &[pt, pp, line_v]);
+            }
+            LirInstr::StoreRaw { ptr, value, byte, line } => {
+                let (pt, pp) = self.operand(fb, st, pad, ptr);
+                let (vt, vp) = self.operand(fb, st, pad, value);
+                let byte_v = fb.ins().iconst(I64, *byte as i64);
+                let line_v = fb.ins().iconst(I64, *line);
+                let fid = self.rt.store_raw;
+                self.rt_call(fb, fid, &[pt, pp, vt, vp, byte_v, line_v]);
+            }
+            LirInstr::LoadByte { dest, ptr, line } => {
+                let out = fb.ins().stack_addr(I64, st.out_slot, 0);
+                let (pt, pp) = self.operand(fb, st, pad, ptr);
+                let line_v = fb.ins().iconst(I64, *line);
+                let fid = self.rt.load_byte;
+                self.rt_call(fb, fid, &[out, pt, pp, line_v]);
+                let t = fb.ins().stack_load(I64, st.out_slot, 0);
+                let p = fb.ins().stack_load(I64, st.out_slot, 8);
+                self.store_pair(fb, st, *dest, (t, p));
+            }
+            LirInstr::ArenaEnter { line } => {
+                let line_v = fb.ins().iconst(I64, *line);
+                let fid = self.rt.arena_enter;
+                self.rt_call(fb, fid, &[line_v]);
+            }
+            LirInstr::ArenaExit { line } => {
+                let line_v = fb.ins().iconst(I64, *line);
+                let fid = self.rt.arena_exit;
+                self.rt_call(fb, fid, &[line_v]);
+            }
+            LirInstr::ArenaFreeAll { line } => {
+                let line_v = fb.ins().iconst(I64, *line);
+                let fid = self.rt.arena_free_all;
+                self.rt_call(fb, fid, &[line_v]);
+            }
+            LirInstr::AtomicNew { dest, boolean, .. } => {
+                let out = fb.ins().stack_addr(I64, st.out_slot, 0);
+                let b_v = fb.ins().iconst(I64, *boolean as i64);
+                let fid = self.rt.atomic_new;
+                self.rt_call(fb, fid, &[out, b_v]);
+                let t = fb.ins().stack_load(I64, st.out_slot, 0);
+                let p = fb.ins().stack_load(I64, st.out_slot, 8);
+                self.store_pair(fb, st, *dest, (t, p));
+            }
+            LirInstr::AtomicLoad { dest, target, line } => {
+                let out = fb.ins().stack_addr(I64, st.out_slot, 0);
+                let (tt, tp) = self.operand(fb, st, pad, target);
+                let line_v = fb.ins().iconst(I64, *line);
+                let fid = self.rt.atomic_load;
+                self.rt_call(fb, fid, &[out, tt, tp, line_v]);
+                let t = fb.ins().stack_load(I64, st.out_slot, 0);
+                let p = fb.ins().stack_load(I64, st.out_slot, 8);
+                self.store_pair(fb, st, *dest, (t, p));
+            }
+            LirInstr::AtomicStore { target, value, line } => {
+                let (tt, tp) = self.operand(fb, st, pad, target);
+                let (vt, vp) = self.operand(fb, st, pad, value);
+                let line_v = fb.ins().iconst(I64, *line);
+                let fid = self.rt.atomic_store;
+                self.rt_call(fb, fid, &[tt, tp, vt, vp, line_v]);
+            }
+            LirInstr::AtomicUpdate { target, delta, line } => {
+                let (tt, tp) = self.operand(fb, st, pad, target);
+                let (dt, dp) = self.operand(fb, st, pad, delta);
+                let line_v = fb.ins().iconst(I64, *line);
+                let fid = self.rt.atomic_update;
+                self.rt_call(fb, fid, &[tt, tp, dt, dp, line_v]);
+            }
+            LirInstr::AtomicCompareExchange { dest, target, expected, replacement, line } => {
+                let out = fb.ins().stack_addr(I64, st.out_slot, 0);
+                let (tt, tp) = self.operand(fb, st, pad, target);
+                let (et, ep) = self.operand(fb, st, pad, expected);
+                let (rt_, rp) = self.operand(fb, st, pad, replacement);
+                let line_v = fb.ins().iconst(I64, *line);
+                let fid = self.rt.atomic_compare_exchange;
+                self.rt_call(fb, fid, &[out, tt, tp, et, ep, rt_, rp, line_v]);
                 let t = fb.ins().stack_load(I64, st.out_slot, 0);
                 let p = fb.ins().stack_load(I64, st.out_slot, 8);
                 self.store_pair(fb, st, *dest, (t, p));
@@ -1610,7 +1810,6 @@ impl<'a> Backend<'a> {
             LirInstr::JsonParse { dest, text, line } => {
                 let (tt, tp) = self.operand(fb, st, pad, text);
                 let line_v = fb.ins().iconst(I64, *line);
-                // A failed parse propagates like a can-fail call (13.1).
                 let (t, p) = self.call_out_status_mode(
                     fb,
                     st,
@@ -1626,6 +1825,75 @@ impl<'a> Backend<'a> {
                 let (vt, vp) = self.operand(fb, st, pad, value);
                 let (t, p) =
                     self.call_out_status(fb, st, pad, self.rt.json_format, &[vt, vp], Some(*line));
+                self.store_pair(fb, st, *dest, (t, p));
+            }
+            LirInstr::CsvParse { dest, text, line } => {
+                let (tt, tp) = self.operand(fb, st, pad, text);
+                let line_v = fb.ins().iconst(I64, *line);
+                let (t, p) = self.call_out_status_mode(
+                    fb,
+                    st,
+                    pad,
+                    self.rt.csv_parse,
+                    &[tt, tp, line_v],
+                    Some(*line),
+                    true,
+                );
+                self.store_pair(fb, st, *dest, (t, p));
+            }
+            LirInstr::CsvFormat { dest, rows, line } => {
+                let (rt_, rp) = self.operand(fb, st, pad, rows);
+                let (t, p) = self.call_out_status(
+                    fb,
+                    st,
+                    pad,
+                    self.rt.csv_format,
+                    &[rt_, rp],
+                    Some(*line),
+                );
+                self.store_pair(fb, st, *dest, (t, p));
+            }
+            LirInstr::EnvGet { dest, name, line } => {
+                let (nt, np) = self.operand(fb, st, pad, name);
+                let line_v = fb.ins().iconst(I64, *line);
+                let (t, p) = self.call_out_status(
+                    fb,
+                    st,
+                    pad,
+                    self.rt.env_get,
+                    &[nt, np, line_v],
+                    Some(*line),
+                );
+                self.store_pair(fb, st, *dest, (t, p));
+            }
+            LirInstr::EnvAll { dest, line } => {
+                let (t, p) =
+                    self.call_out_status(fb, st, pad, self.rt.env_all, &[], Some(*line));
+                self.store_pair(fb, st, *dest, (t, p));
+            }
+            LirInstr::TimeNow { dest, monotonic, .. } => {
+                let mono_v = fb.ins().iconst(I64, *monotonic as i64);
+                let (t, p) = self.call_out_status(
+                    fb,
+                    st,
+                    pad,
+                    self.rt.time_now,
+                    &[mono_v],
+                    None,
+                );
+                self.store_pair(fb, st, *dest, (t, p));
+            }
+            LirInstr::FormatUtc { dest, millis, line } => {
+                let (mt, mp) = self.operand(fb, st, pad, millis);
+                let line_v = fb.ins().iconst(I64, *line);
+                let (t, p) = self.call_out_status(
+                    fb,
+                    st,
+                    pad,
+                    self.rt.format_utc,
+                    &[mt, mp, line_v],
+                    Some(*line),
+                );
                 self.store_pair(fb, st, *dest, (t, p));
             }
             LirInstr::FileOp { dest, op, a, b, line } => {
@@ -1658,7 +1926,7 @@ impl<'a> Backend<'a> {
                 self.store_pair(fb, st, *dest, (t, p));
             }
             LirInstr::NetOp { dest, op, a, b, line } => {
-                // Same shape as the file op: one status-returning runtime call tagged by `op` (0 listen … 6 close); the failure value is the message text (S-10).
+                // net op: status-returning call, op 0 listen .. 6 close
                 let (at, ap) = self.operand(fb, st, pad, a);
                 let op_v = fb.ins().iconst(I64, *op);
                 let (bt, bp, has_v): (Value, Value, Value) = match b {
@@ -1685,7 +1953,6 @@ impl<'a> Backend<'a> {
                 self.store_pair(fb, st, *dest, (t, p));
             }
             LirInstr::LomEntry { function, args } => {
-                // Dev-only probe (§26.5): the argument snapshots ride the entry event into the ring.
                 let (fptr, flen) = self.declare_ro_i(fb, *function);
                 self.rt_call(fb, self.rt.lom_entry, &[fptr, flen]);
                 for (name, value) in args {
@@ -1707,7 +1974,7 @@ impl<'a> Backend<'a> {
                 self.rt_call(fb, self.rt.lom_bind, &[nptr, nlen, vt, vp, site_v]);
             }
             LirInstr::LomFail { .. } => {
-                // Dropped: `rt_set_fail` records exactly one failure event per failure in dev builds (see the module docs).
+                // dropped: rt_set_fail already records the failure event
             }
         }
     }
@@ -1732,7 +1999,7 @@ impl<'a> Backend<'a> {
                 let (t, p) = self.operand(fb, st, None, value);
                 let out = fb.use_var(st.out_ptr);
                 let zero = fb.ins().iconst(I64, 0);
-                // A script/test body's triple is (nothing, nothing, 0); a real return writes the value (lagom_main reads only the failed flag, the interpreter's script parity).
+                // script/test body triple is (nothing, nothing, 0)
                 fb.ins().store(MemFlags::new(), t, out, 0);
                 fb.ins().store(MemFlags::new(), p, out, 8);
                 fb.ins().store(MemFlags::new(), zero, out, 16);
@@ -1741,8 +2008,6 @@ impl<'a> Backend<'a> {
             LirTerm::ReturnFailed { message, line } => {
                 let (mt, mp) = self.operand(fb, st, None, message);
                 self.rt_call(fb, self.rt.set_fail, &[mt, mp]);
-                // Propagate: failed = 1, the message stays in the fail slot.
-                // The failure event was recorded with this frame active; unwind after it, before the caller resumes.
                 let zero = fb.ins().iconst(I64, 0);
                 let one = fb.ins().iconst(I64, 1);
                 let out = fb.use_var(st.out_ptr);
@@ -1828,6 +2093,7 @@ mod unit_tests {
             iface_dispatch: vec![],
             entry: String::new(),
             exports: vec![],
+            export_structs: vec![],
         };
         let object = compile(&lir, "", false, true, None).expect("empty program object");
         assert!(!object.is_empty());

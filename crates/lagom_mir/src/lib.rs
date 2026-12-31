@@ -1,42 +1,29 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The Lagom MIR (semantic core), M0 subset.
-//!
-//! Spec anchor: 00 §22.2 (the semantic core), §22.4 (verifier; debug/release is checks, not semantics), §26.5 (the LOM instrumentation pass), doc 08 stage responsibilities.
-//!
-//! M0 scope per the implementation brief: control flow, calls, list/struct ops, error propagation, say/ask, without M1+ forms (no coroutine frames, closure environments, move/borrow markers, or ARC ops; §22.2 lists them, but M0's values need none).
-//!
-//! The frozen form is a CFG, not a statement tree: every function is a vector of `Block`s, each terminated by exactly one `Term`.
-//! Failure propagation is explicit (13.1): `Term::Fail` names the innermost attempt's landing pad; the pad's `catch_pads` entry says which local receives the error message.
-//! `await`/spawn are M1, so no suspended frames yet.
-//!
-//! LOM hooks (§26.5) are part of the stage contract.
-//! `instrument(&mut prog, cfg)` is the named pass doc 08 owns: dev builds get function-entry snapshots, binding provenance, and failure events; release builds are stripped and stay silent (the release-identity invariant, enforced and tested here).
+//! The Lagom MIR (semantic core), M0 subset. CFG of blocks; LOM probes via `instrument`.
+//! Spec anchor: 00 §22.2, §22.4, §26.5; doc 08.
 
 use lagom_diagnostics::Span;
-pub use lagom_sema::Type;
+pub use lagom_sema::{CFieldKind, Type};
 
-// Program structure
+// program structure
 
 #[derive(Debug, Clone)]
 pub struct MirProgram {
     pub items: Vec<MirItem>,
-    /// Structures in declaration order (layout input for backends).
+    // layout input for the backends
     pub structs: Vec<MirStruct>,
-    /// 10.4 finalizers: `(class name, deinit function name)`.
-    /// The backends register each so the runtime can run it at the last-reference drop.
+    // 10.4: (class, deinit function) for the last-reference drop
     pub deinits: Vec<(String, String)>,
-    /// 12.3: interface → `(class, method callee)` vtable entries, passed through to the backends for body-side dispatch on constrained params.
+    // 12.3: interface -> (class, callee) vtable entries
     pub iface_dispatch: Vec<(String, Vec<(String, String)>)>,
-    /// Kinds in declaration order (7.12): each kind's variants register their field lists with the backends' struct tables (a variant value is a struct value named by the variant).
+    // 7.12: variant field lists for the backends' struct tables
     pub kinds: Vec<MirKind>,
-    /// 17.2: the foreign functions.
-    /// A call whose callee names one of these is a C call at execution time (the interpreter resolves the symbol; the native backend refuses until its ABI lowering lands).
+    // 17.2: foreign functions; a callee named here is a C call
     pub foreign: Vec<MirForeign>,
 }
 
-/// One foreign function (17.2) as MIR carries it.
 #[derive(Debug, Clone)]
 pub struct MirForeign {
     pub name: String,
@@ -47,7 +34,7 @@ pub struct MirForeign {
 }
 
 impl MirForeign {
-    /// 17.2: whether a parameter is C's floating type (the native bridge's only argument-shape distinction is number vs decimal).
+    // 17.2: true = C decimal, false = C integer
     pub fn param_is_decimal(&self, i: usize) -> bool {
         matches!(self.params.get(i), Some(Type::CDecimal))
     }
@@ -64,15 +51,14 @@ impl MirForeign {
         matches!(self.ret, Type::CString)
     }
 
-    /// C strings need the interpreter's marshalling in this build; the native scalar bridge cannot pass or return them yet.
+    // C strings are interpreter-only for now
     pub fn has_string_surface(&self) -> bool {
         self.ret == Type::CString || self.params.iter().any(|t| *t == Type::CString)
     }
 }
 
 impl MirProgram {
-    /// The first foreign call in the program, if any.
-    /// The native backend's refusal names it so a `lagom build` failure is actionable.
+    // first foreign call; the native refusal names it
     pub fn first_foreign_call(&self) -> Option<String> {
         let foreign: std::collections::HashSet<&str> =
             self.foreign.iter().map(|f| f.name.as_str()).collect();
@@ -96,7 +82,7 @@ impl MirProgram {
         None
     }
 
-    /// The first call to a foreign function the native scalar bridge cannot marshal (any C string in its signature), if one exists.
+    // first foreign call with a C string, if any
     pub fn first_unsupported_foreign_call(&self) -> Option<String> {
         let unsupported: std::collections::HashSet<&str> = self
             .foreign
@@ -131,35 +117,31 @@ impl MirProgram {
 #[derive(Debug, Clone)]
 pub struct MirStruct {
     pub name: String,
-    /// (field, type) in declaration order.
     pub fields: Vec<(String, Type)>,
+    // 17.3/M4: only set for C structures
+    pub c_layout: Option<lagom_sema::CLayout>,
+    pub exported: bool,
     pub span: Span,
 }
 
-/// One kind (7.12): name + variants in declaration order.
 #[derive(Debug, Clone)]
 pub struct MirKind {
     pub name: String,
-    /// (variant name, fields (field, type)) in declaration order.
     pub variants: Vec<(String, Vec<(String, Type)>)>,
     pub span: Span,
 }
 
 #[derive(Debug, Clone)]
 pub enum MirItem {
-    /// A top-level statement batch.
-    /// The driver concatenates these into the program entry (the script model, §19.1).
+    // top-level statements, concatenated into main (19.1)
     Main(MirFunction),
     Function(MirFunction),
-    /// A test body, zero parameters (the test runner calls each).
     Test(MirFunction),
-    /// 16.2: an `at compile time` body.
-    /// The driver evaluates it during compilation; it never runs at program start, so the native backend and LIR skip it.
+    // 16.2: evaluated at compile time; skipped by LIR
     Comptime(MirFunction),
 }
 
-/// The capability set (§22.2: capabilities are explicit on functions).
-/// M0 has exactly one; `wait` arrives with M1's `can wait`.
+// M0 has only `fail`; `wait` comes later
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Capability {
     Fail,
@@ -170,17 +152,17 @@ pub struct MirFunction {
     pub name: String,
     pub name_span: Span,
     pub params: Vec<LocalId>,
-    /// `None` = the function returns no value (script/test bodies).
+    // None = returns nothing (script/test bodies)
     pub ret: Option<Type>,
     pub can_fail: bool,
-    /// 17.3: a C-ABI export; LIR turns these into wrappers with the C signature and `lagom build --library` emits the header and artifact.
+    // 17.3: C-ABI export (LIR emits the wrapper)
     pub exported: bool,
     pub capabilities: Vec<Capability>,
     pub locals: Vec<Local>,
     pub blocks: Vec<Block>,
-    /// Attempt landing pads: `(pad block, local receiving the message)`.
+    // attempt pads: (pad block, local holding the message)
     pub catch_pads: Vec<(BlockId, LocalId)>,
-    /// True for script bodies the driver concatenates into `main`.
+    // true for script bodies merged into main
     pub is_entry: bool,
     pub span: Span,
 }
@@ -204,17 +186,14 @@ pub struct LocalId(pub usize);
 
 #[derive(Debug, Clone)]
 pub struct Local {
-    /// Source name, or a `%temp` for compiler temporaries.
     pub name: String,
     pub ty: Type,
-    /// True for `make changing` bindings and loop machinery.
     pub mutable: bool,
-    /// Where the binding/temporary was created (LOM provenance).
+    // creation site for LOM provenance
     pub span: Span,
 }
 
 impl Local {
-    /// True when this local corresponds to a source binding (not `%temp`).
     pub fn is_source_binding(&self) -> bool {
         !self.name.starts_with('%')
     }
@@ -223,38 +202,30 @@ impl Local {
 #[derive(Debug, Clone)]
 pub struct Block {
     pub id: BlockId,
-    /// Human-readable role.
-    /// LOM names blocks in source words.
+    // role in source words for LOM
     pub label: String,
     pub instrs: Vec<Instr>,
     pub term: Term,
-    /// Where a failure raised by an instruction in this block (a failing `Call`/`Convert`) goes: the innermost attempt's landing pad.
-    /// `None` means the failure propagates out of the function (13.1).
-    /// Explicit `fail with` carries its own target in `Term::Fail`.
+    // pad for instruction failures; None = propagates out (13.1)
     pub pad_on_fail: Option<BlockId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlockId(pub usize);
 
-// Values and instructions
+// values and instructions
 
-/// An operand: an immediate or a local read.
-/// The type of `Local` lives in the function's local table (`MirFunction::local_ty`); immediates self-describe.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Operand {
     Int(i64),
     Float(f64),
     Text(String),
     Bool(bool),
-    /// The option sentinel (8.5).
     Nothing,
     Local(LocalId),
 }
 
 impl Operand {
-    /// The type of an immediate.
-    /// For `Local`, consult the local table; this returns `Type::Error` as a deliberate "not self-describing" marker.
     pub fn immediate_ty(&self) -> Type {
         match self {
             Operand::Int(_) => Type::Number,
@@ -274,129 +245,101 @@ impl Operand {
     }
 }
 
-/// The M0 value operations.
-/// §22.2's explicit memory ops are M0-reduced to named locals (`Copy`) plus structured reads/writes; lists and structs are runtime-managed values at M0 (ARC ops arrive with M1's reference types).
 #[derive(Debug, Clone)]
 pub enum Instr {
-    /// `dest = value`.
     Copy { dest: LocalId, value: Operand, span: Span },
-    /// `dest = op operand` (numeric negation / boolean not).
     Unary { dest: LocalId, op: UnOp, operand: Operand, span: Span },
-    /// `dest = left op right`.
     Binary { dest: LocalId, op: BinOp, left: Operand, right: Operand, span: Span },
-    /// `dest = callee(args)`: a user function call.
     Call { dest: LocalId, callee: String, callee_span: Span, args: Vec<Operand>, span: Span },
-    /// `say value` (S-9 formatting applies in the runtime's one printing place).
     Say { value: Operand, span: Span },
-    /// `dest = ask question` (reads one line of stdin as text).
     Ask { dest: LocalId, question: Operand, span: Span },
-    /// `dest = Name { field: v, … }`.
     StructNew { dest: LocalId, name: String, fields: Vec<(String, Operand)>, span: Span },
-    /// `dest = a new Name with field v …` (10.2).
-    /// An ARC'd reference object (9.3): identity-bearing, shared by every alias, fields mutable in place through `set`/`increase`.
+    // 10.2/9.3: shared, mutable reference object
     ObjectNew { dest: LocalId, name: String, fields: Vec<(String, Operand)>, span: Span },
-    /// `dest = base.field`.
     FieldGet { dest: LocalId, base: Operand, field: String, field_span: Span, span: Span },
-    /// `base.field = value`.
     FieldSet { base: Operand, field: String, value: Operand, span: Span },
-    /// `dest = base[index]`: list index read or map key lookup.
     IndexGet { dest: LocalId, base: Operand, index: Operand, span: Span },
-    /// `dest = base[index]` by insertion position: the map-iteration read.
-    /// Distinct from `IndexGet`, whose map form looks up the index as a key.
+    // map read by insertion position, not by key
     MapEntryAt { dest: LocalId, map: Operand, index: Operand, span: Span },
-    /// `base[index] = value`: list element store or map insert.
     IndexSet { base: Operand, index: Operand, value: Operand, span: Span },
-    /// `dest = [a, b, …]`.
     ListNew { dest: LocalId, elements: Vec<Operand>, span: Span },
-    /// `dest = { k: v, … }`.
     MapNew { dest: LocalId, entries: Vec<(Operand, Operand)>, span: Span },
-    /// `dest = (a, b)`.
     PairNew { dest: LocalId, first: Operand, second: Operand, span: Span },
-    /// `dest = "a" ++ b ++ …`: interpolation lowered here (7.7); the runtime formats each part with S-9's rules in one place.
+    // 7.7: interpolation parts; the runtime applies S-9 formatting
     Format { dest: LocalId, parts: Vec<FormatPart>, span: Span },
-    /// `dest = convert value`: the conversion builtins (`number from …` can fail; 13.1/D-39).
+    // conversion builtin; number from can fail (13.1/D-39)
     Convert { dest: LocalId, conv: Conv, value: Operand, span: Span },
-    /// `dest = json from text`: parse JSON text (can fail; §19.1).
     JsonParse { dest: LocalId, text: Operand, span: Span },
-    /// `dest = json text from value`: format a value as JSON (cannot fail).
     JsonFormat { dest: LocalId, value: Operand, span: Span },
-    /// File operations (§19.1, can fail per §13.1).
-    /// `op`: 0 read (`open file at p`), 1 write, 2 append, 3 delete, 4 exists (never fails), 5 size.
+    // M4 batteries: CSV, environment, clocks, UTC timestamps
+    CsvParse { dest: LocalId, text: Operand, span: Span },
+    CsvFormat { dest: LocalId, rows: Operand, span: Span },
+    EnvGet { dest: LocalId, name: Operand, span: Span },
+    EnvAll { dest: LocalId, span: Span },
+    TimeNow { dest: LocalId, monotonic: bool, span: Span },
+    FormatUtc { dest: LocalId, millis: Operand, span: Span },
+    // 19.1: 0 read, 1 write, 2 append, 3 delete, 4 exists, 5 size
     FileOp { dest: LocalId, op: FileOp, a: Operand, b: Option<Operand>, span: Span },
-    /// Network operations: same shape as `FileOp` (the `b` slot carries the second argument where an op needs two; see `NetOp`'s doc for the handle story).
-    /// Both backends share one registry per run.
+    // network ops; same two-slot shape as FileOp (see NetOp)
     NetOp { dest: LocalId, op: NetOp, a: Operand, b: Option<Operand>, span: Span },
-    /// `dest = random from lo to hi`.
     Random { dest: LocalId, lo: Operand, hi: Operand, span: Span },
-    /// `dest = first of list`: the option-producing head query (S-13).
     FirstOf { dest: LocalId, list: Operand, span: Span },
-    /// `dest = size of value`.
     SizeOf { dest: LocalId, value: Operand, span: Span },
-    /// `dest = join list`.
     Join { dest: LocalId, list: Operand, span: Span },
-    /// `dest = op value`: the text operations.
     TextOp { dest: LocalId, op: TextOp, value: Operand, span: Span },
-    /// `dest = op value`: the `math` module (G-9).
+    TextReplace { dest: LocalId, text: Operand, old: Operand, new: Operand, span: Span },
     MathOp { dest: LocalId, op: MathOp, value: Operand, span: Span },
-    /// `dest = text split by sep` (docs/07's student text set).
-    /// One op so both backends share the splitter.
     SplitText { dest: LocalId, text: Operand, sep: Operand, span: Span },
-    /// `dest = sorted list` (comparison on the runtime's ordering rules).
     SortList { dest: LocalId, list: Operand, span: Span },
-    /// `dest = the variant tag of value`: the kind scrutinee's variant name (7.12's tag read).
-    /// Nothing when the value is not a variant.
+    // 7.12: variant name, or nothing for non-variants
     VariantTag { dest: LocalId, value: Operand, span: Span },
-    /// `dest = pair.first | pair.second` (7.15 pair destructure).
-    /// `second` selects the right half.
     PairGet { dest: LocalId, pair: Operand, second: bool, span: Span },
-    /// `dest = a closure over function with captures [c, …]` (11.1).
-    /// The closure value is the function name plus its captured locals; calling one is `CallClosure`.
+    // 11.1: function name + captured locals
     MakeClosure { dest: LocalId, function: String, captures: Vec<Operand>, span: Span },
-    /// `dest = call f(args…)`: apply a closure value (11.1/11.2).
-    /// The closure's captures ride inside the closure value; `args` are the call-site arguments.
-    /// A failing closure routes like `Call`.
     CallClosure { dest: LocalId, f: Operand, args: Vec<Operand>, span: Span },
-    /// `start a task` (14.2): schedule the zero-param closure to run at the region's join point.
-    /// `keep_going` selects the supervision mode: this task's failure is consumed at the join instead of re-raised.
+    // 14.2: schedule a zero-param closure; keep_going swallows its failure
     SpawnTask { f: Operand, keep_going: bool, span: Span },
-    /// `wait for all tasks` (14.2) / the region's implicit join: run every task this function spawned so far, in spawn order, to completion; then re-raise the first non-`keep going` failure at this site.
+    // 14.2: run spawned tasks in order, then re-raise the first failure
     DrainTasks { span: Span },
-    /// `send value to channel` (14.3): queue a deep-copied value.
     SendChannel { value: Operand, channel: Operand, span: Span },
-    /// `dest = receive from channel` (14.3): dequeue; the empty-wait rule runs the join barrier first, then fails on still-empty.
+    // 14.3: join barrier first, then fail on empty
     ReceiveChannel { dest: LocalId, channel: Operand, span: Span },
-    /// `dest = a channel of T` (14.3): build the typed FIFO channel value.
     NewChannel { dest: LocalId, span: Span },
-    /// `dest = map list with f` / `keep list with f` / `combine list start f` (11.2).
-    /// The combinators are one MIR op each so both backends share the loop; `f` is a closure value.
+    Alloc { dest: LocalId, size: Operand, span: Span },
+    Dealloc { ptr: Operand, span: Span },
+    StoreRaw { ptr: Operand, value: Operand, width: RawWidth, span: Span },
+    LoadByte { dest: LocalId, ptr: Operand, span: Span },
+    // 9.8: enter/exit an arena; exit frees its allocations
+    ArenaEnter { span: Span },
+    ArenaExit { span: Span },
+    // 9.8: free the arena's allocations early
+    ArenaFreeAll { span: Span },
+    AtomicNew { dest: LocalId, boolean: bool, span: Span },
+    AtomicLoad { dest: LocalId, target: Operand, span: Span },
+    AtomicStore { target: Operand, value: Operand, span: Span },
+    AtomicUpdate { target: Operand, delta: Operand, span: Span },
+    AtomicCompareExchange { dest: LocalId, target: Operand, expected: Operand, replacement: Operand, span: Span },
+    // 11.2: map/keep/combine; f is a closure value
     MapList { dest: LocalId, list: Operand, f: Operand, span: Span },
     KeepList { dest: LocalId, list: Operand, f: Operand, span: Span },
     CombineList { dest: LocalId, list: Operand, start: Operand, f: Operand, span: Span },
-    /// `check that value`: a test assertion.
-    /// The runtime renders the comparison on failure (docs/13 G-4, doc 09's report format).
-    /// When the checked expression is a comparison, its operator and operands ride along so the failure can name both sides.
+    // 5.1: cmp carries both sides for the G-4 failure message
     Check {
         value: Operand,
         cmp: Option<(BinOp, Operand, Operand)>,
-        /// `try many random` bindings, rendered with a failing check so the report shows the counterexample; empty for an ordinary check.
+        // sampled bindings for try many random
         context: Vec<(String, Operand)>,
         span: Span,
     },
 
-    // LOM event probes (§26.5), emitted only by `instrument` in dev
-    /// Function entry with argument snapshots (provenance: the parameter's own binding site).
+    // LOM probes (26.5), emitted only by instrument in dev
     EventFunctionEntry { function: String, args: Vec<(String, Operand)> },
-    /// Function exit with the returned value's snapshot, immediately before a normal `Return` terminator.
-    /// Failures unwind without an exit event: the failing frame is still part of what the report shows.
     EventFunctionExit { function: String, value: Operand },
-    /// A binding record: where a value came from (26.5's value provenance).
     EventBind { name: String, value: Operand, site: Span },
-    /// A failure about to propagate (the ring's payoff record).
     EventFail { message: Operand },
 }
 
 impl Instr {
-    /// The source span that produced this instruction (the debugger's line granularity; LOM probes carry the binding site or the default span).
     pub fn span(&self) -> Span {
         match self {
             Instr::Copy { span, .. }
@@ -419,6 +362,12 @@ impl Instr {
             | Instr::Convert { span, .. }
             | Instr::JsonParse { span, .. }
             | Instr::JsonFormat { span, .. }
+            | Instr::CsvParse { span, .. }
+            | Instr::CsvFormat { span, .. }
+            | Instr::EnvGet { span, .. }
+            | Instr::EnvAll { span, .. }
+            | Instr::TimeNow { span, .. }
+            | Instr::FormatUtc { span, .. }
             | Instr::FileOp { span, .. }
             | Instr::NetOp { span, .. }
             | Instr::Random { span, .. }
@@ -426,6 +375,7 @@ impl Instr {
             | Instr::SizeOf { span, .. }
             | Instr::Join { span, .. }
             | Instr::TextOp { span, .. }
+            | Instr::TextReplace { span, .. }
             | Instr::MathOp { span, .. }
             | Instr::SplitText { span, .. }
             | Instr::SortList { span, .. }
@@ -438,6 +388,18 @@ impl Instr {
             | Instr::SendChannel { span, .. }
             | Instr::ReceiveChannel { span, .. }
             | Instr::NewChannel { span, .. }
+            | Instr::Alloc { span, .. }
+            | Instr::Dealloc { span, .. }
+            | Instr::StoreRaw { span, .. }
+            | Instr::LoadByte { span, .. }
+            | Instr::ArenaEnter { span }
+            | Instr::ArenaExit { span }
+            | Instr::ArenaFreeAll { span }
+            | Instr::AtomicNew { span, .. }
+            | Instr::AtomicLoad { span, .. }
+            | Instr::AtomicStore { span, .. }
+            | Instr::AtomicUpdate { span, .. }
+            | Instr::AtomicCompareExchange { span, .. }
             | Instr::MapList { span, .. }
             | Instr::KeepList { span, .. }
             | Instr::CombineList { span, .. }
@@ -450,14 +412,20 @@ impl Instr {
     }
 }
 
+/// 18.3: raw store width, from the pointer's element type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawWidth {
+    Byte,
+    Number,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnOp {
     Neg,
     Not,
 }
 
-/// The M0 operator set (7.3).
-/// `Div` promotes (D-10); `DivEvenly` floors.
+// Div promotes (D-10); DivEvenly floors
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
     Add,
@@ -474,12 +442,11 @@ pub enum BinOp {
     Less,
     AtLeast,
     AtMost,
-    /// Text containment (`contains`, docs/07's student text set).
     Contains,
-    /// G-27: `bigger of a and b`, the maximum of two numbers.
     Max,
-    /// G-27: `smaller of a and b`, the minimum of two numbers.
     Min,
+    StartsWith,
+    EndsWith,
 }
 
 #[derive(Debug, Clone)]
@@ -508,9 +475,7 @@ pub enum MathOp {
     Floor,
 }
 
-/// G-27: the §7.8 `bigger of a and b` / `smaller of a and b` max/min calls lower to a binary instruction (they compare two numbers).
 
-/// The file operations (§19.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileOp {
     Read,
@@ -521,54 +486,37 @@ pub enum FileOp {
     Size,
 }
 
-/// The network operations (M2's sockets/HTTP surface).
-/// Listeners and connections are number handles: the value type stays `number`, the backend lookup transforms the detection.
-/// Hosts are text and ports are numbers.
-/// Every op except `Port`/`Close` can fail (§13.1); the failure value is the message text (S-10).
+/// Network ops: number handles, text hosts, number ports. All but `Port`/`Close` can fail (13.1).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum NetOp {
-    /// `open listener at <port>`: bind TCP and store the listener.
     Listen,
-    /// `port of <listener>`: the port actually bound (port 0 → ephemeral).
+    /// Port actually bound (port 0 = ephemeral).
     Port,
-    /// `expect connection from <listener>`: accept one connection.
     Accept,
-    /// `open connection to <host> at <port>`: connect out (TCP).
     Connect,
-    /// `put <text> at <connection>`: write all the bytes; gives back the count.
     Put,
-    /// `take from <connection>`: read one chunk (blocking; ≤ 64 KiB), as text.
     Take,
-    /// `close <listener-or-connection>`: stop that endpoint.
     Close,
 }
 
-// Terminators: the CFG edges
+// terminators
 
 #[derive(Debug, Clone)]
 pub enum Term {
-    /// Unconditional jump.
     Goto(BlockId),
-    /// `if cond → then, else otherwise`.
     Branch { cond: Operand, then: BlockId, otherwise: BlockId },
-    /// `stop`: leave the enclosing loop.
     Break { target: BlockId },
-    /// `next`: continue the enclosing loop.
     Continue { target: BlockId },
-    /// `gives back value`.
     Return { value: Operand },
-    /// `fail with message`: jump to `catch` (the innermost attempt's landing pad), or out of the function when `catch` is `None` (13.1: the caller sees the failure; sema's E0302 check proves every path is caught or the function declares `can fail`).
+    // 13.1: jump to catch, or out of the function when None
     Fail { message: Operand, catch: Option<BlockId>, span: Span },
-    /// Builder-internal marker for a block not yet terminated.
-    /// The verifier rejects it in finished functions (§22.4).
     #[doc(hidden)]
     Unreachable,
 }
 
-// Construction: HIR → MIR (structural)
+// lowering: HIR -> MIR
 
-/// Lower a checked-and-desugared program to MIR.
-/// Structural only; run [`instrument`] afterwards to add the LOM probes a build mode needs.
+/// Structural lowering; run [`instrument`] afterwards for LOM probes.
 pub fn lower(program: lagom_hir::HirProgram) -> MirProgram {
     let mut structs: Vec<MirStruct> = Vec::new();
     let mut kinds: Vec<MirKind> = Vec::new();
@@ -586,10 +534,9 @@ pub fn lower(program: lagom_hir::HirProgram) -> MirProgram {
             ret: f.ret.clone(),
         })
         .collect();
-    // Lambda lowering is a two-phase affair inside `lower`: every lowering pass shares one `pending` queue so lambdas in lambdas also land.
+    // lambdas found during lowering go through one shared pending queue
     let mut pending: Vec<(lagom_hir::HirExprKind, Vec<(String, Type)>)> = Vec::new();
-    // First-class function names (11.1): every function used as a VALUE gets a synthetic forwarding closure so the uniform closure ABI applies.
-    // Two passes (bodies may reference functions declared later).
+    // 11.1: functions used as values get a forwarding closure
     for item in &program.items {
         if let lagom_hir::HirItem::Function(f) = item {
             pending.push((lagom_hir::HirExprKind::Lambda {
@@ -618,7 +565,7 @@ pub fn lower(program: lagom_hir::HirProgram) -> MirProgram {
             }, Vec::new()));
         }
     }
-    // Top-level statements merge into ONE script body (§19.1's script model; sema already checked them against one shared top-level scope).
+    // top-level statements merge into one script body (19.1)
     let mut script: Vec<lagom_hir::HirStmt> = Vec::new();
     let fn_names = program_function_names(&program);
     for item in program.items {
@@ -627,15 +574,17 @@ pub fn lower(program: lagom_hir::HirProgram) -> MirProgram {
             lagom_hir::HirItem::Structure(s) => structs.push(MirStruct {
                 name: s.name,
                 fields: s.fields.iter().map(|(n, t, _)| (n.clone(), t.clone())).collect(),
+                c_layout: s.c_layout,
+                exported: s.exported,
                 span: Span::default(),
             }),
             lagom_hir::HirItem::Kind(k) => {
-                // A variant value is a struct value named by the variant (§7.12's tagged-union reading): each variant registers its field list in the struct table, so construction/field ops share the struct machinery on both backends.
+                // 7.12: variant values are structs; register field lists in the struct table
                 let mut mvariants: Vec<(String, Vec<(String, Type)>)> = Vec::new();
                 for (vname, fields, vspan) in k.variants {
                     let fty: Vec<(String, Type)> =
                         fields.iter().map(|(n, t, _)| (n.clone(), t.clone())).collect();
-                    structs.push(MirStruct { name: vname.clone(), fields: fty.clone(), span: vspan });
+                    structs.push(MirStruct { name: vname.clone(), fields: fty.clone(), c_layout: None, exported: false, span: vspan });
                     mvariants.push((vname, fty));
                 }
                 kinds.push(MirKind { name: k.name, variants: mvariants, span: Span::default() });
@@ -666,12 +615,11 @@ pub fn lower(program: lagom_hir::HirProgram) -> MirProgram {
         items.push(MirItem::Main(main));
         pending.append(&mut lambdas);
     }
-    // Drain the lambda queue breadth-first: lowering one lambda may enqueue more (a lambda inside a lambda).
     let mut n = 0;
     while let Some((kind, site_caps)) = pending.first().cloned() {
         pending.remove(0);
         if let lagom_hir::HirExprKind::Lambda { params, ret, body, body_stmts, span, name } = kind {
-            // The HIR-assigned stable name wins (codegen's lambda table and the MakeClosure site must agree); auto-number the rest.
+            // use the assigned lambda name; auto-number the rest
             let name = name.unwrap_or_else(|| {
                 let assigned = format!("%lambda a{n}");
                 n += 1;
@@ -685,7 +633,7 @@ pub fn lower(program: lagom_hir::HirProgram) -> MirProgram {
     MirProgram { items, structs, kinds, deinits, iface_dispatch, foreign }
 }
 
-/// The build-mode configuration: a compile-time choice, not a runtime switch (§26.5: "observability is a build mode, not a runtime cost you opt out of").
+/// Build-mode config: dev records probes, release strips them (26.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LomConfig {
     pub dev: bool,
@@ -716,7 +664,7 @@ fn lower_function(
     (lx.finish(), pending)
 }
 
-/// The program's user-function names (first-class function reads, 11.1).
+/// User-function names visible as first-class values (11.1).
 fn program_function_names(program: &lagom_hir::HirProgram) -> std::collections::HashSet<String> {
     program
         .items
@@ -739,31 +687,28 @@ fn lower_script(stmts: Vec<lagom_hir::HirStmt>, fn_names: &std::collections::Has
     (lx.finish(), pending)
 }
 
-/// A lambda becomes a synthetic function `%lambda N` whose ONE parameter is the args list `[captures…, formals…]` (the uniform closure ABI: both backends call it identically).
-/// Returns the function plus any nested lambdas its body enqueued.
+/// A lambda lowers to a synthetic function with one packed args parameter (captures, formals).
 fn lower_lambda(
     name: &str,
     params: Vec<(String, Type, Span)>,
     _ret: Type,
     body: Box<lagom_hir::HirExpr>,
     body_stmts: Vec<lagom_hir::HirStmt>,
-    // The closure's captures with their make-site types (the make-site owns the scope; this deferred lowering only unpacks what it is given).
+    // captures with their make-site types
     captures: Vec<(String, Type)>,
     span: Span,
     fn_names: &std::collections::HashSet<String>,
 ) -> (MirFunction, Vec<(lagom_hir::HirExprKind, Vec<(String, Type)>)>) {
     let mut lx = FunctionLowerer::new_named(name.to_string(), Some(Type::Error), false, false, span, fn_names.clone());
-    // The single parameter: the packed args list.
     let args_local = lx.new_local("%args", Type::List(Box::new(Type::Error)), false, span);
     lx.params.push(args_local);
     lx.push_block("entry");
     lx.unpack_packed(&params, captures, args_local, span);
     if !body_stmts.is_empty() {
-        // The block form (§11.1: a full function): lower every checked statement; the `gives back` inside lowers to a Return terminators.
+        // 11.1: block form lowers each statement
         for s in body_stmts {
             lx.stmt(s);
         }
-        // A body ending without a `gives back` falls off the end: return nothing (matches the interpreter's fall-off default).
         if !lx.is_terminated() {
             let nothing = lx.new_local("%ret0", Type::Error, true, span);
             lx.emit(Instr::Copy { dest: nothing, value: Operand::Nothing, span });
@@ -781,7 +726,6 @@ struct FunctionLowerer {
     name: String,
     ret: Option<Type>,
     can_fail: bool,
-    /// 17.3: whether this is an `export function` (see `MirFunction`).
     exported: bool,
     is_entry: bool,
     span: Span,
@@ -790,27 +734,24 @@ struct FunctionLowerer {
     scopes: Vec<std::collections::HashMap<String, LocalId>>,
     blocks: Vec<Block>,
     active: BlockId,
-    /// Function names visible in this program (first-class functions, 11.1): a bare read of one lowers to a closure value over the forwarding lambda `%lambda fn:<name>`, not a local read (which would be Nothing).
+    // first-class function names in this program (11.1)
     function_names: std::collections::HashSet<String>,
-    /// Stack of open attempt pads.
-    /// A `Fail` inside binds to the innermost.
+    // open attempt pads; a Fail binds to the innermost
     catches: Vec<BlockId>,
-    /// `(join, cond)` of each enclosing loop, innermost last.
+    // (join, cond) per loop, innermost last
     loop_targets: Vec<(BlockId, BlockId)>,
     catch_pads: Vec<(BlockId, LocalId)>,
-    /// Lambdas discovered while lowering this function; `lower` turns them into synthetic functions after the walk.
-    /// The lambda queue: the kind to lower plus the captures (name, make-site type) the closure packed; the synthetic function unpacks them.
+    // lambdas to lower after this walk: (kind, captures)
     pending_lambdas: Vec<(lagom_hir::HirExprKind, Vec<(String, Type)>)>,
-    /// Every binding this function declared, with its type (`make`s and formals).
-    /// The MakeClosure site consults it so each capture's entry in the pending queue carries the same type the unpack will declare.
+    // source bindings and their types; captures read types here
     captured_types: std::collections::HashMap<String, Type>,
-    /// Monotonic synthetic-lambda name source, seeded per enclosing function so names are unique across the whole program: `pending_lambdas.len()` resets after every drain, and each user function gets a fresh `FunctionLowerer`, so a bare counter would give two functions each holding one lambda the same `%lambda s0`: a duplicate-definition error in codegen.
-    /// Seeding from the (unique) enclosing function name keeps every synthetic name program-unique.
+    // synthetic-lambda counter, seeded from the function name to stay program-unique
     lambda_seq: usize,
-    /// 14.2: whether an unrejoined `start a task` ran in this body; the implicit region join is injected at function end when it did.
+    // 14.2: a spawn ran in this body; function end drains it
     saw_spawn: bool,
-    /// Sampled property bindings visible to checks in the current body.
     property_bindings: Vec<(String, lagom_hir::HirExpr)>,
+    // 9.8: open arena regions; returns and fails close them
+    arena_depth: usize,
 }
 
 impl FunctionLowerer {
@@ -822,8 +763,7 @@ impl FunctionLowerer {
         span: Span,
         function_names: std::collections::HashSet<String>,
     ) -> Self {
-        // Seed the synthetic-lambda counter from the enclosing function's name so names stay unique across the whole program (see `lambda_seq`).
-        // The hash is stable for a given input program, so codegen's symbol table stays deterministic.
+        // seed lambda names from the function name so symbols stay deterministic
         let seed = name.split_whitespace().map(|w| w.len()).sum::<usize>()
             + name.len() * 31;
         FunctionLowerer::new_seeded(name, ret, can_fail, is_entry, span, function_names, seed)
@@ -859,11 +799,11 @@ impl FunctionLowerer {
             lambda_seq: seed,
             saw_spawn: false,
             property_bindings: Vec::new(),
+            arena_depth: 0,
         }
     }
 
-    /// A unique synthetic-lambda name (see `lambda_seq`).
-    /// The enclosing function's name is baked in: two functions each holding one lambda must not collide on `%lambda s0`.
+    /// A program-unique synthetic-lambda name.
     fn next_lambda_name(&mut self) -> String {
         let tag: String = self.name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
         let name = format!("%lambda {}s{}", tag, self.lambda_seq);
@@ -881,8 +821,7 @@ impl FunctionLowerer {
         self.scopes.last_mut().unwrap().insert(name.to_string(), id);
     }
 
-    /// Unpack the synthetic function's single packed args list into read-only locals: formals first, captures after (the uniform closure ABI both backends call through).
-    /// Captures unpack like formals: the body can read them, and without the unpack the name resolves to a Nothing default and the capture is silently lost.
+    /// Unpack the packed args list into locals: formals first, then captures.
     fn unpack_packed(
         &mut self,
         formals: &[(String, Type, Span)],
@@ -932,15 +871,12 @@ impl FunctionLowerer {
         !matches!(self.blocks[self.active.0].term, Term::Unreachable)
     }
 
-    /// If the active block has no terminator, give it one and open a fresh continuation block (statements after `stop`/`gives back`/`fail`).
     fn chain(&mut self, label: &str) {
         if self.is_terminated() {
             self.push_block(label);
         }
     }
 
-    /// Create a fresh unterminated block without leaving the current one active.
-    /// Reserve the block, then fill it later with `set_active`.
     fn reserve_block(&mut self, label: &str) -> BlockId {
         let id = BlockId(self.blocks.len());
         self.blocks.push(Block {
@@ -953,7 +889,6 @@ impl FunctionLowerer {
         id
     }
 
-    /// Create a fresh unterminated block and make it active (the entry block, and fall-through continuations after terminators).
     fn push_block(&mut self, label: &str) -> BlockId {
         let id = self.reserve_block(label);
         self.active = id;
@@ -964,8 +899,6 @@ impl FunctionLowerer {
         self.active = id;
     }
 
-    /// Give the active block a `Goto target` terminator if it is still open.
-    /// (A block that already ended in `stop`/`gives back`/`fail` needs nothing; its chained continuation block is the one that flows onward.)
     fn end_with_goto(&mut self, target: BlockId) {
         if !self.is_terminated() {
             self.terminate(Term::Goto(target));
@@ -975,15 +908,11 @@ impl FunctionLowerer {
 
 
     fn finish(mut self) -> MirFunction {
-        // 14.2: the region's implicit join.
-        // Any task this function spawned without an explicit `wait for all tasks` joins here.
-        // One injected DrainTasks in the entry block before the fall-out, so the structured guarantee (no orphaned tasks) is a property of the MIR itself.
+        // 14.2: implicit DrainTasks before fall-out when tasks were spawned
         if self.saw_spawn {
             self.emit(Instr::DrainTasks { span: self.span });
             self.saw_spawn = false;
         }
-        // Any block still unterminated gets an implicit return.
-        // For reachable straight-line ends this is the natural fall-out; sema has already proved every reachable path gives back when one is required.
         for b in &mut self.blocks {
             if matches!(b.term, Term::Unreachable) {
                 b.term = Term::Return { value: Operand::Nothing };
@@ -1008,13 +937,12 @@ impl FunctionLowerer {
 
     // expressions
 
-    /// Evaluate `e` to an operand (an immediate when it already is one).
     fn op(&mut self, e: lagom_hir::HirExpr) -> Operand {
         let fn_value = match &e.kind {
             lagom_hir::HirExprKind::Local(name)
                 if self.resolve(name).is_none() && self.function_names.contains(name) =>
             {
-                // A first-class function read (11.1): lower to the closure value over the forwarding lambda, not a local read.
+                // 11.1: function name read -> closure value
                 let ty = e.ty.clone();
                 let span = e.span;
                 let fname = format!("%lambda fn:{}", name);
@@ -1035,15 +963,12 @@ impl FunctionLowerer {
             lagom_hir::HirExprKind::Nothing => Operand::Nothing,
             lagom_hir::HirExprKind::Local(name) => match self.resolve(&name) {
                 Some(id) => Operand::Local(id),
-                // Unreachable in clean programs; sema rejects unknown names.
                 None => Operand::Nothing,
             },
             _ => Operand::Local(self.expr(e)),
         }
     }
 
-    /// Evaluate `e` into a fresh local and return its id.
-    /// Two expressions in order (a helper for multi-operand statements).
     fn expr2(&mut self, a: lagom_hir::HirExpr, b: lagom_hir::HirExpr) -> (LocalId, LocalId) {
         let la = self.expr(a);
         let lb = self.expr(b);
@@ -1062,7 +987,6 @@ impl FunctionLowerer {
             lagom_hir::HirExprKind::Local(name) => match self.resolve(&name) {
                 Some(id) => self.immediate(Operand::Local(id), ty, span),
                 None if self.function_names.contains(&name) => {
-                    // First-class function read (11.1): the value is a closure over the forwarding lambda `%lambda fn:<name>` (registered for every function in `lower`).
                     let fname = format!("%lambda fn:{}", name);
                     let dest = self.new_local("%t", ty, true, span);
                     self.emit(Instr::MakeClosure { dest, function: fname, captures: Vec::new(), span });
@@ -1074,8 +998,6 @@ impl FunctionLowerer {
                 }
             },
             lagom_hir::HirExprKind::Call { callee, callee_span: _, args } if callee == "call" => {
-                // Calling a closure value (11.1/11.2): `call f with x`.
-                // The callee expression is the closure operand; `args` are the call-site arguments.
                 let mut it = args.into_iter();
                 let fv = it.next().expect("call arity checked by sema");
                 let f = self.op(fv);
@@ -1088,7 +1010,6 @@ impl FunctionLowerer {
                 self.call_expr(callee, callee_span, args, ty, span)
             }
             lagom_hir::HirExprKind::VariantLit { variant, fields } => {
-                // A variant value is a struct value named by the variant (the shared struct machinery, 7.12).
                 let dest = self.new_local("%t", ty, true, span);
                 let fields = fields
                     .into_iter()
@@ -1101,18 +1022,15 @@ impl FunctionLowerer {
                 dest
             }
             lagom_hir::HirExprKind::Lambda { params, ret, body, body_stmts, span: lspan, name } => {
-                // Enqueue the lambda for its own synthetic function; the value here is the closure over it (uniform list ABI).
                 let lname = name.unwrap_or_else(|| self.next_lambda_name());
                 let formals: Vec<String> = params.iter().map(|(n, _, _)| n.clone()).collect();
-                // The capture walk covers both lambda shapes: an inline expression body, and the block form's statement body (14.2's `start a task` builds exactly that: a body that only sends to the channel has no expression reads at all).
                 let mut names: Vec<String> = Vec::new();
                 collect_free(&body.kind, &formals, &mut names);
                 for s in &body_stmts {
                     collect_free_stmt(&s.kind, &formals, &mut names);
                 }
-                // (name, LocalId) pairs, in capture order.
                 let resolved = self.resolve_captures(names);
-                // The synthetic function unpacks by NAME, so the queue carries each capture's make-site type (the type of the local the closure reads).
+                // captures carry make-site types (the unpack is by name)
                 let site_caps: Vec<(String, Type)> = resolved
                     .iter()
                     .map(|(n, _, t)| (n.clone(), t.clone()))
@@ -1133,7 +1051,6 @@ impl FunctionLowerer {
                 self.emit(Instr::MakeClosure { dest, function: lname, captures: caps, span });
                 dest
             }
-            // 14.3: a send in value position still queues; its value is nothing (a clean program never reads it).
             lagom_hir::HirExprKind::SendToChannel { value, channel } => {
                 let dest = self.new_local("%t", ty, true, span);
                 let vp = self.op(*value);
@@ -1146,7 +1063,6 @@ impl FunctionLowerer {
                 });
                 dest
             }
-            // 14.3: the channel construction and the receive query.
             lagom_hir::HirExprKind::NewChannel { span: cspan } => {
                 let dest = self.new_local("%t", ty, true, span);
                 self.emit(Instr::NewChannel { dest, span: cspan });
@@ -1188,8 +1104,7 @@ impl FunctionLowerer {
                 dest
             }
             lagom_hir::HirExprKind::NewObject { name, fields } => {
-                // Class construction (10.2): the ARC'd reference object (9.3).
-                // Its own instruction so the backends build a shared, mutable object rather than a struct value.
+                // 9.3: shared, mutable reference object
                 let dest = self.new_local("%t", ty, true, span);
                 let fields = fields
                     .into_iter()
@@ -1253,16 +1168,14 @@ impl FunctionLowerer {
                 dest
             }
             lagom_hir::HirExprKind::Attempt(inner) => {
-                // A bare attempt in expression position (13.1/R-20.1, G-15 in docs/14): the success value flows on; a failure propagates out of the enclosing function (sema required `can fail`).
-                // This is not caught here; the catch pad is the statement-form tails' job.
-                // The inner call may Fail, which is exactly the propagation.
+                // 13.1: success value flows on; failure propagates out
                 let inner_id = self.expr(*inner);
                 self.immediate(Operand::Local(inner_id), ty, span)
             }
         }
     }
 
-    /// Deduplicate (first occurrence keeps order) and resolve to locals, carrying each capture's type (the pending queue unpacks by NAME, so the type must come from this scope, not the use site).
+    // dedup captures (keep first) and resolve to locals with their types
     fn resolve_captures(&self, names: Vec<String>) -> Vec<(String, LocalId, Type)> {
         let mut out: Vec<(String, LocalId, Type)> = Vec::new();
         for n in names {
@@ -1297,7 +1210,6 @@ impl FunctionLowerer {
     ) -> LocalId {
         match callee.as_str() {
             "say" => {
-                // `say` produces no value; a clean program never reads one.
                 let a = args.into_iter().next().expect("say arity checked by sema");
                 let v = self.expr(a);
                 self.emit(Instr::Say { value: Operand::Local(v), span });
@@ -1372,7 +1284,6 @@ impl FunctionLowerer {
                 dest
             }
             "bigger" | "smaller" => {
-                // §7.6/§7.8: `bigger of a and b` is the maximum (G-27).
                 let dest = self.new_local("%t", ty, true, span);
                 let mut it = args.into_iter();
                 let a = self.op(it.next().expect("bigger arity checked"));
@@ -1387,7 +1298,6 @@ impl FunctionLowerer {
                 dest
             }
             "json" => {
-                // `json from text`: parse (can fail; §19.1).
                 let dest = self.new_local("%t", ty, true, span);
                 let a = args.into_iter().next().expect("json arity checked");
                 let v = self.op(a);
@@ -1395,11 +1305,97 @@ impl FunctionLowerer {
                 dest
             }
             "json text" => {
-                // `json text from value`: format (cannot fail).
                 let dest = self.new_local("%t", ty, true, span);
                 let a = args.into_iter().next().expect("json text arity checked");
                 let v = self.op(a);
                 self.emit(Instr::JsonFormat { dest, value: v, span });
+                dest
+            }
+            "parse csv" => {
+                let dest = self.new_local("%t", ty, true, span);
+                let a = args.into_iter().next().expect("parse csv arity checked");
+                let v = self.op(a);
+                self.emit(Instr::CsvParse { dest, text: v, span });
+                dest
+            }
+            "csv text" => {
+                let dest = self.new_local("%t", ty, true, span);
+                let a = args.into_iter().next().expect("csv text arity checked");
+                let v = self.op(a);
+                self.emit(Instr::CsvFormat { dest, rows: v, span });
+                dest
+            }
+            "environment variable" => {
+                let dest = self.new_local("%t", ty, true, span);
+                let a = args.into_iter().next().expect("environment variable arity checked");
+                let v = self.op(a);
+                self.emit(Instr::EnvGet { dest, name: v, span });
+                dest
+            }
+            "environment variables" => {
+                let dest = self.new_local("%t", ty, true, span);
+                self.emit(Instr::EnvAll { dest, span });
+                dest
+            }
+            "current time" | "monotonic time" => {
+                let dest = self.new_local("%t", ty, true, span);
+                let monotonic = callee == "monotonic time";
+                self.emit(Instr::TimeNow { dest, monotonic, span });
+                dest
+            }
+            "utc time" => {
+                let dest = self.new_local("%t", ty, true, span);
+                let a = args.into_iter().next().expect("utc time arity checked");
+                let v = self.op(a);
+                self.emit(Instr::FormatUtc { dest, millis: v, span });
+                dest
+            }
+            "ensure equal" | "ensure different" => {
+                let mut it = args.into_iter();
+                let l = self.expr(it.next().expect("ensure arity checked"));
+                let r = self.expr(it.next().expect("ensure arity checked"));
+                let op = if callee == "ensure equal" {
+                    BinOp::Equal
+                } else {
+                    BinOp::NotEqual
+                };
+                let cond = self.new_local("%cond", Type::Boolean, true, span);
+                self.emit(Instr::Binary {
+                    dest: cond,
+                    op,
+                    left: Operand::Local(l),
+                    right: Operand::Local(r),
+                    span,
+                });
+                self.emit(Instr::Check {
+                    value: Operand::Local(cond),
+                    cmp: Some((op, Operand::Local(l), Operand::Local(r))),
+                    context: Vec::new(),
+                    span,
+                });
+                self.immediate(Operand::Nothing, Type::NothingLit, span)
+            }
+            "error" => {
+                let dest = self.new_local("%t", ty, true, span);
+                let a = args.into_iter().next().expect("error arity checked");
+                let v = self.op(a);
+                self.emit(Instr::Copy { dest, value: v, span });
+                dest
+            }
+            "annotate error" => {
+                let dest = self.new_local("%t", ty, true, span);
+                let mut it = args.into_iter();
+                let message = self.op(it.next().expect("annotate error arity checked"));
+                let context = self.op(it.next().expect("annotate error arity checked"));
+                self.emit(Instr::Format {
+                    dest,
+                    parts: vec![
+                        FormatPart::Value(context),
+                        FormatPart::Lit(": ".to_string()),
+                        FormatPart::Value(message),
+                    ],
+                    span,
+                });
                 dest
             }
             "open file" | "write file" | "append file" | "delete file" | "file exists"
@@ -1421,7 +1417,7 @@ impl FunctionLowerer {
             }
             "open listener" | "port" | "expect connection" | "open connection" | "put"
             | "take" | "close" => {
-                // Sockets (M2): handle-form names below; args are the same two-slot shape the file ops use.
+                // M2 sockets; same two-slot shape as FileOp
                 let op = match callee.as_str() {
                     "open listener" => NetOp::Listen,
                     "port" => NetOp::Port,
@@ -1439,7 +1435,6 @@ impl FunctionLowerer {
                 dest
             }
             "map" | "keep" | "combine" => {
-                // The combinators are one MIR op each (§11.2) so both backends share the loop; `f` is a closure value.
                 let dest = self.new_local("%t", ty, true, span);
                 let mut it = args.into_iter();
                 let l = self.op(it.next().expect("combinator arity checked"));
@@ -1461,7 +1456,6 @@ impl FunctionLowerer {
                 dest
             }
             "split" => {
-                // `split text and separator` is one runtime op (docs/07's student set), lowered as a TextOp with the separator packed alongside.
                 let dest = self.new_local("%t", ty, true, span);
                 let mut it = args.into_iter();
                 let a = self.op(it.next().expect("split arity checked"));
@@ -1469,18 +1463,32 @@ impl FunctionLowerer {
                 self.emit(Instr::SplitText { dest, text: a, sep: b, span });
                 dest
             }
-            "contains" => {
+            "contains" | "starts with" | "ends with" => {
                 let dest = self.new_local("%t", ty, true, span);
                 let mut it = args.into_iter();
-                let a = self.op(it.next().expect("contains arity checked"));
-                let b = self.op(it.next().expect("contains arity checked"));
+                let a = self.op(it.next().expect("text query arity checked"));
+                let b = self.op(it.next().expect("text query arity checked"));
+                let op = match callee.as_str() {
+                    "contains" => BinOp::Contains,
+                    "starts with" => BinOp::StartsWith,
+                    _ => BinOp::EndsWith,
+                };
                 self.emit(Instr::Binary {
                     dest,
-                    op: BinOp::Contains,
+                    op,
                     left: a,
                     right: b,
                     span,
                 });
+                dest
+            }
+            "replace" => {
+                let dest = self.new_local("%t", ty, true, span);
+                let mut it = args.into_iter();
+                let text = self.op(it.next().expect("replace arity checked"));
+                let old = self.op(it.next().expect("replace arity checked"));
+                let new = self.op(it.next().expect("replace arity checked"));
+                self.emit(Instr::TextReplace { dest, text, old, new, span });
                 dest
             }
             "sort" => {
@@ -1490,8 +1498,90 @@ impl FunctionLowerer {
                 self.emit(Instr::SortList { dest, list: v, span });
                 dest
             }
+            "allocate" => {
+                let dest = self.new_local("%t", ty, true, span);
+                let a = args.into_iter().next().expect("allocate arity checked");
+                let size = self.op(a);
+                self.emit(Instr::Alloc { dest, size, span });
+                dest
+            }
+            "deallocate" => {
+                let a = args.into_iter().next().expect("deallocate arity checked");
+                let ptr = self.op(a);
+                self.emit(Instr::Dealloc { ptr, span });
+                self.immediate(Operand::Nothing, Type::NothingLit, span)
+            }
+            "store raw" => {
+                let mut it = args.into_iter();
+                let value_arg = it.next().expect("store raw arity checked");
+                let ptr_arg = it.next().expect("store raw arity checked");
+                let width = match &ptr_arg.ty {
+                    Type::RawPointer(t) if matches!(**t, Type::Byte) => RawWidth::Byte,
+                    _ => RawWidth::Number,
+                };
+                let value = self.op(value_arg);
+                let ptr = self.op(ptr_arg);
+                self.emit(Instr::StoreRaw { ptr, value, width, span });
+                self.immediate(Operand::Nothing, Type::NothingLit, span)
+            }
+            "load byte" => {
+                let dest = self.new_local("%t", ty, true, span);
+                let a = args.into_iter().next().expect("load byte arity checked");
+                let ptr = self.op(a);
+                self.emit(Instr::LoadByte { dest, ptr, span });
+                dest
+            }
+            "reinterpret" => {
+                let dest = self.new_local("%t", ty, true, span);
+                let a = args.into_iter().next().expect("reinterpret arity checked");
+                let v = self.op(a);
+                self.emit(Instr::Copy { dest, value: v, span });
+                dest
+            }
+            "free all" => {
+                for a in args {
+                    let _ = a;
+                }
+                self.emit(Instr::ArenaFreeAll { span });
+                self.immediate(Operand::Nothing, Type::NothingLit, span)
+            }
+            "new atomic number" | "new atomic boolean" => {
+                let dest = self.new_local("%t", ty, true, span);
+                let boolean = callee == "new atomic boolean";
+                self.emit(Instr::AtomicNew { dest, boolean, span });
+                dest
+            }
+            "atomic load" => {
+                let dest = self.new_local("%t", ty, true, span);
+                let a = args.into_iter().next().expect("atomic load arity checked");
+                let target = self.op(a);
+                self.emit(Instr::AtomicLoad { dest, target, span });
+                dest
+            }
+            "atomic store" => {
+                let mut it = args.into_iter();
+                let target = self.op(it.next().expect("atomic store arity checked"));
+                let value = self.op(it.next().expect("atomic store arity checked"));
+                self.emit(Instr::AtomicStore { target, value, span });
+                self.immediate(Operand::Nothing, Type::NothingLit, span)
+            }
+            "atomic update" => {
+                let mut it = args.into_iter();
+                let target = self.op(it.next().expect("atomic update arity checked"));
+                let delta = self.op(it.next().expect("atomic update arity checked"));
+                self.emit(Instr::AtomicUpdate { target, delta, span });
+                self.immediate(Operand::Nothing, Type::NothingLit, span)
+            }
+            "atomic compare exchange" => {
+                let mut it = args.into_iter();
+                let target = self.op(it.next().expect("atomic compare exchange arity checked"));
+                let expected = self.op(it.next().expect("atomic compare exchange arity checked"));
+                let replacement = self.op(it.next().expect("atomic compare exchange arity checked"));
+                let dest = self.new_local("%t", Type::Boolean, true, span);
+                self.emit(Instr::AtomicCompareExchange { dest, target, expected, replacement, span });
+                self.immediate(Operand::Nothing, Type::NothingLit, span)
+            }
             "call" => {
-                // Apply a closure value (11.1): `call f with x`.
                 let dest = self.new_local("%t", ty, true, span);
                 let mut it = args.into_iter();
                 let f = self.op(it.next().expect("call arity checked"));
@@ -1512,14 +1602,13 @@ impl FunctionLowerer {
 
     fn stmt(&mut self, s: lagom_hir::HirStmt) {
         let span = s.span;
-        // Capture analysis walks the statement's kind; taking ownership and reconstructing keeps the match arms free of a borrow of `s`.
         match s.kind {
             lagom_hir::HirStmtKind::Bind { mutable, name, name_span, value } => {
                 let v = self.expr(value);
                 let ty = self.local_ty(v);
                 let id = self.new_local(&name, ty.clone(), mutable, name_span);
                 self.emit(Instr::Copy { dest: id, value: Operand::Local(v), span });
-                // 14.3's shared-queue rule rides the type: a make-site whose value is a channel constructs a NEW channel here (a clean program never does this, because the fresh channel is unreachable through the name), but a task-body make of the same name shadows with its own channel instead of aliasing the capture, so a capture write can never leak into a later `make` of the same name.
+                // 14.3: a make of a channel name shadows with its own channel, not the capture
                 if !matches!(ty, Type::Channel(_)) {
                     self.captured_types.insert(name.clone(), ty.clone());
                 }
@@ -1530,8 +1619,7 @@ impl FunctionLowerer {
                 self.store_place(&target, Operand::Local(v), span);
             }
             lagom_hir::HirStmtKind::AssignOp { target, increase, value } => {
-                // Read-modify-write: the one mutation form.
-                // `increase`/`decrease` stay distinct at HIR for LOM/overflow checks; MIR expands to load/op/store.
+                // increase/decrease expand to load/op/store
                 let rhs = self.expr(value);
                 let op = if increase { BinOp::Add } else { BinOp::Sub };
                 self.read_modify_write(&target, rhs, op, span);
@@ -1547,11 +1635,10 @@ impl FunctionLowerer {
             }
             lagom_hir::HirStmtKind::RepeatForEach { item, index, iter, body, poll_elem } => {
                 match poll_elem {
-                    // 11.3 protocol iteration: call `next` on the iterator each round (vtable dispatch already in MIR), Some → bind, None (Nothing) → done.
+                    // 11.3: call next each round; Some binds, Nothing ends
                     Some(elem_ty) => {
                         self.lower_for_each_generic(item, index, iter, body, elem_ty, span)
                     }
-                    // List iteration: the M0 index desugaring.
                     None => self.lower_for_each(item, index, iter, body, span),
                 }
             }
@@ -1573,11 +1660,20 @@ impl FunctionLowerer {
             }
             lagom_hir::HirStmtKind::Return { value } => {
                 let v = self.expr(value);
+                // 9.8: close open arenas on function exit
+                let depth = self.arena_depth;
+                for _ in 0..depth {
+                    self.emit(Instr::ArenaExit { span });
+                }
                 self.terminate(Term::Return { value: Operand::Local(v) });
                 self.chain("after gives back");
             }
             lagom_hir::HirStmtKind::Fail { message } => {
                 let m = self.expr(message);
+                let depth = self.arena_depth;
+                for _ in 0..depth {
+                    self.emit(Instr::ArenaExit { span });
+                }
                 self.terminate(Term::Fail {
                     message: Operand::Local(m),
                     catch: self.catches.last().copied(),
@@ -1589,13 +1685,13 @@ impl FunctionLowerer {
                 self.lower_attempt(inner, tail, span)
             }
             lagom_hir::HirStmtKind::Check { expr, cmp } => {
-                // Property checks carry their sampled bindings so a failure names the counterexample as well as the comparison.
+                // sampled bindings for failure reporting
                 let context_exprs = self.property_bindings.clone();
                 let context: Vec<(String, Operand)> = context_exprs
                     .into_iter()
                     .map(|(name, e)| (name, self.op(e)))
                     .collect();
-                // G-4: when the checked expression is a comparison, evaluate its two sides once and reuse the operands for both the boolean value and the failure report.
+                // G-4: evaluate cmp operands once and reuse for failure sides
                 let (value, cmp_mir) = match cmp {
                     Some((op, l, r)) => {
                         let op = lower_binop(op);
@@ -1634,9 +1730,7 @@ impl FunctionLowerer {
             lagom_hir::HirStmtKind::Match { scrutinee, arms, otherwise } => {
                 self.lower_match(scrutinee, arms, otherwise, span)
             }
-            // 14.2 structured tasks: the body rides as a zero-param lambda.
-            // Enqueue the synthetic function exactly like the Lambda expr path, then emit the spawn.
-            // The closure value is not kept: a task returns nothing (v0.1 resolution).
+            // 14.2: task body as a zero-param lambda; value not kept
             lagom_hir::HirStmtKind::StartTask { task, keep_going } => {
                 let flocal = self.expr(task);
                 self.emit(Instr::SpawnTask {
@@ -1646,26 +1740,29 @@ impl FunctionLowerer {
                 });
                 self.saw_spawn = true;
             }
-            // 14.2: the explicit join.
-            // Tasks spawned before it run to completion here (spawn order); supervision fires after.
+            // 14.2: explicit join, then supervision
             lagom_hir::HirStmtKind::WaitAllTasks => {
                 self.emit(Instr::DrainTasks { span });
                 self.saw_spawn = false;
             }
-            // 18.1: the `unsafe` region is transparent at runtime; its body is the enclosing body.
-            // The accountability check lives in sema.
             lagom_hir::HirStmtKind::Unsafe { body } => {
                 for s in body {
                     self.stmt(s);
                 }
             }
-            // 9.6: the ownership tier is transparent at runtime: tiers change annotations and cost, never results (9.1).
-            lagom_hir::HirStmtKind::Within { body } => {
+            lagom_hir::HirStmtKind::Within { arena, body } => {
+                if arena.is_some() {
+                    self.emit(Instr::ArenaEnter { span });
+                    self.arena_depth += 1;
+                }
                 for s in body {
                     self.stmt(s);
                 }
+                if arena.is_some() {
+                    self.arena_depth -= 1;
+                    self.emit(Instr::ArenaExit { span });
+                }
             }
-            // 14.3 channels: send is a statement (queues a copy); receive in statement position discards the value.
             lagom_hir::HirStmtKind::SendToChannel { value, channel } => {
                 let (v, c) = self.expr2(*value, *channel);
                 self.emit(Instr::SendChannel {
@@ -1677,9 +1774,7 @@ impl FunctionLowerer {
         }
     }
 
-    /// `match <scrutinee>` (7.12): a pattern-test chain.
-    /// Each arm's test evaluates in the pre-match block (straight-line flow); a passing test branches to the arm body with the destructured bindings declared, and every body flows into the shared join.
-    /// Exhaustiveness was proved by sema, so the join is reachable from at least one arm (or `otherwise`).
+    /// Lower a match to a pattern-test chain; all arm bodies flow into one join.
     fn lower_match(
         &mut self,
         scrutinee: lagom_hir::HirExpr,
@@ -1692,7 +1787,6 @@ impl FunctionLowerer {
         let join = self.reserve_block("match join");
         let n_arms = arms.len();
         for (i, (pat, body)) in arms.into_iter().enumerate() {
-            // The next arm's test block (or the otherwise/join fallthrough).
             let next = if i + 1 < n_arms {
                 self.reserve_block(&format!("match test {}", i + 1))
             } else if otherwise.is_some() {
@@ -1700,7 +1794,6 @@ impl FunctionLowerer {
             } else {
                 join
             };
-            // Emit this arm's test into the CURRENT block; `lower_pattern_test` returns the local holding the boolean and leaves active flow in the current block.
             let cond = self.lower_pattern_test(&pat, &scrut_op, span);
             let body_b = self.reserve_block(&format!("match arm {i} body"));
             self.terminate(Term::Branch {
@@ -1709,7 +1802,6 @@ impl FunctionLowerer {
                 otherwise: next,
             });
             self.set_active(body_b);
-            // Bind the pattern's destructured fields, then run the body in a fresh scope (the bindings end at the arm boundary).
             self.scopes.push(std::collections::HashMap::new());
             self.declare_pattern(&pat, &scrut_op, span);
             for s in body {
@@ -1725,13 +1817,11 @@ impl FunctionLowerer {
             }
             self.end_with_goto(join);
         }
-        // Without an `otherwise` the last arm's fallthrough block IS the join (`next == join`, since no otherwise block was reserved); a `join → join` goto here would be an infinite loop.
+        // without otherwise, the last arm's fallthrough IS the join; a join -> join goto would loop
         self.set_active(join);
     }
 
-    /// Evaluate one pattern as a boolean test against `value`.
-    /// Destructuring is NOT done here (see `declare_pattern`); the test only decides.
-    /// `nothing` and `something with value` are option tests (8.5): the sentinel `Nothing` is the runtime tag; `something` is not the sentinel.
+    // pattern test only; declare_pattern binds the fields
     fn lower_pattern_test(
         &mut self,
         pat: &lagom_hir::HirPattern,
@@ -1758,7 +1848,6 @@ impl FunctionLowerer {
                 dest
             }
             lagom_hir::HirPattern::Variant { variant, .. } => {
-                // A variant test: the value's tag equals the variant name (a variant value is a struct value named by its variant).
                 let tag = self.new_local("%tag", Type::Text, true, span);
                 self.emit(Instr::VariantTag { dest: tag, value: value.clone(), span });
                 let dest = self.new_local("%t", Type::Boolean, true, span);
@@ -1772,7 +1861,6 @@ impl FunctionLowerer {
                 dest
             }
             lagom_hir::HirPattern::Something { .. } => {
-                // `when something with value …`: an option that is not the `nothing` sentinel.
                 let tag = self.new_local("%tag", Type::Text, true, span);
                 self.emit(Instr::VariantTag { dest: tag, value: value.clone(), span });
                 let dest = self.new_local("%t", Type::Boolean, true, span);
@@ -1786,7 +1874,6 @@ impl FunctionLowerer {
                 dest
             }
             lagom_hir::HirPattern::Pair { .. } => {
-                // A pair pattern matches every pair (sema treats it as the pair type's exhaustive arm).
                 let one = self.new_local("%t", Type::Boolean, true, span);
                 self.emit(Instr::Copy { dest: one, value: Operand::Bool(true), span });
                 one
@@ -1799,8 +1886,7 @@ impl FunctionLowerer {
         }
     }
 
-    /// Bind a matched pattern's destructured fields in the current scope.
-    /// Must mirror `lower_pattern_test`'s shape decision for truthiness.
+    // bind a matched pattern's fields; mirrors lower_pattern_test
     fn declare_pattern(&mut self, pat: &lagom_hir::HirPattern, value: &Operand, span: Span) {
         match pat {
             lagom_hir::HirPattern::Literal { .. } | lagom_hir::HirPattern::Wildcard => {}
@@ -1814,7 +1900,6 @@ impl FunctionLowerer {
                 self.declare(name, id);
             }
             lagom_hir::HirPattern::Variant { fields, .. } => {
-                // `when a circle with radius r`: each field reads off the variant value (a variant value is a struct value named by the variant, so FieldGet works).
                 for (fname, fpat) in fields {
                     let flocal = self.new_local("%t", Type::Error, true, span);
                     self.emit(Instr::FieldGet {
@@ -1828,7 +1913,6 @@ impl FunctionLowerer {
                 }
             }
             lagom_hir::HirPattern::Something { inner, .. } => {
-                // `something with value <p>`: the bound value IS the scrutinee (D-34: an option's payload is the value itself, the sentinel only marks absence).
                 self.declare_pattern(inner, value, span);
             }
             lagom_hir::HirPattern::Pair { first, second, .. } => {
@@ -1849,15 +1933,14 @@ impl FunctionLowerer {
                 let v = self.expr(a);
                 self.emit(Instr::Say { value: Operand::Local(v), span });
             }
-            // 14.3: `send <v> to <ch>` in statement position: queue and continue (the HIR rewrites the call into this op; the generic Call arm below would emit a user call for a builtin and the send would silently no-op).
+            // 14.3: send in statement position queues and continues
             lagom_hir::HirExprKind::SendToChannel { value, channel } => {
                 let vp = self.op(*value);
                 let cp = self.op(*channel);
                 self.emit(Instr::SendChannel { value: vp, channel: cp, span });
             }
             lagom_hir::HirExprKind::Call { callee: _, callee_span: _, args: _ } => {
-                // A call for effect: `close c`, `put t at c`, `expect connection from l` run bare in statement position, and method calls ran here before them.
-                // Route through expr(): its builtin dispatch owns the op lowering (NetOp, FileOp, Convert, …), and user calls lower through the same Instr::Call the generic arm used (the value goes into an unused temp instead of %ignored).
+                // bare call for effect: route through expr so builtin ops lower
                 let _ = self.expr(e);
             }
             _ => {
@@ -1868,7 +1951,6 @@ impl FunctionLowerer {
 
     // control flow
 
-    /// `if`-chains: the condition evaluates in the block that precedes the branch (straight-line flow), each body falls into the shared join.
     fn lower_if(
         &mut self,
         branches: Vec<(lagom_hir::HirExpr, Vec<lagom_hir::HirStmt>, Span)>,
@@ -1876,8 +1958,6 @@ impl FunctionLowerer {
     ) {
         let join = self.reserve_block("if join");
         for (i, (cond, body, _bspan)) in branches.into_iter().enumerate() {
-            // Active block: the pre-if block (first branch) or the previous branch's fallthrough test block.
-            // Evaluate the condition here, then branch.
             let c = self.expr(cond);
             let then_b = self.reserve_block(&format!("if body {i}"));
             let next_test = self.reserve_block(&format!("if test {}", i + 1));
@@ -1886,16 +1966,13 @@ impl FunctionLowerer {
                 then: then_b,
                 otherwise: next_test,
             });
-            // Fill the body.
             self.set_active(then_b);
             for s in body {
                 self.stmt(s);
             }
             self.end_with_goto(join);
-            // Continue the test chain.
             self.set_active(next_test);
         }
-        // Otherwise path: the last test block falls through here.
         if let Some(else_body) = otherwise {
             for s in else_body {
                 self.stmt(s);
@@ -1912,7 +1989,6 @@ impl FunctionLowerer {
         body: Vec<lagom_hir::HirStmt>,
         span: Span,
     ) {
-        // init (active) → test → body → increment → test … ; join after.
         let times_local = self.new_local("%times", Type::Number, true, span);
         self.emit(Instr::Copy { dest: times_local, value: Operand::Int(times), span });
         let counter = self.new_local("%i", Type::Number, true, span);
@@ -1952,7 +2028,6 @@ impl FunctionLowerer {
         self.scopes.pop();
         self.end_with_goto(incr);
 
-        // Increment: counter = counter + 1, then back to the test.
         self.set_active(incr);
         let one = self.new_local("%one", Type::Number, true, span);
         self.emit(Instr::Copy { dest: one, value: Operand::Int(1), span });
@@ -2001,7 +2076,6 @@ impl FunctionLowerer {
         body: Vec<lagom_hir::HirStmt>,
         span: Span,
     ) {
-        // M0 desugars `repeat for each x in list` to index iteration over `size of list`, so one loop form reaches the backend.
         let list = self.expr(iter);
         let list_ty = self.local_ty(list);
         let is_map = matches!(list_ty, Type::Map(..));
@@ -2032,7 +2106,7 @@ impl FunctionLowerer {
         self.set_active(body_b);
         let elem = self.new_local("%elem", element_of(&list_ty), true, span);
         if is_map {
-            // Maps iterate by insertion position, yielding a `(key, value)` pair; numeric `IndexGet` would look up the counter as a key.
+            // maps iterate by position, not by key
             self.emit(Instr::MapEntryAt {
                 dest: elem,
                 map: Operand::Local(list),
@@ -2065,7 +2139,6 @@ impl FunctionLowerer {
         self.scopes.pop();
         self.end_with_goto(incr);
 
-        // Increment: counter = counter + 1, then back to the test.
         self.set_active(incr);
         let one = self.new_local("%one", Type::Number, true, span);
         self.emit(Instr::Copy { dest: one, value: Operand::Int(1), span });
@@ -2083,16 +2156,7 @@ impl FunctionLowerer {
         self.set_active(join);
     }
 
-    // 11.3 protocol iteration: lowering for `does iterable` classes:
-    //
-    //   loop:
-    //     poll = iface iterable give next (it)  ← vtable dispatch (12.3)
-    //     if poll = nothing → done
-    //     bind item = poll; body; counter++
-    //     goto loop
-    //
-    // The `iface …` callee rides the interp's vtable dispatch (and codegen's shared registry path), so the receiver's own `give next` runs even when its concrete class is only a narrowed alias away.
-    // The explicit counter keeps `next round` (which jumps to `increment`) from repeating an index.
+    // 11.3: protocol iteration via vtable dispatch; explicit counter keeps `next round` from re-polling
     fn lower_for_each_generic(
         &mut self,
         item: (String, Span),
@@ -2102,7 +2166,6 @@ impl FunctionLowerer {
         elem_ty: Type,
         span: Span,
     ) {
-        // 11.3: `poll` yields the next element or `nothing` at the end, following S-13's `first of` convention, which both backends compare through their shared `values_equal`.
         let it = self.expr(iter);
         let counter = self.new_local("%i", Type::Number, true, span);
         self.emit(Instr::Copy { dest: counter, value: Operand::Int(0), span });
@@ -2155,7 +2218,6 @@ impl FunctionLowerer {
         self.scopes.pop();
         self.end_with_goto(incr);
 
-        // Increment: counter = counter + 1, then back to the poll.
         self.set_active(incr);
         let one = self.new_local("%one", Type::Number, true, span);
         self.emit(Instr::Copy { dest: one, value: Operand::Int(1), span });
@@ -2193,9 +2255,7 @@ impl FunctionLowerer {
         }
     }
 
-    /// Shared try/pad setup: reserves the join and catch blocks, evaluates `inner` in the current (pre-attempt) block (it may `Fail` to the pad, exactly the propagation 13.1 describes), then terminates the pre-block with `Goto(cont)` for the success path.
-    /// Leaves the pad active with `problem` registered in `catch_pads` (not in scopes; the tail decides that).
-    /// Returns `(join, pad, result, problem)`.
+    /// Reserve join/pad, evaluate inner with pad_on_fail, and leave the pad active.
     fn attempt_try(
         &mut self,
         inner: lagom_hir::HirExpr,
@@ -2203,17 +2263,14 @@ impl FunctionLowerer {
     ) -> (BlockId, BlockId, LocalId, LocalId) {
         let pad = self.reserve_block("attempt catch");
         self.catches.push(pad);
-        // The inner expression evaluates in its OWN block with `pad_on_fail` set: instruction-level failures (a failing `Call`/`Convert`) land exactly on this attempt's pad, not on any attempt surrounding the whole statement.
+        // inner runs in its own block with pad_on_fail set so failures land here
         let try_b = self.reserve_block("attempt try");
         self.blocks[try_b.0].pad_on_fail = Some(pad);
-        // The pre-attempt block flows into the try block: the attempt's inner evaluation is its own block so instruction-level failures route exactly to this pad (and `finish` cannot mistake the pre-attempt block for a fallen-off end).
         self.terminate(Term::Goto(try_b));
         self.set_active(try_b);
         let result = self.expr(inner);
-        // Success continues in its own block, separate from the failure branch so the pad's body can fall through without running the success body.
         let succ = self.reserve_block("attempt success");
         self.terminate(Term::Goto(succ));
-        // The pad: the runtime writes the caught message into `problem`.
         self.set_active(pad);
         let problem = self.new_local("problem", Type::Text, false, span);
         self.catch_pads.push((pad, problem));
@@ -2221,13 +2278,10 @@ impl FunctionLowerer {
         (succ, pad, result, problem)
     }
 
-    /// `attempt <expr>`: the bare statement form.
-    /// Failures inside the attempt are handled here (the pad catches them), but the pad itself re-fails outward.
-    /// A bare attempt handles the boundary, not the problem (13.1: a bare attempt propagates; sema required `can fail`).
+    /// attempt <expr>: the pad catches failures, then re-fails outward (13.1).
     fn attempt_bare(&mut self, inner: lagom_hir::HirExpr, span: Span) {
         let (cont, _pad, _result, problem) = self.attempt_try(inner, span);
-        // The pad is still active (attempt_try leaves it so).
-        // A caught failure re-fails outward toward the outer pad, or leaves the function (`catch: None`) when there is none (13.1's propagation).
+        // caught failure re-fails to the outer pad, or leaves the function
         self.terminate(Term::Fail {
             message: Operand::Local(problem),
             catch: self.catches.last().copied(),
@@ -2236,26 +2290,19 @@ impl FunctionLowerer {
         self.set_active(cont);
     }
 
-    /// `attempt <expr> and pass the problem on`: re-fail from the pad toward the outer pad (or out of the function; sema required `can fail`).
-    /// G-26: the readable `?` forwards the success value.
-    /// The statements after the propagate read it as `result` (13.1's attempt-flowing reading; propagation short-circuits so `result` only exists on the success path).
-    /// `result` is declared in the enclosing scope, so the statement list's remaining statements lower naturally on this path.
+    /// attempt and pass the problem on: re-fails from the pad; result is bound on success, not failure.
     fn attempt_propagate(&mut self, inner: lagom_hir::HirExpr, span: Span) {
         let (cont, pad, result, problem) = self.attempt_try(inner, span);
-        // Failure path: re-fail outward.
         self.set_active(pad);
-        // `catches` was popped inside `attempt_try`, so `.last()` is the outer pad; none means the failure leaves this function.
         self.terminate(Term::Fail {
             message: Operand::Local(problem),
             catch: self.catches.last().copied(),
             span,
         });
-        // Success path: bind `result` in the enclosing scope; the rest of the statement list continues here (the ordinary continuation).
         self.set_active(cont);
         self.declare("result", result);
     }
 
-    /// `attempt <expr> if it fails then … otherwise …`: `problem` bound in the failure branch, `result` in the success branch (13.1).
     fn attempt_if_it_fails(
         &mut self,
         inner: lagom_hir::HirExpr,
@@ -2265,7 +2312,6 @@ impl FunctionLowerer {
     ) {
         let (succ, pad, result, problem) = self.attempt_try(inner, span);
         let join = self.reserve_block("attempt join");
-        // Failure branch (from the pad).
         self.set_active(pad);
         self.scopes.push(std::collections::HashMap::new());
         self.declare("problem", problem);
@@ -2274,7 +2320,6 @@ impl FunctionLowerer {
         }
         self.scopes.pop();
         self.end_with_goto(join);
-        // Success branch (its own block, where `result` is bound).
         self.set_active(succ);
         self.scopes.push(std::collections::HashMap::new());
         self.declare("result", result);
@@ -2286,7 +2331,6 @@ impl FunctionLowerer {
         self.set_active(join);
     }
 
-    /// `attempt <expr> as <name> … otherwise …`: the error bound under the chosen name (13.1).
     fn attempt_as(
         &mut self,
         inner: lagom_hir::HirExpr,
@@ -2326,7 +2370,6 @@ impl FunctionLowerer {
             .resolve(&target.base)
             .unwrap_or_else(|| self.new_local(&target.base, Type::Error, true, target.base_span));
         if target.path.is_empty() {
-            // A plain variable: the place is the binding's local.
             self.emit(Instr::Copy { dest: base, value, span });
             return;
         }
@@ -2475,8 +2518,7 @@ fn element_of(ty: &Type) -> Type {
     }
 }
 
-/// Collect a lambda body's free names (7.0.3's longest reading applies per name run): everything the body mentions that is not a formal.
-/// The closure packs these at make-site.
+/// Free names of a lambda body (capture set); packed at make-site.
 fn collect_free(kind: &lagom_hir::HirExprKind, bound: &[String], out: &mut Vec<String>) {
     let push = |n: &str, bound: &[String], out: &mut Vec<String>| {
         if !bound.iter().any(|b| b == n) && !out.iter().any(|o| o == n) {
@@ -2506,7 +2548,7 @@ fn collect_free(kind: &lagom_hir::HirExprKind, bound: &[String], out: &mut Vec<S
                 collect_free(&e.kind, bound, out);
             }
         }
-        // 14.2/14.3: a task body that sends to or receives from a channel captures the channel binding: the queue is shared (a copy of the channel IS the same queue).
+        // 14.2/14.3: channel bindings capture (the queue is shared)
         lagom_hir::HirExprKind::SendToChannel { value, channel } => {
             collect_free(&value.kind, bound, out);
             collect_free(&channel.kind, bound, out);
@@ -2514,7 +2556,6 @@ fn collect_free(kind: &lagom_hir::HirExprKind, bound: &[String], out: &mut Vec<S
         lagom_hir::HirExprKind::ReceiveFrom { channel, .. } => {
             collect_free(&channel.kind, bound, out);
         }
-        // `a channel of T` names a type, not a value: nothing free.
         lagom_hir::HirExprKind::Lambda { params, body, .. } => {
             let mut inner_bound: Vec<String> = bound.to_vec();
             for (p, _, _) in params {
@@ -2526,13 +2567,13 @@ fn collect_free(kind: &lagom_hir::HirExprKind, bound: &[String], out: &mut Vec<S
     }
 }
 
-/// The statement-level companion of [`collect_free`]: walks every nested expression and body so a block-form lambda's captures are the free names of its WHOLE body (14.2's `start a task` has statement-only bodies; a body that only sends on a channel has no expression reads at all).
+/// Statement-level free-name walk for block lambdas.
 fn collect_free_stmt(kind: &lagom_hir::HirStmtKind, bound: &[String], out: &mut Vec<String>) {
     use lagom_hir::HirStmtKind as S;
     match kind {
         S::Bind { name, value, .. } => {
             collect_free(&value.kind, bound, out);
-            // A `make` inside the body shadows any outer binding from the statements AFTER it, but the value expression above is checked before the name exists, so walk the rest with the name bound.
+            // a make shadows for later statements, not for its own value
             let mut inner = bound.to_vec();
             inner.push(name.clone());
             let _ = inner;
@@ -2559,9 +2600,8 @@ fn collect_free_stmt(kind: &lagom_hir::HirStmtKind, bound: &[String], out: &mut 
             }
         }
         S::RepeatCount { body, .. } => walk_stmts(body, bound, out),
-        // 18.1: the region is transparent: its body's free names are the enclosing body's, so a lambda capturing through an `unsafe` region sees them.
         S::Unsafe { body } => walk_stmts(body, bound, out),
-        S::Within { body } => walk_stmts(body, bound, out),
+        S::Within { body, .. } => walk_stmts(body, bound, out),
         S::RepeatWhile { cond, body } => {
             collect_free(&cond.kind, bound, out);
             walk_stmts(body, bound, out);
@@ -2573,7 +2613,7 @@ fn collect_free_stmt(kind: &lagom_hir::HirStmtKind, bound: &[String], out: &mut 
         S::Return { value } | S::Fail { message: value } => collect_free(&value.kind, bound, out),
         S::Attempt { inner, tail } => {
             collect_free(&inner.kind, bound, out);
-            // 13.1's handlers are part of the statement: a name used ONLY in `if it fails then …` / `otherwise …` is still a capture of an enclosing lambda (the concurrent-server task counts its requests from inside the success arm).
+            // 13.1: names used only in if it fails / otherwise still capture
             match tail {
                 Some(lagom_hir::HirAttemptTail::IfItFails { then_block, otherwise }) => {
                     walk_stmts(then_block, bound, out);
@@ -2606,13 +2646,11 @@ fn collect_free_stmt(kind: &lagom_hir::HirStmtKind, bound: &[String], out: &mut 
             collect_free(&channel.kind, bound, out);
         }
         S::Stop | S::Next | S::WaitAllTasks => {}
-        // A `match` body: the arm pattern bindings are new names, but the capture walk is conservative on the scrutinee and arm bodies.
-        // A shadowed name captured here only over-captures (harmless: an unused capture value is never read by the unpacked formals).
+        // match arms: conservative capture can over-capture harmlessly
         S::Match { .. } => {}
     }
 }
 
-/// Walk every statement in a nested body, rebinding the body's own `make`s and loop bindings as it goes (a shadowed name is never captured).
 fn walk_stmts(stmts: &[lagom_hir::HirStmt], bound: &[String], out: &mut Vec<String>) {
     use lagom_hir::HirStmtKind as S;
     let mut bound = bound.to_vec();
@@ -2636,7 +2674,6 @@ fn walk_stmts(stmts: &[lagom_hir::HirStmt], bound: &[String], out: &mut Vec<Stri
     }
 }
 
-/// The place side of the free walk: the base name is read (a field/index write reads the base object first); accessor paths carry expressions.
 fn collect_free_place(target: &lagom_hir::HirPlace, bound: &[String], out: &mut Vec<String>) {
     let push = |n: &str, out: &mut Vec<String>| {
         if !bound.iter().any(|b| b == n) && !out.iter().any(|o| o == n) {
@@ -2671,16 +2708,12 @@ fn lower_binop(op: lagom_hir::BinOp) -> BinOp {
     }
 }
 
-// The LOM instrumentation pass (§26.5)
+// LOM instrumentation (26.5)
 
-/// Add the LOM probes a build mode needs.
-/// This is the named pass doc 08 owns: dev builds get function-entry snapshots, binding provenance, and failure events; release builds are stripped of any probes and stay silent (the release-identity invariant, a tested property, §26.5).
-///
-/// Returns the number of probes present for dev (0 for release).
+/// Add or strip LOM probes for the build mode; returns the probe count for dev.
 pub fn instrument(prog: &mut MirProgram, cfg: LomConfig) -> usize {
     match cfg {
         LomConfig { dev: false } => {
-            // Release: strip any probe that could have arrived (idempotent) and emit nothing ("release builds are silent").
             for item in &mut prog.items {
                 let f = match item {
                     MirItem::Main(f)
@@ -2703,8 +2736,7 @@ pub fn instrument(prog: &mut MirProgram, cfg: LomConfig) -> usize {
                 | MirItem::Test(f)
                 | MirItem::Comptime(f) => f,
                 };
-                // Function entry: snapshot the parameters.
-                // The script entry (`main`) is not a called function, so it stays out of the profile's call counts; every other function is recorded, including zero-parameter functions.
+                // function entry probe; main is not a called function, so it is skipped
                 if !f.params.is_empty() || !f.is_entry {
                     let args: Vec<(String, Operand)> = f
                         .params
@@ -2718,7 +2750,6 @@ pub fn instrument(prog: &mut MirProgram, cfg: LomConfig) -> usize {
                         added += 1;
                     }
                 }
-                // Binding provenance: after every Copy into a source binding (not a `%temp`), record where the value came from.
                 let mut bind_probes: Vec<(usize, usize, Instr)> = Vec::new();
                 for (bi, b) in f.blocks.iter().enumerate() {
                     for (ii, instr) in b.instrs.iter().enumerate() {
@@ -2742,8 +2773,6 @@ pub fn instrument(prog: &mut MirProgram, cfg: LomConfig) -> usize {
                     f.blocks[bi].instrs.insert(ii, probe);
                     added += 1;
                 }
-                // Function exits and failures: before their terminators.
-                // `main` has no entry probe, so it gets no exit probe either.
                 let exit_function = (!f.is_entry).then(|| f.name.clone());
                 for b in &mut f.blocks {
                     if let Term::Return { value } = &b.term {
@@ -2776,10 +2805,9 @@ pub fn is_event(i: &Instr) -> bool {
     )
 }
 
-// The event ring and the failure report (§26.5, doc 09's v1 shape)
+// event ring and failure report (26.5)
 
-/// The bounded in-memory event ring (fixed budget, oldest evicted; 26.5's "no unbounded recording, ever").
-/// The dropped count is reported, not hidden: a truncated ring must not silently present itself as complete.
+/// Bounded event ring: oldest evicted, dropped count reported (26.5).
 pub struct EventRing {
     events: Vec<LomEvent>,
     capacity: usize,
@@ -2787,7 +2815,7 @@ pub struct EventRing {
 }
 
 impl LomEvent {
-    /// A failure event with no recorded frame context, for tests and legacy callers that only exercise the message shape.
+    /// Failure event with empty frame context (tests).
     pub fn failure(message: impl Into<String>) -> LomEvent {
         LomEvent::Failure {
             message: message.into(),
@@ -2818,7 +2846,7 @@ impl EventRing {
         &self.events
     }
 
-    /// How many events were evicted (oldest first) to stay within the budget.
+    /// Events evicted to stay within capacity.
     pub fn dropped(&self) -> usize {
         self.dropped
     }
@@ -2832,52 +2860,41 @@ impl EventRing {
     }
 }
 
-/// One recorded event.
-/// Values are pre-rendered by the runtime (it owns S-9's formatting); `site` is the byte offset of the binding's source span.
+/// One recorded event; values are pre-rendered, site is a byte offset.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LomEvent {
     FunctionEntry { function: String, args: Vec<(String, String)> },
-    /// A function returned normally; failures unwind without this event.
     FunctionExit {
         function: String,
         value: String,
     },
     Bind { name: String, value: String, site: usize },
-    /// A failure and the frame that produced it.
-    /// `stack` is the active called-function stack from outermost to innermost (the entry frame is not stored; the renderer adds the report root).
-    /// Propagation records the caller's stack on each re-raise, so the first event of a grouped propagation keeps the failing frame's chain.
+    /// Failure with the active call stack; propagation re-records the shrinking stack.
     Failure {
         message: String,
         function: String,
         stack: Vec<String>,
     },
-    /// `start a task` queued its body (doc 06 §10).
-    /// `owner` is the function that executed the spawn; `keep_going` is the supervision mode the spawn declared.
+    /// Task queued: spawning function and keep_going mode.
     TaskSpawn {
         function: String,
         owner: String,
         keep_going: bool,
     },
-    /// The join reached the task and its body is about to run.
     TaskStart {
         function: String,
     },
-    /// The task body returned; `failed` records a failure even when the task declared `keep going` (the event is observational).
+    /// Task body finished; failed is observational.
     TaskEnd {
         function: String,
         failed: bool,
     },
-    /// The region join completed, having run `count` task bodies.
     TaskJoin {
         count: usize,
     },
 }
 
-/// Render a dev-build failure report from the ring (26.5's payoff artifact; doc 09 owns the final format).
-/// `src` turns offsets into line numbers ("bound at line 12") and lets the report quote each binding's own line, so the provenance chain is given in source words, not bare line numbers.
-///
-/// The report answers the 26.5 questions in order: what happened (the failure), what the program was doing (the call chain and bindings), and the concept the failure teaches (26.5's answer 8, via the [`concept_for_message`] lesson table: a report teaches only what it knows; unmatched messages get no footer).
-/// When the ring evicted events the report says so; a truncated history never poses as complete.
+/// Render a failure report from the ring; src resolves offsets to lines and quotes source.
 pub fn failure_report(ring: &EventRing, function: &str, src: &str) -> String {
     let mut out = String::new();
     out.push_str("— what happened —\n");
@@ -2983,7 +3000,7 @@ pub fn failure_report(ring: &EventRing, function: &str, src: &str) -> String {
             }
         }
     }
-    // 26.5's answer 8: the concept, linked from the failure's own words.
+    // 26.5: concept footer from the failure message
     if let Some(failure) = ring.events().iter().rev().find_map(|e| match e {
         LomEvent::Failure { message, .. } => Some(message.as_str()),
         _ => None,
@@ -2995,8 +3012,7 @@ pub fn failure_report(ring: &EventRing, function: &str, src: &str) -> String {
     out
 }
 
-/// Whether `next` continues a propagation group that began at `initial`: the message can be re-raised while the failing stack shrinks, and the call-return boundary may record the new shallower stack twice.
-/// An equal non-empty stack at the group's initial depth is a separate failure, not propagation; repeated empty stacks are allowed because the entry frame has no stored frame to pop.
+/// True when next continues a propagation group: nested equal stacks shrink; equal stack at initial depth is a new failure.
 fn is_unwind_continuation(initial: &[String], previous: &[String], next: &[String]) -> bool {
     if next.len() > previous.len() {
         return false;
@@ -3007,8 +3023,7 @@ fn is_unwind_continuation(initial: &[String], previous: &[String], next: &[Strin
     previous[..next.len()] == *next
 }
 
-/// The trimmed source line containing byte offset `off` (the report's quoted provenance).
-/// `None` when the offset is outside the source.
+/// Trimmed source line containing byte offset off.
 fn source_line_of(src: &str, off: usize) -> Option<String> {
     let off = off.min(src.len());
     let start = src[..off].rfind('\n').map(|i| i + 1).unwrap_or(0);
@@ -3017,7 +3032,6 @@ fn source_line_of(src: &str, off: usize) -> Option<String> {
     if line.is_empty() { None } else { Some(line.to_string()) }
 }
 
-/// The lesson matching a failure message, or `None` (the report teaches only what it knows and never guesses a concept).
 pub fn concept_for_message(message: &str) -> Option<&'static str> {
     let m = message.to_ascii_lowercase();
     if m.contains("past the end") || m.contains("cannot be negative") {
@@ -3045,43 +3059,31 @@ fn fmt_args(args: &[(String, String)]) -> String {
         .join(", ")
 }
 
-/// The 1-based line containing byte offset `off`.
 pub fn line_of(src: &str, off: usize) -> usize {
     src[..off.min(src.len())].bytes().filter(|b| *b == b'\n').count() + 1
 }
 
-/// The rendered step/value timeline from a dev run: `--trace`'s data (26.5: what the program did, in order, with the values it bound).
-/// Shares the ring with the failure report, so a trace and its post-mortem agree.
-/// Truncation is stated, never hidden (the same rule as the report).
+/// Timeline from a dev run's ring; truncation is stated.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TraceReport {
-    /// The steps in ring order: oldest first, newest last.
     pub steps: Vec<TraceStep>,
-    /// How many oldest events were evicted before these steps were recorded.
     pub dropped: usize,
-    /// The run's end: completed, or the failure/panic message.
     pub ended: String,
 }
 
-/// One timeline step: what the program did and the values it used.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TraceStep {
-    /// `ask` entered a function: the call and its arguments.
     Call { function: String, args: Vec<(String, String)> },
-    /// A binding was made (26.5's provenance: the value and its site).
     Bind { name: String, value: String, line: usize },
-    /// A function returned normally, with its returned value.
     FunctionExit {
         function: String,
         value: String,
     },
-    /// A failure was produced (handled or not; the trace shows the flow), with the frame that produced it and its active call stack.
     Failure {
         message: String,
         function: String,
         stack: Vec<String>,
     },
-    /// A task body was queued, began, ended, or the join completed.
     TaskSpawn {
         function: String,
         owner: String,
@@ -3097,6 +3099,60 @@ pub enum TraceStep {
     TaskJoin {
         count: usize,
     },
+}
+
+impl TraceStep {
+    /// One timeline line without trailing newline; index is 0-based.
+    pub fn render_line(&self, index: usize) -> String {
+        self.render_line_with(index, None)
+    }
+
+    fn render_line_with(&self, index: usize, repeated: Option<usize>) -> String {
+        match self {
+            TraceStep::Call { function, args } => {
+                format!("{:>4}. call {} ({})", index + 1, function, fmt_args(args))
+            }
+            TraceStep::Bind { name, value, line } => {
+                format!("{:>4}. bound `{name}` = {value} (line {line})", index + 1)
+            }
+            TraceStep::FunctionExit { function, value } => {
+                format!("{:>4}. `{function}` returned {value}", index + 1)
+            }
+            TraceStep::Failure { message, function, .. } => {
+                let mut line = format!("{:>4}. failure: {message} in `{function}`", index + 1);
+                if let Some(repeated) = repeated {
+                    if repeated > 1 {
+                        line.push_str(&format!(
+                            " (the same failure propagated through {repeated} recorded events)"
+                        ));
+                    }
+                }
+                line
+            }
+            TraceStep::TaskSpawn {
+                function,
+                owner,
+                keep_going,
+            } => format!(
+                "{:>4}. started a task `{function}` in `{owner}`{}",
+                index + 1,
+                if *keep_going { " (keep going)" } else { "" }
+            ),
+            TraceStep::TaskStart { function } => {
+                format!("{:>4}. the task `{function}` began", index + 1)
+            }
+            TraceStep::TaskEnd { function, failed } => format!(
+                "{:>4}. the task `{function}` {}",
+                index + 1,
+                if *failed { "failed" } else { "finished" }
+            ),
+            TraceStep::TaskJoin { count } => format!(
+                "{:>4}. waited for {count} task{}",
+                index + 1,
+                if *count == 1 { "" } else { "s" }
+            ),
+        }
+    }
 }
 
 impl std::fmt::Display for TraceReport {
@@ -3117,86 +3173,40 @@ impl std::fmt::Display for TraceReport {
             if i < skip_until {
                 continue;
             }
-            match step {
-                TraceStep::Call { function, args } => {
-                    writeln!(f, "{:>4}. call {} ({})", i + 1, function, fmt_args(args))?;
-                }
-                TraceStep::Bind { name, value, line } => {
-                    writeln!(f, "{:>4}. bound `{name}` = {value} (line {line})", i + 1)?;
-                }
-                TraceStep::FunctionExit { function, value } => {
-                    writeln!(f, "{:>4}. `{function}` returned {value}", i + 1)?;
-                }
-                TraceStep::Failure {
-                    message,
-                    function,
-                    stack,
-                } => {
-                    let mut repeated = 1;
-                    let initial_stack = stack;
-                    let mut previous_stack = stack;
-                    while let Some(TraceStep::Failure {
-                        message: next,
-                        stack: next_stack,
-                        ..
-                    }) = self.steps.get(i + repeated)
+            if let TraceStep::Failure {
+                message,
+                stack,
+                ..
+            } = step
+            {
+                let mut repeated = 1;
+                let initial_stack = stack;
+                let mut previous_stack = stack;
+                while let Some(TraceStep::Failure {
+                    message: next,
+                    stack: next_stack,
+                    ..
+                }) = self.steps.get(i + repeated)
+                {
+                    if next != message
+                        || !is_unwind_continuation(initial_stack, previous_stack, next_stack)
                     {
-                        if next != message
-                            || !is_unwind_continuation(initial_stack, previous_stack, next_stack)
-                        {
-                            break;
-                        }
-                        repeated += 1;
-                        previous_stack = next_stack;
+                        break;
                     }
-                    skip_until = i + repeated;
-                    write!(f, "{:>4}. failure: {message} in `{function}`", i + 1)?;
-                    if repeated > 1 {
-                        write!(
-                            f,
-                            " (the same failure propagated through {repeated} recorded events)"
-                        )?;
-                    }
-                    writeln!(f)?;
+                    repeated += 1;
+                    previous_stack = next_stack;
                 }
-                TraceStep::TaskSpawn {
-                    function,
-                    owner,
-                    keep_going,
-                } => {
-                    writeln!(
-                        f,
-                        "{:>4}. started a task `{function}` in `{owner}`{}",
-                        i + 1,
-                        if *keep_going { " (keep going)" } else { "" }
-                    )?;
-                }
-                TraceStep::TaskStart { function } => {
-                    writeln!(f, "{:>4}. the task `{function}` began", i + 1)?;
-                }
-                TraceStep::TaskEnd { function, failed } => {
-                    writeln!(
-                        f,
-                        "{:>4}. the task `{function}` {}",
-                        i + 1,
-                        if *failed { "failed" } else { "finished" }
-                    )?;
-                }
-                TraceStep::TaskJoin { count } => {
-                    writeln!(
-                        f,
-                        "{:>4}. waited for {count} task{}",
-                        i + 1,
-                        if *count == 1 { "" } else { "s" }
-                    )?;
-                }
+                skip_until = i + repeated;
+                writeln!(f, "{}", step.render_line_with(i, Some(repeated)))?;
+            } else {
+                writeln!(f, "{}", step.render_line(i))?;
             }
         }
         writeln!(f, "end: {}", self.ended)
     }
 }
 
-/// The run's end, stated in the timeline's own words. mir cannot see the interpreter, so the driver translates its outcome into this.
+/// Run end status for the timeline.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TraceEnd {
     Completed,
@@ -3204,7 +3214,6 @@ pub enum TraceEnd {
     Panicked(String),
 }
 
-/// Render the timeline from a dev run's ring and its end status.
 pub fn trace_report(ring: &EventRing, ended: &TraceEnd, src: &str) -> TraceReport {
     let steps = ring
         .events()
@@ -3259,10 +3268,9 @@ pub fn trace_report(ring: &EventRing, ended: &TraceEnd, src: &str) -> TraceRepor
     TraceReport { steps, dropped: ring.dropped(), ended }
 }
 
-// Verifier (§22.4)
+// verifier (22.4)
 
-/// Check the IR invariants: no unterminated blocks, dense ordered ids, only in-range edges.
-/// `lagom build --verify-ir` runs this (22.4).
+/// Check MIR invariants (22.4); run by `lagom build --verify-ir`.
 pub fn verify(prog: &MirProgram) -> Result<(), String> {
     for item in &prog.items {
         let f = match item {
@@ -3310,7 +3318,7 @@ pub fn verify(prog: &MirProgram) -> Result<(), String> {
     Ok(())
 }
 
-// Tests: the canonical corpus, lowered and verified
+// tests
 
 #[cfg(test)]
 mod tests {
@@ -3353,7 +3361,7 @@ mod tests {
         f.blocks.iter().flat_map(|b| b.instrs.iter()).collect()
     }
 
-    // hello world, end to end
+    // hello world
 
     #[test]
     fn hello_world_end_to_end() {
@@ -3365,7 +3373,6 @@ mod tests {
 
     #[test]
     fn hello_world_through_every_stage() {
-        // AST → sema → HIR → MIR on one canonical line.
         let src = "say \"hello world\"";
         let (ast, _) = parse(src);
         let h = hir::lower(check(&ast, src));
@@ -3450,7 +3457,6 @@ mod tests {
         );
         let f = main_of(&m);
         let test = f.blocks.iter().find(|b| b.label == "while test").unwrap();
-        // The body falls through back to the test (its own block when the body has no terminators).
         let body = f.blocks.iter().find(|b| b.label == "while body").unwrap();
         assert!(matches!(body.term, Term::Goto(t) if t == test.id), "body term: {:?}", body.term);
     }
@@ -3496,8 +3502,6 @@ mod tests {
             _ => unreachable!(),
         }
     }
-
-    // data
 
     #[test]
     fn list_and_index_read() {
@@ -3572,7 +3576,6 @@ mod tests {
         assert_eq!(f.local(problem).name, "problem");
         assert_eq!(f.local(problem).ty, Type::Text);
         assert_eq!(f.block(pad).label, "attempt catch");
-        // The failing function carries the Fail capability.
         let divf = m
             .items
             .iter()
@@ -3590,7 +3593,6 @@ mod tests {
         let m = build(
             "function risky business\n    can fail\n    fail with \"boom\"\nattempt risky business if it fails then\n    say \"caught\"\notherwise\n    say \"no\"",
         );
-        // The caller's main has one pad; the failing function's Fail has none inside itself.
         let f = main_of(&m);
         assert_eq!(f.catch_pads.len(), 1);
         let rf = m
@@ -3614,7 +3616,6 @@ mod tests {
 
     #[test]
     fn propagate_reaches_the_outer_pad() {
-        // `inner step` fails; `outer step` catches it with its own pad; the script body has no attempt at all.
         let m = build(
             "function inner step\n    can fail\n    fail with \"x\"\nfunction outer step\n    attempt inner step if it fails then\n        say \"zero\"\n    otherwise\n        say \"one\"\nouter step\nsay \"done\"",
         );
@@ -3638,8 +3639,6 @@ mod tests {
         );
         let f = main_of(&m);
         assert!(f.locals.iter().any(|l| l.name == "problem" && l.ty == Type::Text));
-        // `result` is a scope alias for the attempt's success value, the call-result local, not a separate local.
-        // The otherwise branch (the "attempt success" block) must `say` that local.
         let succ = f
             .blocks
             .iter()
@@ -3658,7 +3657,7 @@ mod tests {
         assert_eq!(f.local_ty(said), Type::Decimal, "the call's success value");
     }
 
-    // LOM: the pass, the ring, the report
+    // LOM
 
     #[test]
     fn dev_instrumentation_adds_probes_release_adds_none() {
@@ -3830,7 +3829,6 @@ mod tests {
         assert!(matches!(ring.events()[0], LomEvent::Bind { ref name, .. } if name == "b"));
     }
 
-    /// M2: the report quotes each binding's own source line, so provenance is in source words, not bare line numbers (26.5's "in source words").
     #[test]
     fn failure_report_quotes_each_bindings_source_line() {
         let src = "make bottom equal to 0\nsay bottom";
@@ -3845,7 +3843,6 @@ mod tests {
         assert!(report.contains("`bottom` became 0 (line 1): `make bottom equal to 0`"), "{report}");
     }
 
-    /// M2: a truncated ring says so; the report never poses as complete.
     #[test]
     fn truncated_ring_is_reported_not_hidden() {
         let src = "say 1";
@@ -3862,8 +3859,6 @@ mod tests {
         assert!(report.contains("6 oldest events were dropped"), "{report}");
     }
 
-    /// M2: 26.5's answer 8.
-    /// The report links the concept the failure teaches, and stays silent for messages no lesson matches.
     #[test]
     fn failure_report_links_the_concept_only_when_known() {
         let src = "say 1";
@@ -3894,7 +3889,6 @@ mod tests {
         assert!(report.contains("in `divide`"), "{report}");
     }
 
-    /// Task lifecycle events render in both the failure report and the timeline, with the spawn's supervision mode and the end's failure.
     #[test]
     fn task_events_render_in_reports_and_traces() {
         let src = "start a task\n";
@@ -3946,7 +3940,6 @@ mod tests {
 
     #[test]
     fn verifier_rejects_open_blocks() {
-        // All `build` fixtures already ran `verify`; prove the negative too.
         let mut prog = build("say 1");
         let f = match &mut prog.items[0] {
             MirItem::Main(f) => f,
@@ -3966,8 +3959,6 @@ mod tests {
     }
 }
 
-// Deep coverage tests: helpers, lowering shapes, verification, and LOM.
-// Every assertion pins exact values so a flipped operator or mapping fails loudly.
 #[cfg(test)]
 mod deep_tests {
     use super::*;
@@ -4070,7 +4061,6 @@ mod deep_tests {
             .collect()
     }
 
-    // ---- helper methods on MIR types ----
 
     #[test]
     fn foreign_parameter_predicates_classify_integer_decimal_and_string() {
@@ -4189,7 +4179,6 @@ mod deep_tests {
         assert_ne!(LomConfig::DEV, LomConfig::RELEASE);
     }
 
-    // ---- every binary operator ----
 
     #[test]
     fn plus_lowers_to_add() {
@@ -4320,7 +4309,6 @@ mod deep_tests {
         assert_eq!(unops_in(&m), vec![(UnOp::Not, Operand::Bool(false))]);
     }
 
-    // ---- builtin lowering shapes ----
 
     #[test]
     fn text_ops_lower_to_three_distinct_variants() {
@@ -4449,7 +4437,6 @@ mod deep_tests {
         assert!(saw_sort, "expected SortList");
     }
 
-    // ---- collections and structures ----
 
     #[test]
     fn list_map_and_pair_literals_lower_with_exact_elements() {
@@ -4601,7 +4588,6 @@ mod deep_tests {
         assert_eq!(plain.as_deref(), Some("no gaps"), "a non-interpolated text literal stays a plain Copy");
     }
 
-    // ---- file, json, and network ops ----
 
     #[test]
     fn file_ops_lower_to_all_six_variants_with_arguments() {
@@ -4727,7 +4713,7 @@ otherwise
             })
             .collect();
         assert_eq!(ops.len(), 9, "all nine network operations lower: {ops:?}");
-        // Block layout interleaves attempt pads, so pin the multiset of operations.
+        // pin the multiset of ops: attempt pads interleave blocks
         for (op, want) in [
             (NetOp::Listen, 1),
             (NetOp::Accept, 1),
@@ -4741,7 +4727,6 @@ otherwise
         }
     }
 
-    // ---- control flow and match ----
 
     #[test]
     fn if_chain_builds_body_test_and_join_blocks() {
@@ -4784,7 +4769,6 @@ otherwise
             }
             other => panic!("loop test term: {other:?}"),
         }
-        // The condition compares counter against literal count, from zero.
         let test_ops = instrs(f)
             .into_iter()
             .filter(|i| matches!(i, Instr::Binary { op: BinOp::Less, .. }))
@@ -4916,7 +4900,6 @@ repeat for each turn in walk
             })
             .collect();
         assert_eq!(equals.len(), 2, "one equality test per literal arm: {equals:?}");
-        // Arm bodies jump to match join; otherwise block also jumps to join.
         let join = f.blocks.iter().find(|b| b.label == "match join").unwrap();
         for label in ["match arm 0 body", "match arm 1 body", "match otherwise"] {
             let b = f.blocks.iter().find(|b| b.label == label).unwrap();
@@ -4958,7 +4941,6 @@ say describe c"#,
         let labels: Vec<&str> = d.blocks.iter().map(|b| b.label.as_str()).collect();
         assert!(labels.contains(&"match arm 0 body"), "{labels:?}");
         assert!(labels.contains(&"match arm 1 body"), "{labels:?}");
-        // The radius binding is a source local copied from the field read.
         let r = d.locals.iter().find(|l| l.name == "r").expect("radius binding");
         assert!(!r.mutable);
         assert_eq!(r.ty, Type::Error, "destructured binding copies the untyped temp in MIR");
@@ -4986,7 +4968,6 @@ say describe c"#,
         assert!(labels.contains(&"match arm 1 body"), "{labels:?}");
     }
 
-    // ---- attempts and checks ----
 
     #[test]
     fn attempt_if_it_fails_builds_try_success_catch_and_join_blocks() {
@@ -5096,7 +5077,7 @@ otherwise
             }
             other => panic!("pad term: {other:?}"),
         }
-        // `result` is the successful call's local, typed as the callee's return.
+        // result aliases the call result local
         let ret = half
             .blocks
             .iter()
@@ -5222,7 +5203,6 @@ otherwise
         assert!(ops.contains(&BinOp::And));
     }
 
-    // ---- functions, lambdas, combinators, tasks ----
 
     #[test]
     fn function_metadata_records_capabilities_and_export_flags() {
@@ -5488,7 +5468,7 @@ say "after""#,
             .filter_map(|(idx, i)| matches!(i, Instr::DrainTasks { .. }).then_some(idx))
             .collect();
         assert_eq!(drains.len(), 1, "implicit join at exit when no explicit wait");
-        // The implicit drain is emitted just before the function's implicit return, after the last statement.
+        // implicit drain precedes the implicit return
         let last_say = instrs(f)
             .into_iter()
             .enumerate()
@@ -5545,7 +5525,6 @@ say receive from ch"#,
         assert!(chan_local.is_some());
     }
 
-    // ---- classes, interfaces, ownership, FFI ----
 
     #[test]
     fn class_object_lowering_builds_objects_and_methods() {
@@ -5950,7 +5929,6 @@ say c"#,
         assert!(instrs(main_of(&m)).iter().any(|i| matches!(i, Instr::StructNew { name, .. } if name == "circle")));
     }
 
-    // ---- verifier invariants ----
 
     fn block_with(id: usize, label: &str, term: Term) -> Block {
         Block { id: BlockId(id), label: label.to_string(), instrs: vec![], term, pad_on_fail: None }
@@ -6089,7 +6067,6 @@ say c"#,
         assert!(verify(&program_with(MirItem::Function(f))).is_ok());
     }
 
-    // ---- LOM instrumentation, ring, reports, traces ----
 
     fn count_events(prog: &MirProgram) -> usize {
         all_instrs(prog).into_iter().filter(|i| is_event(i)).count()
@@ -6224,7 +6201,7 @@ say c"#,
         let beta = main.locals.iter().find(|l| l.name == "beta").unwrap();
         assert_eq!(binds[0].1, alpha.span.start);
         assert_eq!(binds[1].1, beta.span.start);
-        // Every EventBind immediately follows the Copy that produced its value.
+        // EventBind follows its Copy
         for b in &main.blocks {
             for (idx, i) in b.instrs.iter().enumerate() {
                 if matches!(i, Instr::EventBind { .. }) {
@@ -6275,10 +6252,8 @@ attempt risky if it fails then
         let release_added = instrument(&mut prog, LomConfig::RELEASE);
         assert_eq!(release_added, 0);
         assert_eq!(count_events(&prog), 0, "release removes every probe");
-        // Idempotent: a second release pass changes nothing.
         assert_eq!(instrument(&mut prog, LomConfig::RELEASE), 0);
         assert_eq!(count_events(&prog), 0);
-        // Dev can still add probes again afterwards.
         let again = instrument(&mut prog, LomConfig::DEV);
         assert!(again > 0);
         assert_eq!(count_events(&prog), again);
@@ -6372,7 +6347,6 @@ attempt risky if it fails then
             out,
             "— what happened —\nin `main`, a failure was not handled.\n(no recorded events — the failure happened before any binding was recorded.)\n"
         );
-        // A zero-capacity ring drops events but is still empty: it takes the empty path.
         let mut zero = EventRing::new(0);
         zero.push(LomEvent::failure("boom"));
         assert_eq!(zero.dropped(), 1);
@@ -6437,7 +6411,7 @@ attempt risky if it fails then
     #[test]
     fn failure_report_groups_only_true_unwind_continuations() {
         let src = "say 1";
-        // Propagation: deep -> shallow -> root; grouped as one.
+        // propagation: deep -> shallow -> root; grouped as one
         let mut chain = EventRing::new(8);
         chain.push(LomEvent::Failure { message: "boom".into(), function: "inner".into(), stack: vec!["outer".into(), "inner".into()] });
         chain.push(LomEvent::Failure { message: "boom".into(), function: "outer".into(), stack: vec!["outer".into()] });
@@ -6446,21 +6420,18 @@ attempt risky if it fails then
         assert_eq!(out.matches("it failed with: boom").count(), 1, "{out}");
         assert!(out.contains("(the same failure propagated through 3 recorded events)"), "{out}");
 
-        // Growing stack: new failure, not propagation.
         let mut growing = EventRing::new(8);
         growing.push(LomEvent::Failure { message: "boom".into(), function: "inner".into(), stack: vec!["inner".into()] });
         growing.push(LomEvent::Failure { message: "boom".into(), function: "inner".into(), stack: vec!["outer".into(), "inner".into()] });
         let out = failure_report(&growing, "main", src);
         assert_eq!(out.matches("it failed with: boom").count(), 2, "{out}");
 
-        // Same depth, non-prefix: new failure.
         let mut other = EventRing::new(8);
         other.push(LomEvent::Failure { message: "boom".into(), function: "f".into(), stack: vec!["a".into(), "b".into()] });
         other.push(LomEvent::Failure { message: "boom".into(), function: "g".into(), stack: vec!["x".into()] });
         let out = failure_report(&other, "main", src);
         assert_eq!(out.matches("it failed with: boom").count(), 2, "{out}");
 
-        // Different message breaks a group.
         let mut messages = EventRing::new(8);
         messages.push(LomEvent::failure("first"));
         messages.push(LomEvent::failure("second"));
@@ -6504,7 +6475,7 @@ attempt risky if it fails then
         assert!(out.contains("it failed with: divide by zero\n"), "{out}");
         assert!(out.contains("— the concept —\ndividing by zero has no answer — check the bottom value before dividing\n"), "{out}");
 
-        // The footer comes from the LAST failure, not an earlier one.
+        // footer uses the last failure
         let mut last_unknown = EventRing::new(8);
         last_unknown.push(LomEvent::failure("divide by zero"));
         last_unknown.push(LomEvent::Bind { name: "x".into(), value: "1".into(), site: 0 });

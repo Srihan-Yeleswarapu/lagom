@@ -2,19 +2,12 @@
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
 //! The Lagom Observability Model (§26.5), M0 public surface.
-//!
-//! Spec anchors: 00 §26.5 (the event ring, provenance records, and the failure report), D-32 (LOM failure report v1 at M0, on the interpreter backend), and doc 13 §5 (`lagom_lom`: "event ring, provenance records, failure report, the interpreter hook").
-//!
-//! The M0 implementation keeps the ring's storage in `lagom_mir`, because the IR layer owns the event vocabulary its probes emit.
-//! This crate is the facade for it: one stable import surface for the driver, the runtime shim, and the tests.
-//! The §26.5 contract (bounded ring, provenance records, the same failure-report renderer on the interpreter and the native runtime) is named here.
+//! Spec anchor: 00 §26.5, D-32, doc 13 §5. The ring lives in `lagom_mir`.
 
 pub use lagom_mir::{
     failure_report, instrument, line_of, EventRing, LomConfig, LomEvent,
 };
 
-/// The lesson write-up linked from the failure report.
-/// 26.5's answer 8 ("the concept") comes from the `lagom explain` pipeline; the runtime links the lesson whose content the failure names.
 pub fn concept_link(code: &str) -> Option<&'static str> {
     match code {
         "index" | "bounds" => Some(
@@ -36,8 +29,6 @@ pub fn concept_link(code: &str) -> Option<&'static str> {
     }
 }
 
-/// Add the concept footer to a rendered report when the failure message matches a known lesson (26.5's answer 8).
-/// Appends nothing when no lesson matches.
 pub fn with_concept_link(report: &str, message: &str) -> String {
     let m = message.to_ascii_lowercase();
     let code = if m.contains("past the end") || m.contains("negative") {
@@ -59,11 +50,9 @@ pub fn with_concept_link(report: &str, message: &str) -> String {
     }
 }
 
-/// The ring capacity M0 ships with.
-/// 26.5's bounded ring means the report shows the last `capacity` events; memory does not grow with the run.
+/// Capacity of the bounded event ring (26.5).
 pub const RING_CAPACITY: usize = 256;
 
-/// A fresh dev-mode ring with the M0 capacity.
 pub fn dev_ring() -> EventRing {
     EventRing::new(RING_CAPACITY)
 }
@@ -171,8 +160,6 @@ say doubled
         assert!(report.contains("it failed with: you divided by zero"), "{report}");
     }
 
-    /// 26.5's answer 8: the concept footer names the lesson the failure teaches.
-    /// It stays absent for messages no lesson matches.
     #[test]
     fn known_failures_link_their_concept_and_unknown_ones_stay_honest() {
         let hit = with_concept_link("— what happened —\n", "index 5 is past the end of this list (2 items).");
@@ -306,14 +293,14 @@ mod extra_tests {
 
     #[test]
     fn with_concept_link_uses_first_matching_trigger_in_priority_order() {
-        // A message that matches both index and divide links the index lesson.
+        // priority: index beats divide
         let out = with_concept_link("r", "negative index and divide by zero");
         assert!(out.contains(concept_link("index").unwrap()), "{out}");
         assert!(!out.contains(concept_link("divide").unwrap()), "{out}");
-        // convert beats divide when both appear.
+        // priority: convert beats divide
         let out = with_concept_link("r", "not a number and divide by zero");
         assert!(out.contains(concept_link("convert").unwrap()), "{out}");
-        // divide beats ask when both appear.
+        // priority: divide beats ask
         let out = with_concept_link("r", "divide by zero then end of input");
         assert!(out.contains(concept_link("divide").unwrap()), "{out}");
     }

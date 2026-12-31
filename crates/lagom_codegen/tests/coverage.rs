@@ -1,9 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! Deep coverage for the Cranelift backend contract: every language area,
-//! every operator, target validation, dev/release differences, and
-//! deterministic emission.
+//! Deep coverage for the Cranelift backend contract.
 
 use lagom_codegen::compile;
 use lagom_lir::LirProgram;
@@ -550,6 +548,7 @@ fn cross_compilation_succeeds_for_each_supported_architecture() {
     for triple in [
         "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
+        "riscv64gc-unknown-linux-gnu",
         "x86_64-apple-darwin",
         "aarch64-apple-darwin",
         "x86_64-pc-windows-msvc",

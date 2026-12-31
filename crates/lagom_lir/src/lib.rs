@@ -2,100 +2,120 @@
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
 //! The Lagom LIR (backend-neutral machine shape), M0 subset.
-//!
-//! Spec anchor: 00 §22.3 (LIR: "backend-neutral machine shape"), §23 (the Cranelift backend consumes LIR), doc 08 (the one-LIR-many-backends rule).
-//!
-//! The M0 shape is deliberately small: the backend contract is "one LIR op = one lowering decision", never "re-derive semantics":
-//!
-//! - Slots replace MIR locals: an index into the frame (params first, then locals). The frame is an array of values, every slot always initialized (`nothing` for fall-through paths; the MIR verifier's implicit-return guarantee).
-//! - Control flow is explicit: blocks + terminators straight from MIR's CFG (LIR does not re-derive loops or pads).
-//! - Everything runtime-shaped is precomputed: interned string constants (addressable in the data section), numeric op discriminants, and the 1-based source line of every span (traps render without touching the source).
-//! - The error model is a return flag (13.1): a call site's `failed` boolean drives the branch to the pad; `Fail { catch: None }` becomes `ReturnFailed`; the flag propagates up the frame chain untouched.
+//! Spec anchor: 00 §22.3, §23; doc 08. One LIR op = one lowering decision.
 
 use lagom_diagnostics::Span;
 use lagom_mir::MirProgram;
 
-// Program structure
+// program structure
 
 #[derive(Debug, Clone)]
 pub struct LirProgram {
     pub functions: Vec<LirFunction>,
-    /// Interned string constants, in stable order (data-section layout).
+    // interned strings; order is the data-section layout
     pub strings: Vec<String>,
-    /// Structures in declaration order (field registration at program start).
     pub structs: Vec<(String, Vec<String>)>,
-    /// 10.4 finalizers: `(class name, deinit function name)` in declaration order: registered with the runtime at program start so objects of the class run the function at their last-reference drop.
+    // 10.4: (class, deinit function), registered at startup
     pub deinits: Vec<(String, String)>,
-    /// 12.3/10.6: interface → `(class, method callee)` entries, the vtables backing body-side dispatch on constrained parameters.
+    // 12.3/10.6: interface -> (class, callee) vtables
     pub iface_dispatch: Vec<(String, Vec<(String, String)>)>,
-    /// The function name invoked by the entry shim's `lagom_main`.
     pub entry: String,
-    /// 17.3: the C-ABI exports, in declaration order.
-    /// Codegen emits one wrapper each; `lagom build --library` writes the matching header.
+    // 17.3: C-ABI exports; codegen emits one wrapper each
     pub exports: Vec<LirExport>,
+    // 17.3/M4: fixed-layout exported structures crossing the C boundary
+    pub export_structs: Vec<LirExportStruct>,
 }
 
-/// 17.3: the C type an exported signature position carries.
-/// The bridge is deliberately small: C's integer, its double, and a NUL-terminated string.
-pub use lagom_ast::c_symbol;
+/// 17.3/M4: one `export structure` layout for the C header and boundary wrappers.
+#[derive(Debug, Clone)]
+pub struct LirExportStruct {
+    pub name: String,
+    pub size: i64,
+    pub align: i64,
+    pub packed: Option<i64>,
+    pub fields: Vec<LirExportField>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LirExportField {
+    pub name: String,
+    pub offset: i64,
+    pub size: i64,
+    pub kind: LirFieldKind,
+}
+
+/// 17.3/M4: fixed-width field kinds at the export boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LirFieldKind {
+    Unsigned(u32),
+    Signed(u32),
+    Decimal(u32),
+}
+
+fn lir_field_kind(k: lagom_mir::CFieldKind) -> LirFieldKind {
+    match k {
+        lagom_mir::CFieldKind::Unsigned(bits) => LirFieldKind::Unsigned(bits),
+        lagom_mir::CFieldKind::Signed(bits) => LirFieldKind::Signed(bits),
+        lagom_mir::CFieldKind::Decimal(bits) => LirFieldKind::Decimal(bits),
+    }
+}
+
+
+/// 17.3: C types and identifiers at the export boundary.
+pub use lagom_ast::{c_export_struct_symbol, c_identifier, c_symbol};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportAbi {
-    /// `C number`: `int64_t` by value.
     Number,
-    /// `C decimal`: `double` by value.
     Decimal,
-    /// `C string`: `const char *` in, owned `char *` out.
     Text,
+    /// Index into `LirProgram::export_structs`.
+    Struct(usize),
 }
 
 impl ExportAbi {
-    /// The C spelling used in the generated header.
     pub fn c_type(self, param: bool) -> &'static str {
         match self {
             ExportAbi::Number => "int64_t",
             ExportAbi::Decimal => "double",
             ExportAbi::Text if param => "const char *",
             ExportAbi::Text => "char *",
+            ExportAbi::Struct(_) => "void *",
         }
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct LirExport {
-    /// The internal Lagom function the wrapper calls.
     pub function: String,
-    /// The public C symbol (`lagom add` -> `lagom_add`).
+    // public C symbol (lagom add -> lagom_add)
     pub symbol: String,
     pub params: Vec<ExportAbi>,
     pub ret: ExportAbi,
 }
 
 impl LirProgram {
-    /// The data-section offset of an interned string.
     pub fn string_offset(&self, id: StrId) -> usize {
         self.strings[..id.0].iter().map(|s| s.len() + 1).sum()
     }
 }
 
-/// A handle into [`LirProgram::strings`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StrId(pub usize);
 
 #[derive(Debug, Clone)]
 pub struct LirFunction {
     pub name: String,
-    /// The interned name (probe and report strings use it).
     pub name_id: StrId,
     pub params: usize,
-    /// `None` = a script/test body (returns no value).
+    // None = script/test body (returns nothing)
     pub ret: Option<()>,
     pub can_fail: bool,
     pub slots: usize,
-    /// Interned names of the source bindings, in slot order (LOM probes).
+    // source binding names per slot (LOM probes)
     pub slot_names: Vec<Option<StrId>>,
     pub blocks: Vec<LirBlock>,
-    /// Attempt landing pads: `(pad block, slot receiving the message)`.
+    // (pad block, message slot)
     pub catch_pads: Vec<(BlockId, SlotId)>,
 }
 
@@ -104,26 +124,19 @@ pub struct LirBlock {
     pub label: String,
     pub instrs: Vec<LirInstr>,
     pub term: LirTerm,
-    /// Where a failure raised by an instruction in this block goes.
+    // pad for instruction failures; None = propagates out
     pub pad_on_fail: Option<BlockId>,
 }
 
-// Operands
+// operands
 
-/// A value source: a slot read or an immediate.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LirOperand {
-    /// An immediate number (payload = bits as i64).
     Int(i64),
-    /// An immediate decimal (payload = f64 bits).
     FloatBits(i64),
-    /// An immediate boolean.
     Bool(bool),
-    /// The option sentinel.
     Nothing,
-    /// An immediate string constant.
     Str(StrId),
-    /// A frame slot read.
     Slot(SlotId),
 }
 
@@ -133,28 +146,22 @@ impl LirOperand {
     }
 }
 
-/// A frame slot index (params first, then locals: the frame layout).
+/// Frame slot index; params first, then locals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SlotId(pub usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockId(pub usize);
 
-// Instructions: one op per lowering decision
+// instructions
 
 #[derive(Debug, Clone)]
 pub enum LirInstr {
-    /// `dest = operand` (a binding copy; values deep-clone via `rt_clone`).
     Copy { dest: SlotId, value: LirOperand, span: Span },
-    /// `dest = op operand` (op: 0 neg, 1 not).
     Unary { dest: SlotId, op: i64, operand: LirOperand, line: i64 },
-    /// `dest = left op right` (op: the `lagom_mir::BinOp` discriminant).
     Binary { dest: SlotId, op: i64, left: LirOperand, right: LirOperand, line: i64 },
-    /// `dest = callee(args…)`: a user call; the failed flag is explicit.
     Call { dest: SlotId, callee: String, args: Vec<LirOperand>, line: i64 },
-    /// 17.2: a direct C call.
-    /// The symbol is extern; the driver links the declared library.
-    /// Only C number/C decimal shapes reach LIR (the driver refuses string signatures for the native backend).
+    // 17.2: direct C call; symbol linked by the driver
     CallForeign {
         dest: SlotId,
         symbol: String,
@@ -165,8 +172,7 @@ pub enum LirInstr {
         ret_string: bool,
         line: i64,
     },
-    /// `dest = iface <I> <m>(receiver, args…)` (12.3/10.6): vtable dispatch on the receiver's runtime class, the native counterpart of the interpreter's `iface_dispatch` lookup.
-    /// Failure rides the out triple like [`LirInstr::Call`].
+    // 12.3/10.6: vtable dispatch on the receiver's runtime class
     CallIface {
         dest: SlotId,
         iface: String,
@@ -174,97 +180,80 @@ pub enum LirInstr {
         args: Vec<LirOperand>,
         line: i64,
     },
-    /// `say value`.
     Say { value: LirOperand, line: i64 },
-    /// `dest = ask question`.
     Ask { dest: SlotId, question: LirOperand, line: i64 },
-    /// `dest = Name { field: value, … }`.
     StructNew { dest: SlotId, name: StrId, fields: Vec<(StrId, LirOperand)>, line: i64 },
-    /// `dest = a new Name with field value …` (10.2): an ARC'd reference object: shared by every alias, fields mutable in place (9.3).
+    // 9.3: shared, mutable reference object
     ObjectNew { dest: SlotId, name: StrId, fields: Vec<(StrId, LirOperand)>, line: i64 },
-    /// `dest = base.field` (field as an interned name).
     FieldGet { dest: SlotId, base: LirOperand, field: StrId, line: i64 },
-    /// `base.field = value`: the base slot receives the rebuilt box.
     FieldSet { base: SlotId, field: StrId, value: LirOperand, line: i64 },
-    /// `dest = base[index]`: list index read or map key lookup.
     IndexGet { dest: SlotId, base: LirOperand, index: LirOperand, line: i64 },
-    /// `dest = map[index]` by insertion position (map iteration).
+    // map read by insertion position
     MapEntryAt { dest: SlotId, map: LirOperand, index: LirOperand, line: i64 },
-    /// `base[index] = value`.
     IndexSet { base: SlotId, index: LirOperand, value: LirOperand, line: i64 },
-    /// `dest = [a, b, …]`.
     ListNew { dest: SlotId, elements: Vec<LirOperand>, line: i64 },
-    /// `dest = { k: v, … }`.
     MapNew { dest: SlotId, entries: Vec<(LirOperand, LirOperand)>, line: i64 },
-    /// `dest = (a, b)`.
     PairNew { dest: SlotId, first: LirOperand, second: LirOperand, line: i64 },
-    /// `dest = lit₁ val₁ … `: interpolation built by runtime chaining.
     Format { dest: SlotId, parts: Vec<FormatPart>, line: i64 },
-    /// `dest = convert value` (conv: 0 number, 1 decimal, 2 text).
+    // conv: 0 number, 1 decimal, 2 text
     Convert { dest: SlotId, conv: i64, value: LirOperand, line: i64 },
-    /// `dest = random from lo to hi`.
     Random { dest: SlotId, lo: LirOperand, hi: LirOperand, line: i64 },
-    /// `dest = first of list`.
     FirstOf { dest: SlotId, list: LirOperand, line: i64 },
-    /// `dest = size of value`.
     SizeOf { dest: SlotId, value: LirOperand, line: i64 },
-    /// `dest = join list`.
     Join { dest: SlotId, list: LirOperand, line: i64 },
-    /// `dest = op value` (op: 0 uppercase, 1 lowercase, 2 trim).
+    // op: 0 uppercase, 1 lowercase, 2 trim
     TextOp { dest: SlotId, op: i64, value: LirOperand, line: i64 },
-    /// `dest = op value` (op: 0 square root, 1 floor).
+    TextReplace { dest: SlotId, text: LirOperand, old: LirOperand, new: LirOperand, line: i64 },
+    // op: 0 square root, 1 floor
     MathOp { dest: SlotId, op: i64, value: LirOperand, line: i64 },
-    /// `check that value`: a failed check crashes with G-4's comparison rendering (has_cmp/cmp_op carry the operands when the checked expression was a comparison).
+    // 5.1: cmp carries both sides for the G-4 failure message
     Check { value: LirOperand, has_cmp: bool, cmp_op: i64, left: LirOperand, right: LirOperand, line: i64 },
 
-    // M1 (7.12/8.5/11/19.1): one LIR op per MIR op.
-    // The lowering decision is already made upstream; these are pure carriers.
-    /// `dest = the variant tag of value` (7.12): the variant name as text; `nothing` for the option sentinel.
+    // 7.12: variant name; nothing for the option sentinel
     VariantTag { dest: SlotId, value: LirOperand, line: i64 },
-    /// `dest = pair.first | pair.second`.
     PairGet { dest: SlotId, pair: LirOperand, second: bool, line: i64 },
-    /// `dest = closure(function, [captures…])`.
     MakeClosure { dest: SlotId, function: StrId, captures: Vec<LirOperand>, line: i64 },
-    /// `dest = f(args…)` applying a closure value (11.1); can fail.
     CallClosure { dest: SlotId, f: LirOperand, args: Vec<LirOperand>, line: i64 },
-    /// `start a task` (14.2): enqueue the closure value at `f`.
     SpawnTask { f: LirOperand, keep_going: bool, line: i64 },
-    /// `wait for all tasks` / the region's implicit join (14.2).
     DrainTasks { line: i64 },
-    /// `send value to channel` (14.3).
     SendChannel { value: LirOperand, channel: LirOperand, line: i64 },
-    /// `dest = receive from channel` (14.3); can fail on still-empty.
+    // 14.3: can fail on empty
     ReceiveChannel { dest: SlotId, channel: LirOperand, line: i64 },
-    /// `dest = a channel of T` (14.3).
     NewChannel { dest: SlotId, line: i64 },
-    /// `dest = map/keep list with f` (which selects the op).
+    Alloc { dest: SlotId, size: LirOperand, line: i64 },
+    Dealloc { ptr: LirOperand, line: i64 },
+    // byte = 1-byte store; otherwise 8-byte number
+    StoreRaw { ptr: LirOperand, value: LirOperand, byte: bool, line: i64 },
+    LoadByte { dest: SlotId, ptr: LirOperand, line: i64 },
+    ArenaEnter { line: i64 },
+    ArenaExit { line: i64 },
+    ArenaFreeAll { line: i64 },
+    AtomicNew { dest: SlotId, boolean: bool, line: i64 },
+    AtomicLoad { dest: SlotId, target: LirOperand, line: i64 },
+    AtomicStore { target: LirOperand, value: LirOperand, line: i64 },
+    AtomicUpdate { target: LirOperand, delta: LirOperand, line: i64 },
+    AtomicCompareExchange { dest: SlotId, target: LirOperand, expected: LirOperand, replacement: LirOperand, line: i64 },
     MapList { dest: SlotId, list: LirOperand, f: LirOperand, is_map: bool, line: i64 },
-    /// `dest = combine list start f`.
     CombineList { dest: SlotId, list: LirOperand, start: LirOperand, f: LirOperand, line: i64 },
-    /// `dest = text split by sep`.
     SplitText { dest: SlotId, text: LirOperand, sep: LirOperand, line: i64 },
-    /// `dest = sorted list`.
     SortList { dest: SlotId, list: LirOperand, line: i64 },
-    /// `dest = json from text`; can fail.
     JsonParse { dest: SlotId, text: LirOperand, line: i64 },
-    /// `dest = json text from value`; cannot fail.
     JsonFormat { dest: SlotId, value: LirOperand, line: i64 },
-    /// File ops (§19.1; op: 0 read, 1 write, 2 append, 3 delete, 4 exists, 5 size).
-    /// All but `exists` can fail.
+    // M4 batteries: CSV, environment, clocks, UTC timestamps
+    CsvParse { dest: SlotId, text: LirOperand, line: i64 },
+    CsvFormat { dest: SlotId, rows: LirOperand, line: i64 },
+    EnvGet { dest: SlotId, name: LirOperand, line: i64 },
+    EnvAll { dest: SlotId, line: i64 },
+    TimeNow { dest: SlotId, monotonic: bool, line: i64 },
+    FormatUtc { dest: SlotId, millis: LirOperand, line: i64 },
+    // 19.1: 0 read, 1 write, 2 append, 3 delete, 4 exists, 5 size; all but exists can fail
     FileOp { dest: SlotId, op: i64, a: LirOperand, b: Option<LirOperand>, line: i64 },
-    /// Network operations (M2: the sockets/HTTP surface; handles are numbers).
-    /// `op`: 0 listen, 1 port, 2 accept, 3 connect, 4 put, 5 take, 6 close.
-    /// Same arg shape as `FileOp`.
+    // 0 listen, 1 port, 2 accept, 3 connect, 4 put, 5 take, 6 close
     NetOp { dest: SlotId, op: i64, a: LirOperand, b: Option<LirOperand>, line: i64 },
 
-    // LOM probes (§26.5): dev builds emit these; release builds drop them in this very lowering (the release-identity boundary).
-    /// Function-entry probe with argument snapshots.
     LomEntry { function: StrId, args: Vec<(StrId, LirOperand)> },
-    /// Function-exit probe with the returned value's snapshot.
     LomExit { function: StrId, value: LirOperand },
-    /// Binding-record probe (`site` = byte offset for the line number).
     LomBind { name: StrId, value: LirOperand, site: i64 },
-    /// Failure-record probe (before a `Fail` term / routed failure).
     LomFail { message: LirOperand },
 }
 
@@ -274,29 +263,24 @@ pub enum FormatPart {
     Value(LirOperand),
 }
 
-// Terminators
+// terminators
 
 #[derive(Debug, Clone)]
 pub enum LirTerm {
     Goto(BlockId),
-    /// `if cond → then, else otherwise` (a non-boolean condition is a crash inside rt's helper; impossible in checked programs).
     Branch { cond: LirOperand, then: BlockId, otherwise: BlockId },
     Break(BlockId),
     Continue(BlockId),
-    /// `gives back value`: `Nothing` for script bodies.
     Return(LirOperand),
-    /// `fail with message` with no enclosing pad: propagate the failure to the caller (the failed flag; the message stays in the fail slot).
+    // no pad: propagate with the failed flag
     ReturnFailed { message: LirOperand, line: i64 },
-    /// `fail with message` into this function's pad.
     FailInFrame { message: LirOperand, catch: BlockId },
-    /// Unreachable in verified programs (kept for round-trips).
     Unreachable,
 }
 
-// The lowering (MIR → LIR)
+// lowering: MIR -> LIR
 
-/// Lower a verified MIR program to LIR.
-/// `dev` selects the LOM probe policy (§26.5): dev builds keep the probes, release builds never emit them; the release-identity boundary is this parameter, a compile-time choice.
+/// Lower verified MIR to LIR; dev selects the LOM probe policy (26.5).
 pub fn lower(prog: &MirProgram, dev: bool) -> LirProgram {
     let mut inr = Interner::new();
 
@@ -306,10 +290,8 @@ pub fn lower(prog: &MirProgram, dev: bool) -> LirProgram {
         .map(|s| (s.name.clone(), s.fields.iter().map(|(n, _)| n.clone()).collect()))
         .collect();
 
-    // S-12/D-32: `test` blocks run on the interpreter backend (`lagom test`), never in native code.
-    // LIR carries the script and functions only, so `lagom build`/`lagom run` are unaffected by tests and the entry is always the script body.
-    // 17.2: foreign calls lower to direct external calls.
-    // The signature is reduced to the one distinction codegen needs: number vs decimal.
+    // S-12/D-32: test blocks stay on the interpreter
+    // 17.2: C calls keep only the number/decimal distinction codegen needs
     let foreign: std::collections::HashMap<String, ForeignSig> = prog
         .foreign
         .iter()
@@ -336,11 +318,38 @@ pub fn lower(prog: &MirProgram, dev: bool) -> LirProgram {
         }
     }
 
-    // The entry: the script body only.
-    // A program with no top-level statements (a library of functions, or tests only) has no script to run; the native binary initializes the runtime and exits 0 (tests stay on the interpreter per S-12).
-    // 17.3: exported functions become C wrappers.
-    // Sema has already refused anything outside the bridge types, so a missing ABI mapping here is a compiler bug.
-    // Fail loudly instead of silently emitting a header and a library that omit a symbol the program declared.
+    // entry is the script body; a library has none
+    let export_structs: Vec<LirExportStruct> = prog
+        .structs
+        .iter()
+        .filter(|s| s.exported)
+        .filter_map(|s| {
+            let l = s.c_layout.clone()?;
+            Some(LirExportStruct {
+                name: s.name.clone(),
+                size: l.size,
+                align: l.align,
+                packed: l.packed,
+                fields: l
+                    .fields
+                    .into_iter()
+                    .map(|f| LirExportField {
+                        name: f.name,
+                        offset: f.offset,
+                        size: f.size,
+                        kind: lir_field_kind(f.kind),
+                    })
+                    .collect(),
+            })
+        })
+        .collect();
+    let export_struct_index: std::collections::HashMap<&str, usize> = export_structs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.name.as_str(), i))
+        .collect();
+
+    // 17.3: exports become C wrappers; a missing mapping here is a compiler bug
     let exports: Vec<LirExport> = prog
         .items
         .iter()
@@ -352,7 +361,7 @@ pub fn lower(prog: &MirProgram, dev: bool) -> LirProgram {
                     .params
                     .iter()
                     .map(|id| {
-                        export_abi(&f.local(*id).ty)
+                        export_abi(&f.local(*id).ty, &export_struct_index)
                             .expect("sema validates exported parameter types")
                     })
                     .collect(),
@@ -360,6 +369,7 @@ pub fn lower(prog: &MirProgram, dev: bool) -> LirProgram {
                     f.ret
                         .as_ref()
                         .expect("sema requires an exported function to declare returns"),
+                    &export_struct_index,
                 )
                 .expect("sema validates an exported return type"),
             }),
@@ -387,20 +397,23 @@ pub fn lower(prog: &MirProgram, dev: bool) -> LirProgram {
         iface_dispatch: prog.iface_dispatch.clone(),
         entry,
         exports,
+        export_structs,
     }
 }
 
-/// 17.3: the C bridge's type mapping, shared by the wrapper and the header.
-fn export_abi(ty: &lagom_mir::Type) -> Option<ExportAbi> {
+fn export_abi(
+    ty: &lagom_mir::Type,
+    export_structs: &std::collections::HashMap<&str, usize>,
+) -> Option<ExportAbi> {
     match ty {
         lagom_mir::Type::CNumber => Some(ExportAbi::Number),
         lagom_mir::Type::CDecimal => Some(ExportAbi::Decimal),
         lagom_mir::Type::CString => Some(ExportAbi::Text),
+        lagom_mir::Type::Struct(name) => export_structs.get(name.as_str()).copied().map(ExportAbi::Struct),
         _ => None,
     }
 }
 
-/// The string pool: deduplicated, stable-order, data-section ready.
 #[derive(Default)]
 struct Interner {
     strings: Vec<String>,
@@ -423,7 +436,6 @@ impl Interner {
     }
 }
 
-/// The native bridge's view of one C function (17.2).
 struct ForeignSig {
     symbol: String,
     arg_decimals: Vec<bool>,
@@ -448,7 +460,6 @@ fn lower_function(
         };
         slot_names.push(id);
     }
-    // Pads' message locals (`result`/`problem`) report by their source name.
     for (_pad, local) in &f.catch_pads {
         let name = &f.local(*local).name;
         slot_names[local.0] = Some(inr.intern(name));
@@ -532,8 +543,7 @@ fn lower_instr(
             line: line_of(span),
         }),
         M::Call { dest, callee, args, span, .. } if callee.starts_with("iface ") => {
-            // 12.3/10.6 vtable dispatch: split the `iface <I> <m>` callee into its two names so the runtime lookup has them directly.
-            // The method keeps its full multi-word name: 11.3's `give next` and §70's `compare to` are frozen shapes, so a first-word split would truncate the row key on the native path (the interp splits with `split_once`, which already keeps the whole rest).
+            // 12.3/10.6: split `iface <I> <m>`; keep the full method name (e.g. give next)
             let mut words = callee.split(' ');
             let _ = words.next();
             let iface = words.next().unwrap_or_default().to_string();
@@ -700,6 +710,13 @@ fn lower_instr(
             value: lower_operand(value, inr),
             line: line_of(span),
         }),
+        M::TextReplace { dest, text, old, new, span } => out.push(LirInstr::TextReplace {
+            dest: SlotId(dest.0),
+            text: lower_operand(text, inr),
+            old: lower_operand(old, inr),
+            new: lower_operand(new, inr),
+            line: line_of(span),
+        }),
         M::MathOp { dest, op, value, span } => out.push(LirInstr::MathOp {
             dest: SlotId(dest.0),
             op: match op {
@@ -724,7 +741,6 @@ fn lower_instr(
             line: line_of(span),
         }),
 
-        // LOM probes: dev keeps, release drops (§26.5's boundary)
         M::EventFunctionEntry { function, args } if dev => out.push(LirInstr::LomEntry {
             function: inr.intern(function),
             args: args
@@ -749,7 +765,6 @@ fn lower_instr(
         | M::EventBind { .. }
         | M::EventFail { .. } => {}
 
-        // M1 instructions: pure carriers (one MIR op = one LIR op)
         M::VariantTag { dest, value, span } => out.push(LirInstr::VariantTag {
             dest: SlotId(dest.0),
             value: lower_operand(value, inr),
@@ -773,7 +788,6 @@ fn lower_instr(
             args: args.iter().map(|a| lower_operand(a, inr)).collect(),
             line: line_of(span),
         }),
-        // 14.2/14.3: tasks and channels, one LIR op per MIR op.
         M::SpawnTask { f, keep_going, span } => out.push(LirInstr::SpawnTask {
             f: lower_operand(f, inr),
             keep_going: *keep_going,
@@ -792,6 +806,56 @@ fn lower_instr(
         }),
         M::NewChannel { dest, span } => out.push(LirInstr::NewChannel {
             dest: SlotId(dest.0),
+            line: line_of(span),
+        }),
+        M::Alloc { dest, size, span } => out.push(LirInstr::Alloc {
+            dest: SlotId(dest.0),
+            size: lower_operand(size, inr),
+            line: line_of(span),
+        }),
+        M::Dealloc { ptr, span } => out.push(LirInstr::Dealloc {
+            ptr: lower_operand(ptr, inr),
+            line: line_of(span),
+        }),
+        M::StoreRaw { ptr, value, width, span } => out.push(LirInstr::StoreRaw {
+            ptr: lower_operand(ptr, inr),
+            value: lower_operand(value, inr),
+            byte: matches!(width, lagom_mir::RawWidth::Byte),
+            line: line_of(span),
+        }),
+        M::LoadByte { dest, ptr, span } => out.push(LirInstr::LoadByte {
+            dest: SlotId(dest.0),
+            ptr: lower_operand(ptr, inr),
+            line: line_of(span),
+        }),
+        M::ArenaEnter { span } => out.push(LirInstr::ArenaEnter { line: line_of(span) }),
+        M::ArenaExit { span } => out.push(LirInstr::ArenaExit { line: line_of(span) }),
+        M::ArenaFreeAll { span } => out.push(LirInstr::ArenaFreeAll { line: line_of(span) }),
+        M::AtomicNew { dest, boolean, span } => out.push(LirInstr::AtomicNew {
+            dest: SlotId(dest.0),
+            boolean: *boolean,
+            line: line_of(span),
+        }),
+        M::AtomicLoad { dest, target, span } => out.push(LirInstr::AtomicLoad {
+            dest: SlotId(dest.0),
+            target: lower_operand(target, inr),
+            line: line_of(span),
+        }),
+        M::AtomicStore { target, value, span } => out.push(LirInstr::AtomicStore {
+            target: lower_operand(target, inr),
+            value: lower_operand(value, inr),
+            line: line_of(span),
+        }),
+        M::AtomicUpdate { target, delta, span } => out.push(LirInstr::AtomicUpdate {
+            target: lower_operand(target, inr),
+            delta: lower_operand(delta, inr),
+            line: line_of(span),
+        }),
+        M::AtomicCompareExchange { dest, target, expected, replacement, span } => out.push(LirInstr::AtomicCompareExchange {
+            dest: SlotId(dest.0),
+            target: lower_operand(target, inr),
+            expected: lower_operand(expected, inr),
+            replacement: lower_operand(replacement, inr),
             line: line_of(span),
         }),
         M::MapList { dest, list, f, span } => out.push(LirInstr::MapList {
@@ -834,6 +898,35 @@ fn lower_instr(
         M::JsonFormat { dest, value, span } => out.push(LirInstr::JsonFormat {
             dest: SlotId(dest.0),
             value: lower_operand(value, inr),
+            line: line_of(span),
+        }),
+        M::CsvParse { dest, text, span } => out.push(LirInstr::CsvParse {
+            dest: SlotId(dest.0),
+            text: lower_operand(text, inr),
+            line: line_of(span),
+        }),
+        M::CsvFormat { dest, rows, span } => out.push(LirInstr::CsvFormat {
+            dest: SlotId(dest.0),
+            rows: lower_operand(rows, inr),
+            line: line_of(span),
+        }),
+        M::EnvGet { dest, name, span } => out.push(LirInstr::EnvGet {
+            dest: SlotId(dest.0),
+            name: lower_operand(name, inr),
+            line: line_of(span),
+        }),
+        M::EnvAll { dest, span } => out.push(LirInstr::EnvAll {
+            dest: SlotId(dest.0),
+            line: line_of(span),
+        }),
+        M::TimeNow { dest, monotonic, span } => out.push(LirInstr::TimeNow {
+            dest: SlotId(dest.0),
+            monotonic: *monotonic,
+            line: line_of(span),
+        }),
+        M::FormatUtc { dest, millis, span } => out.push(LirInstr::FormatUtc {
+            dest: SlotId(dest.0),
+            millis: lower_operand(millis, inr),
             line: line_of(span),
         }),
         M::FileOp { dest, op, a, b, span } => out.push(LirInstr::FileOp {
@@ -879,7 +972,6 @@ fn lower_operand(op: &lagom_mir::Operand, inr: &mut Interner) -> LirOperand {
     }
 }
 
-/// The `lagom_mir::BinOp` discriminant (the rt's table order).
 pub fn binop_discriminant(op: &lagom_mir::BinOp) -> i64 {
     match op {
         lagom_mir::BinOp::Add => 0,
@@ -899,22 +991,20 @@ pub fn binop_discriminant(op: &lagom_mir::BinOp) -> i64 {
         lagom_mir::BinOp::Contains => 14,
         lagom_mir::BinOp::Max => 15,
         lagom_mir::BinOp::Min => 16,
+        lagom_mir::BinOp::StartsWith => 17,
+        lagom_mir::BinOp::EndsWith => 18,
     }
 }
 
-/// The 1-based source line of a span (precomputed; the backend never sees the source text).
+/// 1-based source line of a span (precomputed).
 fn line_of(span: &lagom_diagnostics::Span) -> i64 {
-    // Doc 08: the driver hands the source to the pipeline once; LIR carries line numbers so backends and traps stay source-free.
-    // The M0 driver lowers per-function with the source position already baked into spans; the line number is computed here from the program source the caller provides through `lower_with_source`.
     line_of_with(span)
 }
 
 thread_local! {
-    /// The program source for line computation (set once per compilation).
     static SOURCE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
-/// Set the source text for line computation (call before `lower`).
 pub fn set_source(src: &str) {
     SOURCE.with(|s| *s.borrow_mut() = src.to_string());
 }
@@ -923,13 +1013,12 @@ fn line_of_with(span: &Span) -> i64 {
     SOURCE.with(|s| lagom_mir::line_of(&s.borrow(), span.start) as i64)
 }
 
-// Tests
+// tests
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Source → LIR through the frozen pipeline (parse → check → HIR → MIR).
     fn to_lir(src: &str) -> LirProgram {
         let (ast, pdiags) = lagom_parser::parse(src);
         assert!(pdiags.is_empty(), "parse errors in test source: {pdiags:?}");
@@ -949,12 +1038,10 @@ mod tests {
     fn hello_world_lowers_to_slots_and_interned_strings() {
         let lir = to_lir("say \"Hello, world!\"");
         assert_eq!(lir.entry, "main");
-        // Function names intern alongside constants (probes and reports use the same pool).
         assert_eq!(lir.strings, vec!["main".to_string(), "Hello, world!".to_string()]);
         let main = &lir.functions[0];
         assert_eq!(main.name, "main");
         assert!(main.ret.is_none());
-        // `say` materializes its value into a local, then Say reads it (the call-shape lowering: every say goes through a slot).
         assert!(matches!(
             main.blocks[0].instrs[1],
             LirInstr::Say { value: LirOperand::Slot(_), .. }
@@ -964,7 +1051,6 @@ mod tests {
     #[test]
     fn string_interning_is_deduplicated_and_stable() {
         let lir = to_lir("say \"hi\"\nsay \"hi\"");
-        // "main" + one deduplicated constant.
         assert_eq!(lir.strings.len(), 2, "the same constant interns once: {:?}", lir.strings);
         let lir = to_lir("say \"a\"\nsay \"b\"");
         assert_eq!(lir.strings, vec!["main".to_string(), "a".to_string(), "b".to_string()]);
@@ -972,7 +1058,6 @@ mod tests {
 
     #[test]
     fn bindings_map_to_slots_and_dev_keeps_probes() {
-        // Dev builds instrument the MIR (26.5) before lowering, so the probes arrive as real MIR instructions.
         let src = "make x equal to 5\nsay x";
         let (ast, _) = lagom_parser::parse(src);
         let checked = lagom_sema::check(&ast, src);
@@ -1036,7 +1121,6 @@ mod tests {
     fn lines_are_precomputed_from_spans() {
         let lir = to_lir("say 1 divided by 0");
         let main = &lir.functions[0];
-        // The division is a Binary; the `say` reads its slot after (the call-shape lowering routes say's value through a local).
         match &main.blocks[0].instrs[0] {
             LirInstr::Binary { line, .. } => assert_eq!(*line, 1, "the trap line is baked in"),
             other => panic!("expected a Binary, got {other:?}"),
@@ -1046,8 +1130,6 @@ mod tests {
             other => panic!("expected a Say, got {other:?}"),
         }
         let lir = to_lir("say \"a\"\nsay 1 divided by 0");
-        // Line 1: say's materialization + Say.
-        // Line 2: Binary + Say.
         match &lir.functions[0].blocks[0].instrs[2] {
             LirInstr::Binary { line, .. } => assert_eq!(*line, 2),
             other => panic!("expected a Binary, got {other:?}"),
@@ -1061,7 +1143,6 @@ mod tests {
         assert_eq!(lir.structs[0], ("player".to_string(), vec!["name".to_string(), "score".to_string()]));
     }
 
-    // ---- extended lowering coverage ----
 
     fn fn_named<'a>(lir: &'a LirProgram, name: &str) -> &'a LirFunction {
         lir.functions
@@ -1122,7 +1203,6 @@ mod tests {
             })
             .collect();
         assert_eq!(ops, (0..=13).collect::<Vec<i64>>());
-        // And and Or are distinct discriminants (6 and 7), never collapsed.
         assert_ne!(ops[6], ops[7]);
         assert_eq!(ops[6], binop_discriminant(&lagom_mir::BinOp::And));
         assert_eq!(ops[7], binop_discriminant(&lagom_mir::BinOp::Or));
@@ -1387,7 +1467,7 @@ mod tests {
             });
         assert_eq!(found, Some(("printable".to_string(), "print".to_string(), 1)));
 
-        // The iterable loop polls `iface iterable give next`: the multi-word method must survive intact.
+        // the multi-word `give next` method name survives the vtable split
         let lir = to_lir(
             "class count down does iterable\n\
              \x20   has left of type number\n\
@@ -1541,7 +1621,6 @@ mod tests {
         assert!(slot.0 < parse.slots);
         let name_id = parse.slot_names[slot.0].expect("pad message slot keeps its source name");
         assert_eq!(lir.strings[name_id.0], "problem");
-        // The parameter `s` keeps its name.
         let s_id = parse.slot_names[0].expect("parameter slot is named");
         assert_eq!(lir.strings[s_id.0], "s");
         assert!(
@@ -1651,7 +1730,6 @@ mod tests {
         assert!(has_instr(&lir, |i| matches!(i, LirInstr::PairGet { .. })));
         assert!(has_instr(&lir, |i| matches!(i, LirInstr::VariantTag { .. })));
 
-        // Spot-check field names and object names are interned into the pool.
         let field_set = lir
             .functions
             .iter()
@@ -1913,7 +1991,6 @@ mod tests {
             .flat_map(|b| b.instrs.iter())
             .any(|i| matches!(i, LirInstr::LomFail { .. })));
 
-        // Release lowering drops every probe kind from the same instrumented program.
         let release = lower(&m, false);
         assert!(!has_instr(&release, |i| matches!(
             i,
@@ -1996,7 +2073,7 @@ mod extra_tests {
     }
 
     #[test]
-    fn binop_discriminant_covers_all_seventeen_variants_with_unique_values() {
+    fn binop_discriminant_covers_all_nineteen_variants_with_unique_values() {
         let cases = [
             (MirBinOp::Add, 0),
             (MirBinOp::Sub, 1),
@@ -2015,14 +2092,16 @@ mod extra_tests {
             (MirBinOp::Contains, 14),
             (MirBinOp::Max, 15),
             (MirBinOp::Min, 16),
+            (MirBinOp::StartsWith, 17),
+            (MirBinOp::EndsWith, 18),
         ];
-        assert_eq!(cases.len(), 17);
+        assert_eq!(cases.len(), 19);
         let mut seen = HashSet::new();
         for (op, want) in cases {
             assert_eq!(binop_discriminant(&op), want, "discriminant for {op:?}");
             assert!(seen.insert(want), "discriminant {want} is duplicated");
         }
-        assert_eq!(seen.len(), 17);
+        assert_eq!(seen.len(), 19);
     }
 
     #[test]
@@ -2037,15 +2116,19 @@ mod extra_tests {
 
     #[test]
     fn export_abi_helper_maps_only_c_bridge_types() {
-        assert_eq!(export_abi(&Type::CNumber), Some(ExportAbi::Number));
-        assert_eq!(export_abi(&Type::CDecimal), Some(ExportAbi::Decimal));
-        assert_eq!(export_abi(&Type::CString), Some(ExportAbi::Text));
-        assert_eq!(export_abi(&Type::Number), None);
-        assert_eq!(export_abi(&Type::Decimal), None);
-        assert_eq!(export_abi(&Type::Text), None);
-        assert_eq!(export_abi(&Type::Boolean), None);
-        assert_eq!(export_abi(&Type::List(Box::new(Type::CNumber))), None);
-        assert_eq!(export_abi(&Type::Error), None);
+        let mut structs = std::collections::HashMap::new();
+        structs.insert("packet", 0usize);
+        assert_eq!(export_abi(&Type::CNumber, &structs), Some(ExportAbi::Number));
+        assert_eq!(export_abi(&Type::CDecimal, &structs), Some(ExportAbi::Decimal));
+        assert_eq!(export_abi(&Type::CString, &structs), Some(ExportAbi::Text));
+        assert_eq!(export_abi(&Type::Struct("packet".into()), &structs), Some(ExportAbi::Struct(0)));
+        assert_eq!(export_abi(&Type::Number, &structs), None);
+        assert_eq!(export_abi(&Type::Decimal, &structs), None);
+        assert_eq!(export_abi(&Type::Text, &structs), None);
+        assert_eq!(export_abi(&Type::Boolean, &structs), None);
+        assert_eq!(export_abi(&Type::List(Box::new(Type::CNumber)), &structs), None);
+        assert_eq!(export_abi(&Type::Error, &structs), None);
+        assert_eq!(export_abi(&Type::Struct("plain".into()), &structs), None);
     }
 
     #[test]
@@ -2066,7 +2149,6 @@ mod extra_tests {
             }
             other => panic!("{other:?}"),
         }
-        // Distinct decimals produce distinct bit patterns.
         assert_ne!(LirOperand::float_bits(1.5), LirOperand::float_bits(2.5));
         assert_eq!(LirOperand::float_bits(1.5), LirOperand::float_bits(1.5));
     }
@@ -2074,7 +2156,6 @@ mod extra_tests {
     #[test]
     fn string_offset_sums_lengths_plus_nul_terminators() {
         let lir = to_lir("say \"hello\"\nsay \"\"\nsay \"x\"\n");
-        // Strings: "main", "hello", "", "x" (in first-seen order).
         assert_eq!(lir.strings, vec!["main", "hello", "", "x"]);
         assert_eq!(lir.string_offset(StrId(0)), 0);
         assert_eq!(lir.string_offset(StrId(1)), 5);
@@ -2240,7 +2321,6 @@ mod extra_tests {
 
     #[test]
     fn lowered_operands_preserve_all_immediate_shapes() {
-        // A direct MIR function with each immediate operand shape, lowered to LIR.
         let locals = vec![Local {
             name: "count".to_string(),
             ty: Type::Number,
