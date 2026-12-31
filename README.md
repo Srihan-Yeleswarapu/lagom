@@ -41,12 +41,12 @@ The surface syntax is word-based and reads like structured English, but it is a 
 | [02: Syntax](docs/02-syntax.md) | Phase 2 spec (stub) |
 | [03: Semantics](docs/03-semantics.md) | Phase 3 spec (stub) |
 | [04: Types](docs/04-types.md) | Phase 4 spec (stub) |
-| [05: Memory](docs/05-memory.md) | Phase 5 spec (stub) |
+| [05: Memory](docs/05-memory.md) | Phase 5 spec plus the M4 R-7 borrow-escape investigation record |
 | [06: Concurrency](docs/06-concurrency.md) | Phase 6 spec (stub) |
-| [07: Standard library](docs/07-stdlib.md) | Phase 7 spec (stub) |
-| [08: Compiler](docs/08-compiler.md) | Phase 8 spec (stub) |
-| [09: Tooling](docs/09-tooling.md) | Phase 9 spec (stub) |
-| [10: Roadmap](docs/10-roadmap.md) | Phase 10 spec (stub): milestones M0–M6 with gates |
+| [07: Standard library](docs/07-stdlib.md) | Phase 7 specification: implemented module surface, API rules, text/numerics, and FFI patterns |
+| [08: Compiler](docs/08-compiler.md) | Phase 8 spec, M2 monomorphization decision, and M4 R-19 type-level comptime record |
+| [09: Tooling](docs/09-tooling.md) | Phase 9 spec with M2–M4 implementation records (debugger, profiler, replay, playground) |
+| [10: Roadmap](docs/10-roadmap.md) | Phase 10 spec: milestones M0–M6 with gates and shipped-feature ledgers |
 | [11: Design review](docs/11-design-review.md) | Adversarial architecture review: 24 issue cards, stress tests, contradiction matrix, KEEP/MODIFY/INVESTIGATE/REJECT verdicts, with the approved fixes applied (grammar unified with additive-level args, method calls without dots, equality/send/locking semantics, text↔number, comptime staging, the Lagom Observability Model; decisions D-30…D-39) |
 | [12: Consistency pass](docs/12-consistency-pass.md) | Post-fix re-review of the changed areas: checklist results, every applied change classified (contradiction fix / clarification / wording), zero new design decisions, architecture frozen for M0 |
 
@@ -60,7 +60,7 @@ Lagom is open source under the [Apache License, Version 2.0](LICENSE.md).
 
 Copyright © 2026 Srihan Yeleswarapu.
 
-Docs 01–10 are phase stubs by design: they scope what each specification must contain, bind the decisions already made in 00, and record open questions with decision dates. They fill in as each phase matures.
+Docs 01–04 and 06 are phase stubs by design: they scope what each specification must contain, bind the decisions already made in 00, and record open questions with decision dates. Docs 05 and 07–10 hold their phase scope plus the implementation records and decisions that have landed so far.
 
 ## Installing
 
@@ -134,7 +134,8 @@ lagom run
 | `lagom doc [file]` | render `##` doc comments to markdown; `--check` verifies `>>>` examples |
 | `lagom add <name> <path>` | vendor a package into `packages/` and record it in `Lagom.toml` |
 | `lagom uninstall [--rc] [--yes]` | remove an installed copy of the compiler: plan first, delete with `--yes`; `--rc` also cleans the PATH line from shell rc files |
-| `lagom profile [file]` | run with frequency-ranked call counts and slowest-first inclusive time, per-task wall-clock durations, and the compile-time breakdown |
+| `lagom profile [file]` | run with frequency-ranked call counts and slowest-first inclusive time, per-task wall-clock durations, value allocation counts by kind/function, and the compile-time breakdown |
+| `lagom replay <record>` | re-run a recorded LOM trace on the interpreter and report the first divergence |
 | `lagom bench [file]` | repeat a program (warmup + samples) and report median/min/max/mean/sd; native release by default, `--interpreter` for evaluator timing, `--compile` for compiler timing |
 | `lagom fuzz [file]` | generate stdin cases and report the first that fails or hangs (deterministic seed, one-case replay) |
 | `lagom bind <header.h>` | generate Lagom `from the C library` declarations from a C header (needs clang) |
@@ -193,13 +194,22 @@ Files: `crates/lagom_web` (the wasm-bindgen API), `web/src/` (the tutorial, play
 
 ## Status
 
-M3: reach (current). Everything from M2, plus:
+M4: systems depth (current). Everything from M3, plus:
 
-- C FFI, both directions (17.3): `from the C library "libc"` declares and calls a C function, validated against real libsqlite3 ([validation/ffi_sqlite.lagom](validation/ffi_sqlite.lagom)), while `export function` plus `lagom build --library` write a shared library (`.so`/`.dylib`/`.dll`) and a generated header that C and C++ can include, with `lagom_free_string` for returned strings ([validation/c_library.lagom](validation/c_library.lagom)). A real C harness links and calls the built library, including an exported function that calls back into libc. Limits: C bridge types only (`C number`, `C decimal`, `C string`), no C callbacks, no panic barrier, not thread-safe, and `export structure` waits for M4's layout controls.
+- Raw memory, arenas, and atomics (9.8/18.3): `allocate`, `deallocate`, `store`, `load byte`, `reinterpret`, typed raw pointers, `within arena <name>` regions with `free all at <name>`, and atomic number/boolean cells with ordering clauses. Raw allocation, deallocation, and `free all at` accept `unsafe because …` or an owning/arena region; raw `store`/`load byte`/`reinterpret` and atomic operations require `unsafe because …`; C structures accept `unsafe because …` or `within owning`. Mismatches produce explained diagnostics E0430–E0435, and traps (stale pointers, out-of-bounds, bad sizes) behave the same on both backends.
+- C structures, fixed-size types, and layout controls (17.3/18.3): `C structure` declarations with fixed-width integers, 32/64-bit decimals, `is packed to N byte(s)` and `is aligned to N bytes`; sema computes byte offsets/alignment, checks static literal ranges (E0432–E0434), and folds `size of` to the layout size. `export structure` crosses the C ABI by value: `lagom build --library` generates matching struct typedefs/prototypes in the header and marshals fields through the Rust shim (pinned by a real `cc` harness in `c_library.rs`, now 6/6, including packed/aligned layouts and C/C++ header compilation). Exported structures reject `unsigned 64 bit number` fields (E0416) and C-name collisions (E0418/E0419).
+- Stdlib batteries (M4): `use text` brings `starts with`, `ends with`, and `replace`; `use csv` brings `parse csv` and `csv text from`; `use environment` brings `environment variable` and `environment variables`; `use time` brings `current time`, `monotonic time`, and `utc time from`; `use errors` brings `error from` and `annotate error`; `use testing` brings `ensure equal` and `ensure different`. Calling a module name without its `use` fails with E0353. All five batteries match on both backends and are pinned by `tests/m4_stdlib.rs` (4/4). The full surface and limits are in [doc 07](docs/07-stdlib.md).
+- Tooling: `lagom profile` reports value allocations by kind and executing function (interpreter-only, 256-name budget with dropped count); `lagom run --trace --record <file>` saves a self-contained LOM JSON record and `lagom replay <file>` re-runs it with recorded stdin/seed, exiting 0 on a match and 1 on the first divergence. Records cover calls, binds, exits, failures, and task lifecycle; `tests/replay.rs` (8/8) and `tests/profile_allocs.rs` (6/6) pin both.
+- Architecture and cross-compilation: RISC-V (`riscv64gc-unknown-linux-gnu` objects) is enabled in Cranelift, with a `riscv64gc-unknown-linux-musl` cross-build/run job under QEMU in `.github/workflows/release.yml`. The M4 investigations for R-7 borrow escape and R-19 type-level comptime are recorded (deferred, not adopted) in docs 05 and 08.
+- The classroom pilot gate is still open: it needs real teachers and a classroom, neither available on this machine, so M4 is not complete until that pilot runs ([roadmap](docs/10-roadmap.md)).
+
+M3: reach. Everything from M2, plus:
+
+- C FFI, both directions (17.3): `from the C library "libc"` declares and calls a C function, validated against real libsqlite3 ([validation/ffi_sqlite.lagom](validation/ffi_sqlite.lagom)), while `export function` plus `lagom build --library` write a shared library (`.so`/`.dylib`/`.dll`) and a generated header that C and C++ can include, with `lagom_free_string` for returned strings ([validation/c_library.lagom](validation/c_library.lagom)). A real C harness links and calls the built library, including an exported function that calls back into libc. Limits: C bridge types (`C number`, `C decimal`, `C string`) plus M4's `export structure`; no C callbacks, no panic barrier, not thread-safe.
 - `lagom bind <header.h>`: generates the `from the C library` declarations from a C header, so binding a library starts from its own declarations (needs clang). The output is a reviewed starting point, not a binding generator with layout guarantees.
-- Owning regions (9.6): `takes an owned buffer`, `borrowed` parameters, and `within owning` regions. A move is checked, borrows never outlive their region, and the R-7 rule (borrow-returning APIs are inexpressible) is enforced rather than warned about. No NLL, and the escape-analysis checker stays the M4 INVESTIGATE item.
+- Owning regions (9.6): `takes an owned buffer`, `borrowed` parameters, and `within owning` regions. A move is checked, borrows never outlive their region, and the R-7 rule (borrow-returning APIs are inexpressible) is enforced rather than warned about. No NLL; the M4 R-7 investigation keeps the continuation ladder and does not adopt an escape-analysis checker (docs/05-memory.md).
 - `shared` fields + `guard` (14.4): a field declared `has shared count of type number guarded by a lock` is reachable only through its own methods, where the guard is held for the whole method body. The M3 gate's server ([validation/concurrent_server.lagom](validation/concurrent_server.lagom)) accepts two simultaneous clients and tallies them through one. Structured tasks remain non-preemptive, so this proves the shared-state semantics, not parallel request handling.
-- `at compile time` (D-33): a region is evaluated while the program is being built; scalars, lists, maps, and pairs are embedded as constants and the runtime only reads them ([validation/comptime.lagom](validation/comptime.lagom)). Values only: type-level comptime and reflection are the M4 investigation (D-43).
+- `at compile time` (D-33): a region is evaluated while the program is being built; scalars, lists, maps, and pairs are embedded as constants and the runtime only reads them ([validation/comptime.lagom](validation/comptime.lagom)). Values only; the M4 R-19 investigation keeps type-level comptime and reflection deferred (docs/08-compiler.md, D-43).
 - Property testing and fuzzing: `try many random n from 1 to 100` inside `test`, with the counterexample named when a trial fails ([validation/property.lagom](validation/property.lagom)); `lagom fuzz` feeds generated stdin cases (deterministic seed, one-case replay) and reports the first that fails or hangs. Black-box sampling, not coverage-guided.
 - `lagom audit` and `unsafe because`: audit checks a local advisory feed, git pins, and undeclared `unsafe` in dependency packs (the same check `lagom add` warns with); a bare `unsafe` block is refused (E0400/E0401), so every one carries the reason it exists.
 - Cross-compilation matrix: `lagom build --target` emits and links for x86_64/aarch64 Linux ELF, x86_64/aarch64 macOS Mach-O, and x86_64 Windows COFF; aarch64 Windows is refused with the reason. Cross-built aarch64 and x86_64 musl executables were built and run at the M3 gate, and releases ship a native ARM64 Linux package whose binary is executed under QEMU in CI before upload.

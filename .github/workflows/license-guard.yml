@@ -1,12 +1,6 @@
 name: license-guard
 
-# The attribution tripwire. Fails any change that strips the copyright
-# from a source file, deletes LICENSE.md, or removes attribution from
-# install.sh — so nobody (including a future contributor) can quietly
-# detach the Author's name from the project through this repository
-# (Apache-2.0 §4 requires keeping the notices; this enforces it
-# mechanically). Binary-level attribution is asserted separately by
-# release.yml's smoke-test step on every push to main.
+# Fails any change that strips copyright notices or LICENSE.md attribution (Apache-2.0 §4); release.yml checks binary attribution.
 
 on:
   push:

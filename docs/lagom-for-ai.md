@@ -329,6 +329,12 @@ say first item a list of 7, 8
 - **`use math`:** `square root of n`, `floor n`, `bigger of a and b`, `smaller of a and b`
 - **`use files`:** `open file at "path"` (can fail, returns the file's text), `write file text at "path"` (can fail), `append file text at "path"` (can fail), `delete file at "path"` (can fail), `file exists at "path"` (boolean), `file size at "path"`
 - **`use json`:** `json from text` (can fail), `json text from value`
+- **`use text`:** `starts with text and prefix`, `ends with text and suffix`, `replace text and old and new`
+- **`use csv`:** `parse csv text` (can fail; answers a list of rows of text), `csv text from rows` (formats rows of text, final newline per row)
+- **`use environment`:** `environment variable "NAME"` (answers text or nothing), `environment variables` (map snapshot); read-only
+- **`use time`:** `current time` (Unix milliseconds), `monotonic time` (milliseconds for durations), `utc time from milliseconds` (ISO-8601 UTC text)
+- **`use errors`:** `error from text`, `annotate error message and context` (answers text for `fail with`)
+- **`use testing`:** `ensure equal a and b`, `ensure different a and b` (trap on failure with the left/right values; use inside `test` blocks)
 
 ```lagom
 use files

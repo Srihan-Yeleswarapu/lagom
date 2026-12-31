@@ -68,6 +68,12 @@ boundary: object size and defined-symbol counts grow linearly through it
 investigation with the linker-crash snapshot it emits. The benchmark's churn
 sweep therefore stops at 240 by default (see the script's note).
 
+## R-19 type-level comptime investigation record (M4, 2026-12)
+
+Decision: keep value-level comptime over monomorphized MIR as the only shipped comptime tier; do not implement type-level comptime or reflection in M4. The two-tier staging decision (D-33/R-19) stands: functions that return types and compile-time field iteration are pre-monomorphization work and cannot be hosted on MIR, where generic types have already been monomorphized and reflection information is gone. A type-level tier therefore needs a new evaluator over HIR, a type-generation surface, budgets/caching for staging, and a reflection contract (D-43); none has a validated user program yet.
+
+What ships and is verified: `at compile time` regions evaluate scalars, lists, maps, and pairs and embed constants (`crates/lagom_cli/tests/comptime.rs`, 8/8; `demo.md` section 87). The staged boundary is real: values do not introspect types, and D-43 keeps runtime metadata opt-in for a future release. The investigation outcome is a deferral record, not an implementation claim; any future acceptance must bring a concrete serialization/validation workload that value-level comptime cannot express.
+
 ## Decisions inherited from 00 (binding here)
 
 - D-8 (backend pairing, evidence-driven claims), D-21 (Rust), D-22 (library-first, query-based incrementality from M0), the one-LIR-many-backends rule ([§22.3 of 00](00-architecture.md#223-lir-backend-neutral-machine-shape)).

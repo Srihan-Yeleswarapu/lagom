@@ -25,6 +25,12 @@ Next review: at M0 planning.
 - D-13 (hybrid ownership + ARC + cycle collector), D-23 (ownership opt-in by regions), the no-hidden-finalizers rule ([§10.4](00-architecture.md#104-destructors--finalization--intermediate-concept--advanced-mechanism)), D-16's thin-kernel/batteries split as it applies to allocator-aware containers.
 - From the design review (doc 11), applied 2026-09: the non-escaping-borrow contract (R-7), the shallow-copy-with-lint rule and copy/elide matrix (R-12), finalizers-cannot-fail (R-20.3), the capture rules per type kind, the FFI ownership conventions, the no-runtime kernel-stdlib verification item, and the two-ownership-systems guard.
 
+## R-7 borrow-escape investigation record (M4, 2026-12)
+
+Decision: do not adopt an escape-analysis checker in M4. The non-escaping-borrow contract (R-7) remains the shipped rule: a `borrowed` value cannot be returned or otherwise outlive the region/scope where it was created, and functions that would need to return a borrow of a parameter are inexpressible by design (no lifetime syntax). The workaround ladder stays as specified in [00 §9.6](00-architecture.md#96-ownership-and-borrowing--expert): (1) return an owned copy, (2) return an ARC'd class, (3) take a continuation/callback.
+
+What was checked: `crates/lagom_cli/tests/ownership.rs` pins the contract through the CLI (owned moves, borrowed values cannot be returned, ownership-mode calls require `within owning`), and M3's ship ledger records the same behavior. Permitting borrow-returning APIs would require a flow-sensitive escape analysis and some way to express a caller-visible borrow lifetime, which conflicts with the no-lifetime-syntax rule and has no benchmarked need in the validated corpus. The item remains an INVESTIGATE candidate beyond M4 only if a real program demonstrates that the continuation ladder is insufficient. No checker was half-shipped, so no new diagnostic codes are claimed.
+
 ## Open questions
 
 - ~~Is `text` ARC'd-immutable at every tier, or does the owning tier get a byte-buffer string type?~~: Resolved (2026-12, M3). One ARC'd immutable `text` at every tier in v0.1. The owning tier changes transfer annotations and refcount traffic, not the string representation (00 §8.1); a byte-buffer/arena string is deferred to the M4 allocator/arena work rather than half-shipped.
