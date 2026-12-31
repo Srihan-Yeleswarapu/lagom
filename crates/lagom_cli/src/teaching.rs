@@ -1,20 +1,14 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The debugger's teaching pane (00 §26.3, doc 09 §5): what changed at this stop, in source words.
-//! One tracker serves the terminal debugger and the DAP adapter, so the two panes cannot describe the same step differently.
-//!
-//! The interpreter's local list includes every named local from function entry, initialized to the `nothing` sentinel.
-//! A first stop would therefore list every not-yet-assigned local as "new"; those are not changes a student made, so the tracker treats `nothing` as unseen and only reports a value that arrives or changes.
-//! A local that becomes `nothing` is reported once (it changed), then forgotten until it is assigned again.
+//! Debugger teaching pane (00 §26.3, doc 09 §5): what changed at this stop, in source words.
+//! Shared by the terminal debugger and the DAP adapter.
 
 use std::collections::HashMap;
 
-/// One visible change at a stop: a new binding or a changed value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
     pub name: String,
-    /// `None` for a binding that first became visible at this stop.
     pub before: Option<String>,
     pub after: String,
 }
@@ -29,25 +23,20 @@ impl Change {
     }
 }
 
-/// Per-function memory of the last observed values.
-/// A frame's values are remembered by function name.
-/// Recursion shares the slot, so a call re-entering the same body reports its own values.
+/// Per-function memory of last observed values; recursion shares the slot.
 #[derive(Default)]
 pub struct ChangeTracker {
     frames: HashMap<String, HashMap<String, String>>,
 }
 
 impl ChangeTracker {
-    /// Compare this stop's locals with the last stop in the same function and remember the new values.
-    /// `locals` are already formatted (S-9).
+    /// Diff this stop's formatted locals against the last stop in the same function.
     pub fn observe(&mut self, function: &str, locals: &[(String, String)]) -> Vec<Change> {
         let previous = self.frames.entry(function.to_string()).or_default();
         let mut changes = Vec::new();
         let mut next = HashMap::new();
         for (name, value) in locals {
             if value == "nothing" {
-                // Unassigned is not a change.
-                // A value that just became `nothing` is a real change and is reported once.
                 if let Some(before) = previous.get(name) {
                     changes.push(Change {
                         name: name.clone(),
@@ -76,7 +65,6 @@ impl ChangeTracker {
         changes
     }
 
-    /// Render changes as the pane's lines (`new n = 4`, `score: 1 -> 2`), capped so a large frame does not bury the source line.
     pub fn render(changes: &[Change]) -> Vec<String> {
         let mut lines: Vec<String> = changes
             .iter()
@@ -238,7 +226,6 @@ mod coverage_tests {
         let gone = tracker.observe("main", &locals(&[("maybe", "nothing")]));
         assert_eq!(gone.len(), 1);
         assert_eq!(gone[0].kind(), "changed");
-        // The nothing state was forgotten, so assigning again is a fresh binding.
         let back = tracker.observe("main", &locals(&[("maybe", "7")]));
         assert_eq!(
             back,
@@ -253,7 +240,6 @@ mod coverage_tests {
         tracker.observe("main", &locals(&[("a", "1")]));
         let changes = tracker.observe("main", &locals(&[("a", "1"), ("fresh", "nothing")]));
         assert!(changes.is_empty(), "an unassigned local is not a change: {changes:?}");
-        // And `a` is still remembered after the nothing-only update.
         let changed = tracker.observe("main", &locals(&[("a", "2")]));
         assert_eq!(ChangeTracker::render(&changed), vec!["a: 1 -> 2"]);
     }

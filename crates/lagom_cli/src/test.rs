@@ -19,9 +19,8 @@ pub fn cmd_test(rest: &[String]) -> CliResult {
         }
     }
     let path = source_path(rest)?;
-    // `lagom test` sees the same merged program as `lagom run`/`build`: a package's dependencies declare functions the tests call.
+    // same merged program as run/build: package dependencies are visible
     let src = packages::project_source(&path, explicit)?;
-    // Fail fast on compile errors before any test runs.
     let fe = lagom_driver::frontend(&src).map_err(|e| render_failure(&path, &src, &e))?;
     let _ = fe;
     let results = lagom_driver::run_tests_interpreted(&src, None);
@@ -39,7 +38,6 @@ pub fn cmd_test(rest: &[String]) -> CliResult {
             if let Some(msg) = &t.message {
                 println!("      {msg}");
             }
-            // The LOM failure report (26.5): a failing test explains itself, naming what the program was doing and where each value came from.
             if let Some(report) = &t.report {
                 for line in report.lines() {
                     println!("      {line}");

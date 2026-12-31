@@ -1,13 +1,11 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The reserved words (7.0.3: "user names may not collide with them"), printed by `lagom words`.
-//! Kept in step with the lexer's keyword table (docs/13's M0 grammar plus the frozen phrase-tokens of 7.15).
+//! `lagom words`: print the reserved words (7.0.3) and, with `--types`, the type surface.
+//! Keep in step with the lexer's keyword table.
 
 use super::args::CliResult;
 
-/// `lagom words` prints the reserved words.
-/// `--types` prints the type surface (the built-ins plus the 8.4 alias form) instead.
 pub fn cmd_words(rest: &[String]) -> CliResult {
     if rest.iter().any(|a| a == "--types") {
         println!("{}", TYPE_ALIAS_LISTING);
@@ -62,9 +60,7 @@ connections; every op but `port` and `close` can fail)
   open listener  open connection  expect connection  put  take  close  port
 ";
 
-/// `lagom words --types`: the type surface.
-/// It lists the built-ins every program sees and the alias form that names new ones (8.4).
-/// The alias line is included because it is the one piece of type syntax a student writes by hand.
+/// built-in types plus the alias form (8.4)
 pub const TYPE_ALIAS_LISTING: &str = "\
 types (use with `of type` and `takes … of type`):
 

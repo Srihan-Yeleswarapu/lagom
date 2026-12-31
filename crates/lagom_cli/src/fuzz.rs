@@ -1,10 +1,8 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom fuzz` (26.3): feed generated stdin to a program and report the first case that fails or hangs, with a deterministic seed and a one-case replay.
-//!
-//! Each case runs in its own `lagom run --trace` process so a hang can be killed; the parent never blocks inside an infinite loop.
-//! Inputs are drawn from a fixed corpus plus random text, and every case's input depends only on `(seed, case index, max-lines)`, so `--only <n>` with the same flags reproduces a reported case exactly.
+//! `lagom fuzz` (26.3): feed generated stdin to a program, report the first failure or hang, with a deterministic seed.
+//! Each case runs in a child `lagom run --trace`; `--only <n>` replays one.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -18,7 +16,6 @@ const DEFAULT_RUNS: u64 = 100;
 const DEFAULT_TIMEOUT_MS: u64 = 1_000;
 const DEFAULT_MAX_LINES: usize = 6;
 
-/// The fixed edge-value corpus: numbers at the boundaries, empty and blank lines, text, punctuation, and a numeric-looking decimal.
 const TOKENS: &[&str] = &[
     "0",
     "1",
@@ -63,7 +60,6 @@ impl Rng {
     }
 }
 
-/// One deterministic input for `(seed, case)`; independent of every other case.
 fn input_for(seed: u64, case: u64, max_lines: usize) -> Vec<String> {
     let mut rng = Rng::new(seed ^ case.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let count = rng.below(max_lines + 1);
@@ -104,8 +100,7 @@ struct CaseResult {
     elapsed: Duration,
 }
 
-/// Run one generated case in a child `lagom run --trace`, killing it after `timeout`.
-/// Its stdout is discarded: fuzzing cares about failure, not output.
+/// Run one generated case in a child; kill after `timeout`; discard stdout.
 fn run_case(exe: &Path, path: &Path, lines: &[String], timeout: Duration) -> std::io::Result<CaseResult> {
     let mut child = Command::new(exe)
         .args(["run", "--trace"])
@@ -116,12 +111,10 @@ fn run_case(exe: &Path, path: &Path, lines: &[String], timeout: Duration) -> std
         .spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
         for line in lines {
-            // A write to a child that exited early is not itself a fuzz finding.
             let _ = writeln!(stdin, "{line}");
         }
     }
-    // Drain stderr while the child runs.
-    // Reading only after exit can fill the pipe on a large failure report and turn a completed run into a false timeout.
+    // drain stderr while the child runs so a large report cannot fill the pipe and cause a false timeout
     let mut stderr_pipe = child
         .stderr
         .take()
@@ -157,8 +150,6 @@ fn run_case(exe: &Path, path: &Path, lines: &[String], timeout: Duration) -> std
     }
 }
 
-/// Quote a path for the replay command so spaces and quotes survive a copy into a shell.
-/// Safe paths stay bare for readability.
 fn shell_quote(path: &Path) -> String {
     let text = path.display().to_string();
     if !text.is_empty()
@@ -260,7 +251,6 @@ pub fn cmd_fuzz(rest: &[String]) -> CliResult {
         )));
     }
     let src = read_source(&path)?;
-    // Reject syntax/type errors before spending a single fuzz case on them.
     let fe = lagom_driver::frontend(&src).map_err(|e| render_failure(&path, &src, &e))?;
     let _ = fe;
 

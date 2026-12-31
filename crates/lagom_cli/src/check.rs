@@ -1,11 +1,8 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom check`: parse and check, then show diagnostics in human or machine form.
-//!
-//! The human form is the teaching rendering (00 §26.2).
-//! `--json` emits the editor document, with the same field shape `crates/lagom_web::check` returns (the browser playground's contract): one JSON object on stdout in every outcome, with diagnostics spelled `code/severity/message/line/column/endLine/endColumn/rendered/explanation/fix/concept/notes` (1-based span starts).
-//! The exit code carries pass/fail, not the output channel, so editor tooling never has to parse stderr to learn what is wrong.
+//! `lagom check`: parse and check, then show diagnostics.
+//! `--json` prints one editor document on stdout; the exit code carries pass/fail.
 
 use super::args::{read_source, render_failure, source_path, CliError, CliResult};
 use lagom_driver::FrontendError;
@@ -28,7 +25,6 @@ pub fn cmd_check(rest: &[String]) -> CliResult {
         };
     }
 
-    // JSON mode: always one document on stdout; the exit code says pass/fail.
     let (diags, ok) = match lagom_driver::frontend(&src) {
         Ok(_) => (None, true),
         Err(FrontendError::Diagnostics(list)) => (Some(list), false),
@@ -83,7 +79,6 @@ pub fn cmd_check(rest: &[String]) -> CliResult {
     }
 }
 
-/// One diagnostic as the editor document's object, matching the field shape `crates/lagom_web::check` documents (camelCase, 1-based line/column, student-mode `rendered`).
 fn diag_json(file: &SourceFile, d: &Diagnostic) -> String {
     let (line, column) = file.line_col(d.span.start);
     let (end_line, end_column) = file.line_col(d.span.end);
@@ -92,7 +87,6 @@ fn diag_json(file: &SourceFile, d: &Diagnostic) -> String {
         None => format!(r#""{key}": null"#),
     };
     let notes: Vec<String> = d.notes.iter().map(|n| json_string(n)).collect();
-    // The fields join with commas by construction: one place owns the separator, so no field can be missing it.
     let fields = vec![
         format!(r#""code": {}"#, json_string(&d.code)),
         format!(r#""severity": {}"#, json_string(severity_name(d.severity))),
@@ -101,7 +95,6 @@ fn diag_json(file: &SourceFile, d: &Diagnostic) -> String {
         format!(r#""column": {column}"#),
         format!(r#""endLine": {end_line}"#),
         format!(r#""endColumn": {end_column}"#),
-        // `concept` is `&'static str` in the diagnostic model; the JSON field shape carries it as a string either way.
         field("rendered", Some(&Verbosity::Student.render(file, d))),
         field("explanation", d.explanation.as_ref()),
         field("fix", d.fix.as_ref()),
@@ -119,7 +112,6 @@ fn severity_name(s: Severity) -> &'static str {
     }
 }
 
-/// A JSON string literal: escape what JSON requires, pass the rest through.
 fn json_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');

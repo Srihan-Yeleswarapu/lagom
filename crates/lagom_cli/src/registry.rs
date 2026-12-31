@@ -1,24 +1,8 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The local package registry (20.1, 28.4): content-addressed packs, a JSON index, and `lagom publish`.
-//!
-//! Layout of a registry root:
-//!
-//! ```text
-//! <root>/
-//!   index/
-//!     cards.json          # name, versions, each version's pack hash
-//!   packs/
-//!     cards-0.1.0/        # Lagom.toml + the package's .lagom sources
-//! ```
-//!
-//! A pack's hash covers its manifest and sources in sorted name order, with each file's name and byte length included, so renaming, reordering, or editing any byte changes it.
-//! `lagom add`/`lagom build` verify the hash after copying; a mismatch leaves nothing behind and records nothing.
-//!
-//! Limits: this is the local transport of the registry design, a directory a team can share (a git repository of packs works as one).
-//! There is no hosted index, no authentication, and no signature: `LAGOM_REGISTRY` names the directory.
-//! The hosted `lagom.land` service, 2FA, and signed publishes remain operational work outside this tool (00 §20.3, §28.4).
+//! Local package registry (20.1, 28.4): content-addressed packs, a JSON index, and `lagom publish`.
+//! Layout: `<root>/index/<name>.json` and `<root>/packs/<name>-<version>/`; `LAGOM_REGISTRY` names the dir.
 
 use std::path::{Path, PathBuf};
 
@@ -27,7 +11,7 @@ use serde_json::{json, Value};
 use super::args::{CliError, CliResult};
 use super::packages::{self, context, version_triple, Context, MANIFEST};
 
-/// The registry a command should use, if one is configured: an explicit `--registry` path (publish), `LAGOM_REGISTRY`, or a user-level `~/.lagom/registry` that already has an `index/` directory.
+/// Registry path: `--registry`, `LAGOM_REGISTRY`, or `~/.lagom/registry` if it has an index.
 pub fn configured(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(dir) = explicit {
         return Some(dir.to_path_buf());
@@ -42,28 +26,21 @@ pub fn configured(explicit: Option<&Path>) -> Option<PathBuf> {
     dir.join("index").is_dir().then_some(dir)
 }
 
-/// The pack directory name inside `packs/`.
 fn pack_name(name: &str, version: &str) -> String {
     format!("{name}-{version}")
 }
 
-/// The index file for one package.
 fn index_path(root: &Path, name: &str) -> PathBuf {
     root.join("index").join(format!("{name}.json"))
 }
 
-/// The result of resolving a registry pack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fetched {
-    /// The verified content address (`sha256:…`).
     pub hash: String,
-    /// Whether this call copied the pack (false: it was already present and verified).
     pub copied: bool,
 }
 
-/// The files a pack carries: the manifest and the top-level `.lagom` sources, exactly the set a build merges.
-/// Symlinks and nested directories are refused.
-/// A pack is plain text and cannot carry files outside the package.
+/// Pack files: manifest plus top-level `.lagom` sources; symlinks and subdirs are refused.
 fn pack_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let entries = std::fs::read_dir(dir).map_err(|e| format!("reading {}: {e}", dir.display()))?;
@@ -90,7 +67,7 @@ fn pack_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     Ok(files)
 }
 
-/// The content address of a pack: `sha256:` over its sorted files, each contributing its name, byte length, and bytes.
+/// Content address: sha256 over sorted files (`name`, `length`, bytes).
 pub fn pack_hash(dir: &Path) -> Result<String, String> {
     let files = pack_files(dir)?;
     let mut canonical: Vec<u8> = Vec::new();
@@ -103,8 +80,7 @@ pub fn pack_hash(dir: &Path) -> Result<String, String> {
     Ok(format!("sha256:{}", sha256_hex(&canonical)))
 }
 
-/// Copy the pack's files into `dest` (created), leaving any other file alone.
-/// The caller verifies the hash afterwards.
+/// Copy the pack's files into `dest`; the caller verifies the hash afterwards.
 fn copy_pack_files(files: &[(String, Vec<u8>)], dest: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dest).map_err(|e| format!("creating {}: {e}", dest.display()))?;
     for (name, bytes) in files {
@@ -118,8 +94,7 @@ fn value_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key)?.as_str()
 }
 
-/// Read an index file, returning `None` when the package is not in the registry.
-/// A malformed index is an error, not an empty registry.
+/// Read an index file; `None` when the package is absent, error when malformed.
 fn read_index(root: &Path, name: &str) -> Result<Option<Value>, String> {
     let path = index_path(root, name);
     let text = match std::fs::read_to_string(&path) {
@@ -138,7 +113,6 @@ fn read_index(root: &Path, name: &str) -> Result<Option<Value>, String> {
     Ok(Some(value))
 }
 
-/// The version recorded for `version`, when the index is present.
 fn indexed_hash(index: &Value, version: &str) -> Option<String> {
     index
         .get("versions")?
@@ -148,7 +122,6 @@ fn indexed_hash(index: &Value, version: &str) -> Option<String> {
         .and_then(|v| value_str(v, "hash").map(str::to_string))
 }
 
-/// Publish the package in the current directory to a local registry.
 pub fn cmd_publish(rest: &[String]) -> CliResult {
     let mut registry: Option<PathBuf> = None;
     let mut i = 0;
@@ -303,15 +276,8 @@ fn write_index(root: &Path, name: &str, index: &Value) -> CliResult {
     Ok(())
 }
 
-/// Fetch `name version` from a configured registry into the vendored pack directory.
-/// Returns `Ok(None)` when no registry (or no index entry) is configured; the caller then reports the missing pack.
-///
-/// `expected` is the hash the lock pins.
-/// When present it must equal the index's hash before anything is copied, so a registry that replaced a pack under the same version cannot silently change a locked build.
-/// A pack already present is verified against the same hash.
-/// A mismatch removes it so the next call can refetch, and reports an error instead of substituting another pack.
-///
-/// `ctx` is used for the shared vendor directory; the registry comes from `LAGOM_REGISTRY`/the user-level default.
+/// Fetch `name version` into the vendor dir; `expected` is the lock hash and must match the index.
+/// Returns `Ok(None)` when no registry or index entry is configured.
 pub fn fetch_pack(
     ctx: &Context,
     name: &str,
@@ -390,7 +356,7 @@ pub fn fetch_pack(
     }))
 }
 
-// SHA-256 (FIPS 180-4), used for content addresses only
+// SHA-256 (FIPS 180-4), for content addresses
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -403,7 +369,6 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-/// The lowercase hex SHA-256 digest of `input`.
 pub fn sha256_hex(input: &[u8]) -> String {
     let mut state: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
@@ -551,7 +516,6 @@ mod coverage_tests {
             sha256_hex(&vec![b'a'; 1000]),
             "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
         );
-        // Length 56 and 64 force the padding to spill into an extra block.
         assert_eq!(
             sha256_hex(&vec![b'a'; 56]),
             "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"

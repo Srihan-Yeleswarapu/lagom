@@ -1,8 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom fmt`: canonical formatting.
-//! Prints the result, or rewrites the file with `--write`.
+//! `lagom fmt`: canonical formatting; prints the result or rewrites with `--write`.
 
 use super::args::{has_flag, read_source, source_path, CliError, CliResult};
 use super::fmt;

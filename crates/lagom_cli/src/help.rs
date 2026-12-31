@@ -1,14 +1,12 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The help and version arms (`lagom help`, `lagom version`, and the bare invocation): the top-level usage text and the identity line (26.1).
-//! The version and build profile are stamped from the crate itself, with no copy kept by hand.
-//! This is a sibling module like every other command, so the next command has an obvious home in `main.rs`'s dispatch.
+//! Help and version output for the CLI (26.1).
+//! The version line is stamped at build time; the usage text here is the only copy.
 
 use super::args::CliResult;
 
-/// The CLI's identity line (26.1): the package version plus the build profile, stamped from the crate itself.
-/// Nothing is kept in sync by hand.
+/// CLI identity line: package version plus build profile, stamped at build time.
 pub const VERSION_LINE: &str = concat!(
     "lagom ",
     env!("CARGO_PKG_VERSION"),
@@ -17,9 +15,7 @@ pub const VERSION_LINE: &str = concat!(
     ")"
 );
 
-/// The top-level usage text: the command list every unknown/bare invocation points at.
-/// This is the only copy.
-/// Docs and the README refer to it instead of repeating it.
+/// Top-level usage text; docs refer here instead of repeating it.
 pub fn usage() -> String {
     "usage: lagom <command> [arguments]
 
@@ -40,6 +36,7 @@ commands:
   remove <package>          drop a dependency
   publish [--registry DIR]  publish this package to a local registry (content-addressed)
   profile [file]            run with the teaching profiler (call counts)
+  replay <record>           re-run a recorded LOM trace and check it matches
   bench [file]              repeat a program and report its timing distribution
   fuzz [file]               fuzz stdin inputs and report a failing case
   bind <header.h>          emit Lagom C declarations from a C header
@@ -52,9 +49,7 @@ commands:
     .to_string()
 }
 
-/// `lagom version` / `--version` / `-V`.
-/// Prints the identity line and the copyright line.
-/// Every copy of the compiler, official or redistributed, prints the author's attribution, so the name travels with the binary wherever it ends up.
+/// `lagom version` / `--version` / `-V`: identity line plus copyright line.
 pub fn cmd_version() -> CliResult {
     println!("{VERSION_LINE}");
     if env!("LAGOM_BUILD_COMMIT").is_empty() {
@@ -72,7 +67,6 @@ pub fn cmd_version() -> CliResult {
     Ok(())
 }
 
-/// `lagom help` / `--help` / `-h`.
 pub fn cmd_help() -> CliResult {
     print!("{}", usage());
     print!("\nCopyright (c) 2026 Srihan Yeleswarapu — Apache License 2.0 (`lagom license`).\n");
@@ -99,7 +93,7 @@ mod coverage_tests {
         let text = usage();
         for command in [
             "run", "build", "test", "check", "lsp", "fmt", "new", "uninstall", "play",
-            "doc", "add", "remove", "publish", "profile", "bench", "fuzz", "bind",
+            "doc", "add", "remove", "publish", "profile", "replay", "bench", "fuzz", "bind",
             "debug", "audit", "words", "explain", "license",
         ] {
             assert!(

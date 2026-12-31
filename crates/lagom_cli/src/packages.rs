@@ -1,27 +1,8 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The package workflow (00 §20.2's `lagom add`, doc 09 §8): a project records its dependencies in `Lagom.toml`, pins resolved versions in `Lagom.lock`, and `lagom build`/`lagom run` merge each dependency's source into the program before compiling.
-//! This is the M2 vendored merge: one binary, and no network at build time.
-//!
-//! Manifest shape (a deliberately minimal TOML subset):
-//! ```toml
-//! [package]
-//! name = "quiz"
-//!
-//! [dependencies]
-//! mathutils = "0.1.0"
-//! ```
-//!
-//! Three source shapes, in preference order:
-//! - path: `helpers = "../helpers"`, vendored from that directory and re-read on every build (dev-owned).
-//! - git: `cards = "git+<url>"`. `lagom add` clones HEAD into `.lagom/<name>/`, records the manifest entry unpinned, and pins the resolved commit hash in `Lagom.lock` (`cards = "git+<url>@<sha>"`). `run` and `build` then always reproduce that commit: they re-fetch a missing vendored copy (so a fresh checkout builds) and check out the pinned hash when the repository has moved on. A pin is never silently upgraded.
-//! - registry version: `mathutils = "0.1.0"`, recorded now and fetched when the registry ships (M3 tooling). The build reports vendoring gaps instead of compiling without the dependency.
-//!
-//! `.lagom/` is machine-local (like `target/`), always regenerated from the lock, and must not be committed.
-//!
-//! `lagom add` validates before writing: flags, stray extra arguments, a path that names nothing (or a file), and a directory without a `Lagom.toml` all fail loudly with a fix, leaving `Lagom.toml` and `Lagom.lock` untouched.
-//! The one-arg path form (`lagom add ../helpers`) takes the dependency's name from that manifest.
+//! Package workflow (20.2): dependencies in `Lagom.toml`, pins in `Lagom.lock`, and the vendored merge for build/run.
+//! `.lagom/` is machine-local and regenerated from the lock; no network at build time.
 
 use std::path::{Path, PathBuf};
 
@@ -29,11 +10,9 @@ use super::args::{read_source, CliError, CliResult};
 
 pub const MANIFEST: &str = "Lagom.toml";
 pub const LOCK: &str = "Lagom.lock";
-/// Machine-local vendored sources (git clones, registry packs).
 pub const VENDOR_DIR: &str = ".lagom";
 
-/// A dependency/package name is one identifier: ASCII letters, digits, `_` and `-`.
-/// Every vendor path and manifest key is built from this name, so the grammar is strict: a name cannot be a traversal, a TOML operator, a comment marker, or something the reader would split differently.
+/// Package name: letters, digits, `_`, `-`; strict because it becomes a path and TOML key.
 pub fn valid_package_name(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -42,13 +21,12 @@ pub fn valid_package_name(name: &str) -> bool {
         && !name.starts_with('-')
 }
 
-/// A workspace member is a relative path inside the root: no absolute path, no `.`/`..` component, no empty component.
-/// Nested directories are allowed (`crates/core`); the leaf package name is validated when it is used.
+/// Workspace member path: relative, no `.`/`..`/empty components.
 fn valid_member_path(member: &str) -> bool {
     !member.is_empty()
         && !member.starts_with('/')
         && !member.starts_with('\\')
-        // Reject a Windows drive prefix even when this host is Unix.
+        // Windows drive prefix, even on Unix.
         && !(member.len() >= 2
             && member.as_bytes()[0].is_ascii_alphabetic()
             && member.as_bytes()[1] == b':')
@@ -57,8 +35,7 @@ fn valid_member_path(member: &str) -> bool {
             .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
-/// The lock's registry pin: `0.1.0` or `0.1.0@sha256:<hex>`.
-/// A git pin (`git+…@<sha>`) never parses as one: its prefix is not a version.
+/// Registry pin: `0.1.0` or `0.1.0@sha256:<hex>`; git pins have a different prefix.
 pub(crate) fn registry_pin(source: &str) -> Option<(String, Option<String>)> {
     let (version, hash) = match source.split_once("@sha256:") {
         Some((version, hash)) => (version, Some(format!("sha256:{hash}"))),
@@ -68,8 +45,7 @@ pub(crate) fn registry_pin(source: &str) -> Option<(String, Option<String>)> {
 }
 
 /// Where one package operation reads and writes.
-/// `package` owns the manifest and the sources; `root` owns `Lagom.lock` and `.lagom/`.
-/// For a standalone project the two are the same directory; inside a workspace the root is the directory whose `Lagom.toml` declares `[workspace]`.
+/// `package` owns the manifest and sources; `root` owns `Lagom.lock` and `.lagom/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Context {
     pub package: PathBuf,
@@ -81,7 +57,7 @@ impl Context {
         self.root.join(VENDOR_DIR)
     }
 
-    /// A `[workspace]` root with no `[package]` of its own: there is no program here to build, so commands point at the members instead of failing with a missing-source error.
+    /// Virtual workspace root: a `[workspace]` with no `[package]` of its own.
     pub fn is_virtual_workspace(&self) -> bool {
         self.package == self.root
             && workspace_members(&self.root).is_some()
@@ -89,9 +65,9 @@ impl Context {
     }
 }
 
-/// Resolve the package context for `start` (normally `.`): the nearest ancestor whose manifest declares `[workspace]` is the root, otherwise `start` owns its own lock and vendor directory.
+/// Resolve the package context: nearest workspace root above `start`, else `start` is the root.
 pub fn context(start: &Path) -> Context {
-    // Absolute paths make `package == root` meaningful (a virtual workspace root run as `.`) and keep member-relative sources stable.
+    // canonicalize so `package == root` works and member-relative sources stay stable.
     let absolute = if start.is_absolute() {
         start.to_path_buf()
     } else {
@@ -106,8 +82,6 @@ pub fn context(start: &Path) -> Context {
     }
 }
 
-/// Walk upward to the nearest workspace root.
-/// A member manifest may itself sit under a directory with an unrelated `Lagom.toml`, so the walk looks only at manifests that declare `[workspace]`.
 pub fn workspace_root(start: &Path) -> Option<PathBuf> {
     let absolute = if start.is_absolute() {
         start.to_path_buf()
@@ -123,10 +97,7 @@ pub fn workspace_root(start: &Path) -> Option<PathBuf> {
     }
 }
 
-/// The `members = ["a", "b"]` list of a `[workspace]` manifest, or `None` when the directory's manifest does not declare a workspace.
-/// An empty list is a workspace with no members yet (valid while it is being set up).
-///
-/// This is the same deliberately minimal TOML subset the rest of the manifest reader uses: a string array, quoted names, commas optional.
+/// The `members = [...]` list of a workspace manifest, or `None` if it is not a workspace.
 pub fn workspace_members(root: &Path) -> Option<Vec<String>> {
     let text = std::fs::read_to_string(root.join(MANIFEST)).ok()?;
     let mut saw_workspace = false;
@@ -134,7 +105,7 @@ pub fn workspace_members(root: &Path) -> Option<Vec<String>> {
     let mut in_members = false;
     let mut members = Vec::new();
     for line in text.lines() {
-        // A header may carry a trailing comment (`[workspace] # shared`).
+        // strip trailing comment on a header line
         let line = strip_comment(line);
         if line.starts_with('[') {
             in_workspace = line == "[workspace]";
@@ -166,8 +137,6 @@ pub fn workspace_members(root: &Path) -> Option<Vec<String>> {
     saw_workspace.then_some(members)
 }
 
-/// Quoted strings on one manifest line (`"core", "app",`).
-/// A quote opens a name; its matching quote closes it.
 fn quoted_names(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = line;
@@ -185,7 +154,6 @@ fn quoted_names(line: &str) -> Vec<String> {
     out
 }
 
-/// Does this directory's manifest declare a `[package]` table?
 fn declares_package(dir: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(dir.join(MANIFEST)) else {
         return false;
@@ -194,8 +162,7 @@ fn declares_package(dir: &Path) -> bool {
         .any(|line| line.split('#').next().unwrap_or("").trim() == "[package]")
 }
 
-/// Every package directory the shared lock covers: the declared members, plus the package being operated on even if its directory is not listed (an unlisted member still builds against the root's lock).
-/// Order is declaration order, package last.
+/// Package dirs covered by the shared lock: declared members, then the package itself.
 fn lock_packages(ctx: &Context) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = workspace_members(&ctx.root)
         .unwrap_or_default()
@@ -232,9 +199,8 @@ fn push_dependency(out: &mut Vec<Dependency>, dep: Dependency) -> Result<(), Cli
     }
 }
 
-/// The union of the members' `[dependencies]` tables.
-/// The lock records one entry per name, so two members asking for the same name with different sources is an error: a shared pin cannot describe both builds.
-/// `replace` is the prospective row `lagom add` is about to write; it replaces this package's old row and is checked against every other member before anything is written.
+/// Union of the members' `[dependencies]` tables; one source per name, conflicts are errors.
+/// `replace` is the row about to be written, checked against every member first.
 fn collect_dependencies(
     ctx: &Context,
     replace: Option<&Dependency>,
@@ -258,8 +224,6 @@ fn all_dependencies(ctx: &Context) -> Result<Vec<Dependency>, CliError> {
     collect_dependencies(ctx, None)
 }
 
-/// Does some other package in the workspace still declare `name`?
-/// A removal in one member must not delete a pin another member needs.
 fn another_package_declares(ctx: &Context, name: &str) -> bool {
     lock_packages(ctx)
         .into_iter()
@@ -267,7 +231,6 @@ fn another_package_declares(ctx: &Context, name: &str) -> bool {
         .any(|dir| read_dependencies(&dir).iter().any(|d| d.name == name))
 }
 
-/// The teaching error for a command run at a virtual workspace root.
 pub fn workspace_error(ctx: &Context) -> CliError {
     let members = workspace_members(&ctx.root).unwrap_or_default();
     let body = if members.is_empty() {
@@ -285,11 +248,9 @@ pub fn workspace_error(ctx: &Context) -> CliError {
     ))
 }
 
-/// The source a run/build/test compiles: a package with a `Lagom.toml` merges its dependency sources ahead of the entry file (the vendored merge, 20.2); a bare file compiles alone.
-/// Workspace members share the root's lock and vendor directory while resolving their own deps.
+/// Source to compile: a package merges deps ahead of the entry file; a bare file compiles alone.
 pub fn project_source(path: &Path, explicit: bool) -> Result<String, CliError> {
     let own = read_source(path)?;
-    // An explicit file argument compiles alone; the default `main.lagom` is the project entry and gets the merge.
     if explicit || !Path::new(MANIFEST).exists() {
         return Ok(own);
     }
@@ -304,16 +265,12 @@ pub fn project_source(path: &Path, explicit: bool) -> Result<String, CliError> {
     }
 }
 
-/// One recorded dependency: name → source location.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Dependency {
     pub name: String,
-    /// A relative path, a version string, or a `git+<url>` location.
     pub source: String,
 }
 
-/// Strip a TOML line comment, ignoring `#` inside a quoted string.
-/// A path or source may contain `#`; only an unquoted one starts a comment.
 fn strip_comment(line: &str) -> &str {
     let mut in_quote = false;
     let mut escaped = false;
@@ -332,7 +289,6 @@ fn strip_comment(line: &str) -> &str {
     line.trim()
 }
 
-/// Decode one minimal TOML string value: optional surrounding quotes and the escapes the writer emits (`\\`, `\"`, `\n`, `\r`, `\t`).
 fn unquote(value: &str) -> String {
     let v = value.trim();
     let v = v
@@ -357,7 +313,6 @@ fn unquote(value: &str) -> String {
     out
 }
 
-/// Encode a value as a minimal TOML basic string; the writer and reader agree on exactly these escapes, so a path cannot inject a new manifest line.
 fn quote(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
@@ -375,7 +330,6 @@ fn quote(value: &str) -> String {
     out
 }
 
-/// The `[dependencies]` table of `Lagom.toml`, in file order.
 pub fn read_dependencies(dir: &Path) -> Vec<Dependency> {
     let Ok(text) = std::fs::read_to_string(dir.join(MANIFEST)) else {
         return Vec::new();
@@ -404,7 +358,7 @@ pub fn read_dependencies(dir: &Path) -> Vec<Dependency> {
     deps
 }
 
-/// Whether `source` names a git dependency: the explicit `git+` prefix, or any transport git itself accepts (https, ssh, `git@`, `file://`, `*.git`).
+/// Whether `source` names a git dependency (`git+`, https, ssh, `git@`, `file://`, `*.git`).
 pub fn is_git_source(source: &str) -> bool {
     source.starts_with("git+") || is_git_url(source)
 }
@@ -416,7 +370,7 @@ fn is_git_url(source: &str) -> bool {
         || (source.ends_with(".git") && !looks_like_version(source))
 }
 
-/// `owner/repo` (exactly one slash, nothing on disk named that) names the GitHub project `owner/repo`.
+/// `owner/repo` names the GitHub project when nothing on disk has that name.
 pub fn github_shorthand(source: &str) -> Option<String> {
     if source.contains("://") || source.starts_with("git@") {
         return None;
@@ -434,7 +388,6 @@ pub fn github_shorthand(source: &str) -> Option<String> {
     Some(format!("https://github.com/{source}"))
 }
 
-/// A registry version (`0.1.1`, `2.0`): digits and dots only, not a path.
 pub fn looks_like_version(source: &str) -> bool {
     let parts: Vec<&str> = source.split('.').collect();
     (2..=3).contains(&parts.len())
@@ -443,8 +396,6 @@ pub fn looks_like_version(source: &str) -> bool {
             .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
 }
 
-/// The numeric components of a version for ordering/comparison.
-/// Advisory bounds and legacy index entries may carry a prerelease suffix; the core numbers are what a flat resolver can compare.
 pub(crate) fn version_triple(text: &str) -> Option<[u64; 3]> {
     let core = text.split(['-', '+']).next()?.trim();
     let mut out = [0u64; 3];
@@ -461,7 +412,6 @@ pub(crate) fn version_triple(text: &str) -> Option<[u64; 3]> {
     Some(out)
 }
 
-/// Run `git` and treat a nonzero exit as failure text; the caller owns the teaching message built on top.
 pub fn git_capture(args: &[&str]) -> Result<String, String> {
     let out = std::process::Command::new("git").args(args).output();
     match out {
@@ -473,9 +423,7 @@ pub fn git_capture(args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// Shallow-clone `url` into `dest`, removing any previous vendored copy.
-/// Re-adding is the update story; a fresh clone is what a pin resolves.
-/// The failure message names the package and the transport.
+/// Shallow-clone `url` into `dest`, replacing any previous copy.
 fn clone_into(package: &str, url: &str, dest: &Path) -> Result<(), CliError> {
     let _ = std::fs::remove_dir_all(dest);
     let dest_str = dest.to_str().unwrap_or_default();
@@ -487,7 +435,6 @@ fn clone_into(package: &str, url: &str, dest: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
-/// The full commit hash vendored at `dest`.
 fn vendored_sha(dest: &Path) -> Result<String, String> {
     let dest_str = dest.to_str().unwrap_or_default();
     git_capture(&["-C", dest_str, "rev-parse", "HEAD"])
@@ -500,11 +447,7 @@ fn dep(name: &str, source: &str) -> Dependency {
     }
 }
 
-/// Read (or synthesize) the manifest and add one dependency.
-///
-/// Arguments are validated before anything is written, so a bad invocation never creates or touches a manifest: flags are rejected (recorded as-is they would become a dependency no build could vendor), a path source must be an existing package directory (one with a `Lagom.toml`; the manifest's `[package] name` is the key every build merges under), and the one-arg path form names the dependency from that manifest instead of trusting the raw argument.
-///
-/// Then the shape of the source decides the work: a git location is cloned and pinned, a path is recorded and vendored in place, and anything else is a registry version recorded now and fetched by the registry (M3).
+/// Validate and add one dependency, updating the manifest and lock.
 pub fn cmd_add(rest: &[String]) -> CliResult {
     if let Some(flag) = rest.iter().find(|a| a.starts_with('-')) {
         return Err(CliError::Message(format!(
@@ -529,9 +472,7 @@ pub fn cmd_add(rest: &[String]) -> CliResult {
     if ctx.is_virtual_workspace() {
         return Err(workspace_error(&ctx));
     }
-    // Decide what was meant.
-    // A first argument that is a directory is the one-arg path form: the package's own manifest names the dependency.
-    // Anything else is `<name> <path|version>` or a bare registry version.
+    // one-arg path form: the directory's manifest names the dependency
     let (name, requested) = if rest.len() == 1 && Path::new(name_arg).is_dir() {
         let dir = Path::new(name_arg);
         let pkg = manifest_name(dir).ok_or_else(|| missing_manifest(dir))?;
@@ -539,8 +480,7 @@ pub fn cmd_add(rest: &[String]) -> CliResult {
     } else {
         let name = name_arg.clone();
         let requested = rest.get(1).cloned().unwrap_or_else(|| "0.1.0".to_string());
-        // A source that names something on disk must be a vendorable package directory; recording anything else would merge to nothing.
-        // A git location or a GitHub `owner/repo` is not a path even though it carries slashes; a separator-carrying source that names nothing on disk is a typo'd path, not a version.
+        // on-disk sources must be package dirs; git and GitHub sources are not paths
         let dir = Path::new(&requested);
         if dir.exists() {
             if !dir.is_dir() {
@@ -552,7 +492,7 @@ pub fn cmd_add(rest: &[String]) -> CliResult {
             }
             manifest_name(dir).ok_or_else(|| missing_manifest(dir))?;
         } else {
-            // A source that reads as a path (`../lib`, `/abs/lib`, `a\b`) is one even when it also parses as `owner/repo`; only a bare two-part name is eligible for the GitHub shorthand.
+            // a path-looking source beats `owner/repo` shorthand
             let path_like = requested.starts_with('.')
                 || requested.starts_with('/')
                 || requested.contains('\\')
@@ -572,8 +512,7 @@ pub fn cmd_add(rest: &[String]) -> CliResult {
              Pick a name the vendor directory and manifest can hold: `lagom add <name> <path|version>`."
         )));
     }
-    // What the manifest will record, before anything is written: git locations are stored with the explicit `git+` prefix, GitHub shorthand expands, and paths/versions are recorded as given.
-    // Preflight the prospective row against every other member so a conflict cannot leave a half-applied `lagom add` behind.
+    // preflight the new row against every member before writing
     let manifest_source = if is_git_source(&requested) {
         if requested.starts_with("git+") {
             requested.clone()
@@ -594,7 +533,6 @@ pub fn cmd_add(rest: &[String]) -> CliResult {
         let pinned = add_git(&ctx, &name, &requested)?;
         refresh_lock(&ctx, &name, Some(pinned))?;
     } else if Path::new(&requested).exists() {
-        // Path dependency, recorded and vendored in place.
         _ = record(&ctx.package, &name, &requested)?;
         println!("added {name} ({requested}) to {MANIFEST}");
         report_unsafe_visibility(&name, Path::new(&requested));
@@ -604,8 +542,7 @@ pub fn cmd_add(rest: &[String]) -> CliResult {
         let pinned = add_git(&ctx, &name, &format!("git+{url}"))?;
         refresh_lock(&ctx, &name, Some(pinned))?;
     } else {
-        // Registry version: fetch and verify before recording, so a missing or tampered pack never leaves a dependency behind.
-        // With no registry configured the version is recorded for a later `lagom build` (which reports the missing pack).
+        // registry version: fetch and verify first; with no registry, record it for a later build
         if !looks_like_version(&requested) {
             return Err(CliError::Message(format!(
                 "`{requested}` is not a registry version — use dotted numbers (for example 0.1.0).\n\
@@ -630,8 +567,7 @@ pub fn cmd_add(rest: &[String]) -> CliResult {
     Ok(())
 }
 
-/// 28.3's visibility rule: memory risk is not hidden by a dependency graph.
-/// A package that uses `unsafe` without declaring it still installs, but the warning is printed at add time and `lagom audit` turns it into a finding.
+/// 28.3: warn when a package uses `unsafe` without declaring it.
 fn report_unsafe_visibility(name: &str, dir: &Path) {
     if !contains_unsafe(dir) {
         return;
@@ -645,7 +581,7 @@ fn report_unsafe_visibility(name: &str, dir: &Path) {
     }
 }
 
-/// Add (or refresh) a git dependency: clone, verify it carries `.lagom` sources, record the manifest entry unpinned, update the lock to the resolved commit, and return full resolution.
+/// Clone, verify, record the unpinned URL in the manifest, and pin the commit in the lock.
 fn add_git(ctx: &Context, name: &str, requested: &str) -> Result<Dependency, CliError> {
     let url = requested.strip_prefix("git+").unwrap_or(requested);
     let dest = ctx.vendor().join(name);
@@ -664,7 +600,7 @@ fn add_git(ctx: &Context, name: &str, requested: &str) -> Result<Dependency, Cli
     })?;
     let short: String = sha.chars().take(12).collect();
 
-    // Manifest keeps the unpinned URL; the lock keeps the resolved commit.
+    // manifest: unpinned URL; lock: resolved commit
     let manifest_entry = dep(name, &format!("git+{url}"));
     _ = record(&ctx.package, name, &manifest_entry.source)?;
     println!(
@@ -675,7 +611,6 @@ fn add_git(ctx: &Context, name: &str, requested: &str) -> Result<Dependency, Cli
     Ok(dep(name, &format!("{}@{sha}", manifest_entry.source)))
 }
 
-/// Insert or update exactly one dependency row in the manifest's `[dependencies]` table, preserving every other line.
 fn record(dir: &Path, name: &str, source: &str) -> Result<Vec<Dependency>, CliError> {
     let mut deps = read_dependencies(dir);
     deps.retain(|d| d.name != name);
@@ -684,9 +619,7 @@ fn record(dir: &Path, name: &str, source: &str) -> Result<Vec<Dependency>, CliEr
     Ok(read_dependencies(dir))
 }
 
-/// Rebuild the shared lock from every workspace member's manifest, keeping the pins already resolved and replacing `name` with `entry` (or dropping it when `entry` is `None`).
-/// A pin survives only while some member still declares the dependency; a hand-edited manifest row with no pin is appended as written.
-/// Returns the final lock contents in manifest order.
+/// Rebuild the shared lock in manifest order, replacing `name` with `entry` (or dropping it).
 fn refresh_lock(
     ctx: &Context,
     name: &str,
@@ -721,7 +654,6 @@ fn refresh_lock(
     Ok(lock)
 }
 
-/// One `[package]` key of the manifest in `dir` (quotes stripped).
 fn manifest_field(dir: &Path, field: &str) -> Option<String> {
     let text = std::fs::read_to_string(dir.join(MANIFEST)).ok()?;
     let mut in_pkg = false;
@@ -749,19 +681,15 @@ fn manifest_field(dir: &Path, field: &str) -> Option<String> {
     None
 }
 
-/// The `[package] name` of the manifest in `dir`, if there is a declared one.
 pub(crate) fn manifest_name(dir: &Path) -> Option<String> {
     manifest_field(dir, "name")
 }
 
-/// The `[package] version` of the manifest in `dir`.
 pub(crate) fn manifest_version(dir: &Path) -> Option<String> {
     manifest_field(dir, "version")
 }
 
-/// Fetch one registry pack into the shared vendor directory.
-/// `Ok(None)` when no registry is configured or the package is not in it; the build reports that gap with its own teaching message.
-/// `expected` is the lock's content address, which must match the registry's index.
+/// Fetch a registry pack into the vendor dir; `expected` must match the index hash.
 fn fetch_registry_pack(
     ctx: &Context,
     name: &str,
@@ -771,7 +699,6 @@ fn fetch_registry_pack(
     super::registry::fetch_pack(ctx, name, version, expected).map_err(CliError::Message)
 }
 
-/// Use the lock's resolved version for a registry dependency (the lock is authoritative for reproducibility); path and git sources are untouched.
 pub(crate) fn resolve_with_lock(dep: &Dependency, lock: &[Dependency]) -> Dependency {
     if is_git_source(&dep.source) || !looks_like_version(&dep.source) {
         return dep.clone();
@@ -786,8 +713,6 @@ pub(crate) fn resolve_with_lock(dep: &Dependency, lock: &[Dependency]) -> Depend
         .unwrap_or_else(|| dep.clone())
 }
 
-/// A directory cannot be vendored: it has no manifest, so no declared name exists to record the dependency under.
-/// The fix creates one.
 fn missing_manifest(dir: &Path) -> CliError {
     let name = dir
         .file_name()
@@ -807,8 +732,6 @@ fn missing_manifest(dir: &Path) -> CliError {
     ))
 }
 
-/// Remove one dependency from the manifest (and the lock, and its vendored clone under `.lagom/` when it was a git dependency).
-/// Other pins survive.
 pub fn cmd_remove(rest: &[String]) -> CliResult {
     let Some(name) = rest.first() else {
         return Err(CliError::Message("usage: lagom remove <package>".into()));
@@ -830,7 +753,7 @@ pub fn cmd_remove(rest: &[String]) -> CliResult {
         Some(gone) => gone,
         None => return Err(CliError::Message(format!("`{name}` is not a dependency"))),
     };
-    // The clone is shared by the workspace: keep it while another member still declares the dependency (its pin survives too), so an offline build of that member does not lose its source.
+    // keep the clone while another member still declares the dependency
     let shared = another_package_declares(&ctx, name);
     write_dependencies(&ctx.package, &remaining)?;
     refresh_lock(&ctx, name, None)?;
@@ -841,7 +764,6 @@ pub fn cmd_remove(rest: &[String]) -> CliResult {
     Ok(())
 }
 
-/// Make sure a manifest exists (creating a minimal one when absent).
 fn upsert_manifest(dir: &Path) -> CliResult {
     let path = dir.join(MANIFEST);
     if path.exists() {
@@ -858,7 +780,6 @@ fn upsert_manifest(dir: &Path) -> CliResult {
     .map_err(|e| CliError::Message(format!("writing {MANIFEST}: {e}")))
 }
 
-/// Rewrite only the `[dependencies]` table, preserving every other line.
 fn write_dependencies(dir: &Path, deps: &[Dependency]) -> CliResult {
     let path = dir.join(MANIFEST);
     let text =
@@ -877,7 +798,7 @@ fn write_dependencies(dir: &Path, deps: &[Dependency]) -> CliResult {
             written = true;
             continue;
         }
-        // A new table header ends the dependencies table; dep lines and blank lines inside the table are replaced wholesale by the new set (consuming only the first line here used to re-append every later dep line, duplicating keys on the second `add`).
+        // replace dep lines wholesale; consuming one line here used to duplicate keys on the second add
         if in_deps && trimmed.starts_with('[') {
             in_deps = false;
             out.push(line.to_string());
@@ -898,8 +819,6 @@ fn write_dependencies(dir: &Path, deps: &[Dependency]) -> CliResult {
         .map_err(|e| CliError::Message(format!("writing {MANIFEST}: {e}")))
 }
 
-/// 28.3: does this package's `.lagom` sources mention `unsafe`?
-/// The lexer scan answers without needing a clean compile, so a dependency that is still being authored is still visible.
 pub fn contains_unsafe(dir: &Path) -> bool {
     for file in list_lagom(dir) {
         let Ok(text) = std::fs::read_to_string(&file) else {
@@ -917,7 +836,6 @@ pub fn contains_unsafe(dir: &Path) -> bool {
     false
 }
 
-/// 28.3: does the package declare `contains unsafe = true` under `[package]`?
 pub fn declares_unsafe(dir: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(dir.join(MANIFEST)) else {
         return false;
@@ -939,7 +857,6 @@ pub fn declares_unsafe(dir: &Path) -> bool {
     false
 }
 
-/// The lock, parsed as `name = "source"` lines (git entries carry `@<sha>`).
 pub fn read_lock(dir: &Path) -> Vec<Dependency> {
     let Ok(text) = std::fs::read_to_string(dir.join(LOCK)) else {
         return Vec::new();
@@ -957,9 +874,6 @@ pub fn read_lock(dir: &Path) -> Vec<Dependency> {
         .collect()
 }
 
-/// The lock: name → resolved source (stable order).
-/// Written after every add/remove and by the build merge, so the lock is always in step.
-/// `write_lock_in` against an explicit directory is the one writer; the context decides whether that directory is the package or a workspace root.
 pub fn write_lock_in(dir: &Path, deps: &[Dependency]) -> CliResult {
     let mut lines =
         vec!["# Lagom.lock — resolved dependencies. Edit via `lagom add`/`remove`.".to_string()];
@@ -972,9 +886,8 @@ pub fn write_lock_in(dir: &Path, deps: &[Dependency]) -> CliResult {
         .map_err(|e| CliError::Message(format!("writing {LOCK}: {e}")))
 }
 
-/// The sources of every dependency plus every `.lagom` source in the package, merged in dependency order: dependency declarations compile first, then the package's own code.
-/// Path sources resolve from the package (a member's `../core` is not the workspace root's `../core`); vendored sources resolve from the root's shared `.lagom/`.
-/// Returns the merged source text and the files consumed (for messages).
+/// Dependency sources plus the package's own `.lagom` files, deps first.
+/// Path deps resolve from the package; vendored deps from the root's `.lagom/`.
 pub fn merged_sources(ctx: &Context) -> Option<(String, Vec<PathBuf>)> {
     let deps = read_dependencies(&ctx.package);
     let lock = read_lock(&ctx.root);
@@ -995,7 +908,6 @@ pub fn merged_sources(ctx: &Context) -> Option<(String, Vec<PathBuf>)> {
             }
         }
     }
-    // The package's own sources (excluding dependencies themselves).
     for f in list_lagom(&ctx.package) {
         if let Ok(text) = std::fs::read_to_string(&f) {
             merged.push_str(&text);
@@ -1010,7 +922,6 @@ pub fn merged_sources(ctx: &Context) -> Option<(String, Vec<PathBuf>)> {
     }
 }
 
-/// Where one dependency's sources live, resolved like the lock says: git deps from the root's vendored clone, path deps relative to the package, registry versions from the root's `.lagom/<name>-<version>/` pack.
 pub(crate) fn dependency_dir(package: &Path, root: &Path, dep: &Dependency) -> Option<PathBuf> {
     if !valid_package_name(&dep.name) {
         return None;
@@ -1032,13 +943,7 @@ pub(crate) fn dependency_dir(package: &Path, root: &Path, dep: &Dependency) -> O
     None
 }
 
-/// Make sure every recorded dependency the build needs is on disk, and that pinned git dependencies are at their pin:
-/// - a git dep with no vendored copy → clone (a fresh checkout builds), checking out the locked hash when the repository has moved on;
-/// - a vendored copy whose HEAD no longer matches its pin → refetch by hash (never silently upgrade);
-/// - a registry version with no pack → report it, instead of skipping it and producing a misleading unknown-name error;
-/// - path deps are dev-owned and must exist as recorded.
-///
-/// Called by `lagom run`/`lagom build`/`lagom test` before merging sources.
+/// Make sure dependencies are on disk and git deps sit at their lock pin; called before merging.
 pub fn ensure_vendored(ctx: &Context) -> Result<(), CliError> {
     let deps = read_dependencies(&ctx.package);
     if deps.is_empty() {
@@ -1075,7 +980,6 @@ pub fn ensure_vendored(ctx: &Context) -> Result<(), CliError> {
             }
             continue;
         }
-        // Path dependencies are dev-owned and simply must exist as recorded.
         if ctx.package.join(&dep.source).is_dir() {
             continue;
         }
@@ -1086,7 +990,7 @@ pub fn ensure_vendored(ctx: &Context) -> Result<(), CliError> {
                 dep.name, dep.source
             )));
         }
-        // The lock is authoritative: its version and content address win over the manifest's "latest asked-for" version.
+        // lock version and hash win over the manifest
         let (version, want_hash) = lock
             .iter()
             .find(|l| l.name == dep.name)
@@ -1104,7 +1008,7 @@ pub fn ensure_vendored(ctx: &Context) -> Result<(), CliError> {
             if let Some(want) = &want_hash {
                 let actual = super::registry::pack_hash(&dest).map_err(CliError::Message)?;
                 if &actual != want {
-                    // A tampered or stale pack is removed; the fetch below must reproduce the pinned content or fail.
+                    // remove a stale or tampered pack so fetch must reproduce the pin
                     let _ = std::fs::remove_dir_all(&dest);
                     need = true;
                 }
@@ -1121,8 +1025,7 @@ pub fn ensure_vendored(ctx: &Context) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Clone `url` into `dest` and, when the lock pins an exact hash that is not the fresh HEAD, fetch and check out exactly that hash.
-/// Failure to reach the pin never silently substitutes another commit: the build either reproduces the pin or stops with the reason.
+/// Clone `url`, checking out the locked hash when HEAD differs; never substitute another commit.
 fn refetch_at(
     dest: PathBuf,
     name: &str,
@@ -1176,7 +1079,6 @@ fn wshort(sha: &str) -> String {
     sha.chars().take(12).collect()
 }
 
-/// The `.lagom` files directly inside `dir` (non-recursive: a package is one directory of files, and nested directories are not searched).
 fn list_lagom(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
@@ -1238,7 +1140,6 @@ mod tests {
         .unwrap();
         std::fs::write(dir.join("main.lagom"), "say twice 21\n").unwrap();
         let (merged, files) = merged_sources(&context(&dir)).expect("merged");
-        // Dependency first, then the project's own file.
         let dep_pos = merged.find("gives back n times 2").expect("dep source");
         let main_pos = merged.find("say twice 21").expect("main source");
         assert!(dep_pos < main_pos);
@@ -1262,16 +1163,12 @@ mod tests {
         let dir = tmpdir("shorthand");
         let sampled = dir.join("owner").join("repo");
         std::fs::create_dir_all(&sampled).unwrap();
-        // Paths are spelled with forward slashes here: `github_shorthand` splits on '/', so a Windows `C:\…` string would not even parse as a name (and the test would be checking nothing).
         let slashed = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/");
-        // A real local directory named `owner/repo` is a path dependency.
         assert_eq!(github_shorthand(&slashed(&sampled)), None);
-        // A real local directory anywhere in the string stays a path check.
         assert_eq!(
             github_shorthand(&slashed(&sampled.parent().unwrap().join("repo"))),
             None
         );
-        // A name-shaped string names the GitHub package.
         assert_eq!(
             github_shorthand("cards/deck").as_deref(),
             Some("https://github.com/cards/deck")
@@ -1313,7 +1210,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A git dependency vendored by a previous session resolves from `.lagom/<name>`, including when its manifest value is the pinned form written by another tool.
     #[test]
     fn merged_sources_resolves_git_deps_from_the_vendor_dir() {
         let dir = tmpdir("gitmerge");

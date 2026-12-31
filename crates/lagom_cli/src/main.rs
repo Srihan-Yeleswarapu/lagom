@@ -1,13 +1,8 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The `lagom` CLI (M0), shipped as one binary like Go's toolchain (00 §26.1).
-//!
-//! `main.rs` is dispatch only: arg parsing, the command table, and the exit-code mapping.
-//! Every command lives in its own module with one `cmd_*` entry point.
-//! `help` owns the usage text and version line; `words` owns its flag handling.
-//! Shared plumbing (the error type, the source-file convention, stdin, failure rendering) lives in `args`.
-//! `doc|play|add| profile` are M1+ (doc 09/10); unknown commands say so and point at the command list.
+//! The `lagom` CLI (M0): one binary, one module per command.
+//! This file is dispatch, the command table, and exit-code mapping only.
 
 mod args;
 mod bench;
@@ -31,6 +26,7 @@ mod packages;
 mod play;
 mod profile;
 mod registry;
+mod replay;
 mod run;
 mod template;
 mod test;
@@ -54,13 +50,10 @@ fn main() -> ExitCode {
             eprint!("{msg}");
             ExitCode::from(1)
         }
-        // The user's toolchain or environment failed, not the compiler.
-        // Say so plainly and exit 1.
         Err(CliError::Tool(msg)) => {
             eprintln!("{msg}");
             ExitCode::from(1)
         }
-        // Native exit codes propagate (unhandled failure = 1, panic = 101).
         Err(CliError::Exit(code)) => ExitCode::from(code),
     }
 }
@@ -78,6 +71,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         "remove" => packages::cmd_remove(rest),
         "publish" => registry::cmd_publish(rest),
         "profile" => profile::cmd_profile(rest),
+        "replay" => replay::cmd_replay(rest),
         "bench" => bench::cmd_bench(rest),
         "fuzz" => fuzz::cmd_fuzz(rest),
         "bind" => bind::cmd_bind(rest),
@@ -112,7 +106,6 @@ mod dispatch_tests {
     }
 
     fn quiet(args: Vec<String>) -> Result<(), CliError> {
-        // Commands print to stdout in tests; capture is not needed for correctness.
         catch_unwind(AssertUnwindSafe(|| dispatch(&args))).expect("dispatch must not panic")
     }
 

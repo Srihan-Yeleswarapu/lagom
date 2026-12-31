@@ -17,7 +17,7 @@ pub fn cmd_explain(rest: &[String]) -> CliResult {
         );
         return Ok(());
     };
-    // Runtime lessons (R00n) and compiler codes (E0nnn) share one command: the LOM failure report names both kinds (26.5's answer 8).
+    // runtime lessons (R00n) and compiler codes (E0nnn) share one command
     let writeup = explain::lookup(code)
         .or_else(|| explain::runtime_lesson(code));
     match writeup {
@@ -29,8 +29,6 @@ pub fn cmd_explain(rest: &[String]) -> CliResult {
             )))
         }
     }
-    // The context pass: with a file argument, the compiler runs on the file and renders every firing of this code below the page.
-    // The general rule then meets the writer's program (doc 09's ledger: the page ships the concept, the diagnostic instance ships the context).
     if let Some(path) = rest
         .get(1)
         .filter(|p| !p.starts_with('-'))

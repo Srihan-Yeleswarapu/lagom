@@ -1,16 +1,8 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom lsp`: the language server for editors (00 §26.4, doc 09 §4, M2).
-//!
-//! A stdio JSON-RPC process that speaks the LSP subset the teaching story needs: full-text sync → `publishDiagnostics` (the compiler's teaching diagnostics, unaltered, plus the fix line editors can show in the tooltip), `hover` (the inferred type of the name under the cursor, straight from sema's span-keyed side table), and `definition` (7.0.3's headline case: a multi-word run jumps to its `make`/`takes` binding through the `resolved_uses` side table, with a call→callee fallback for call sites).
-//!
-//! Positions: LSP uses 0-based lines and UTF-16 columns; the compiler maps spans as 1-based lines and character columns (`SourceFile::line_col`).
-//! Both conversions live here, at the protocol edge, so nothing else in the workspace has to know LSP units.
-//! They agree on the BMP (what a student types in practice); the conversions handle astral-plane text correctly anyway.
-//!
-//! Errors: one unparseable message is logged to stderr and the loop continues, because an editor session must not die on a bad write.
-//! An unknown request gets the -32601 method-not-found error instead of silence (silence hangs the editor waiting for its reply).
+//! `lagom lsp`: the stdio language server (00 §26.4, doc 09 §4).
+//! Full-text sync, diagnostics, hover, definition, references, and rename; LSP positions stay at the protocol edge.
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
@@ -18,7 +10,6 @@ use std::io::{BufRead, Write};
 use lagom_diagnostics::{Diagnostic, Severity, Span};
 use serde_json::{json, Value};
 
-/// The checked program of a clean document: the hover/definition data.
 type Checked = lagom_sema::CheckedProgram;
 
 pub fn cmd_lsp(_rest: &[String]) -> super::args::CliResult {
@@ -69,9 +60,7 @@ pub fn run() -> super::args::CliResult {
                 }
             }
             "textDocument/didChange" => {
-                // Incremental sync (change: 2): the changes apply in order.
-                // A range edit replaces its span and a range-less change is a full-document replace.
-                // One reanalysis at the end of the batch, not per keystroke.
+                // apply edits in order, then reanalyze once
                 let uri = params
                     .get("textDocument")
                     .and_then(|d| d.get("uri"))
@@ -108,8 +97,7 @@ pub fn run() -> super::args::CliResult {
                 let result = server.with_position_and_new_name(&params, |server, uri, src, position, new_name| {
                     server.rename(uri, src, &position, &new_name)
                 });
-                // A rename the server cannot stand behind answers an error.
-                // Silence would read as a hang in the editor.
+                // rename failure answers an error so the editor does not hang
                 match result {
                     Some(Ok(changes)) => respond(id, Some(changes), None),
                     Some(Err(reason)) => respond(
@@ -135,7 +123,7 @@ pub fn run() -> super::args::CliResult {
                 respond(id, Some(result.unwrap_or(Value::Null)), None);
             }
             other => {
-                // Unknown requests must be answered; unknown notifications drop silently.
+                // answer unknown requests; drop unknown notifications
                 if id.is_some() {
                     respond(
                         id,
@@ -152,12 +140,9 @@ pub fn run() -> super::args::CliResult {
     Ok(())
 }
 
-// Server state
 
 struct Server {
-    /// uri → source text of every open document.
     docs: HashMap<String, String>,
-    /// uri → checked program, present only while the document checks clean.
     checked: HashMap<String, Checked>,
 }
 
@@ -174,8 +159,7 @@ impl Server {
         self.refresh(uri);
     }
 
-    /// Apply a didChange batch: every content change in order, then one reanalysis.
-    /// A ranged edit splices its replacement into the byte span the range points at; a range-less edit replaces the whole document (both are legal in incremental mode).
+    /// Apply a didChange batch in order, then reanalyze once.
     fn apply_changes(&mut self, uri: &str, changes: &[Value]) {
         let mut text = self
             .docs
@@ -223,7 +207,6 @@ impl Server {
         publish_diagnostics(uri, &[], "");
     }
 
-    /// Run `f` with the document state for a hover/definition request.
     fn with_position<R>(
         &self,
         params: &Value,
@@ -238,13 +221,12 @@ impl Server {
         Some(f(self, uri, src, position))
     }
 
-    /// Rename also carries `newName`, validated by the server: whatever lands must re-parse as the same kind of name run (words separated by single spaces, no punctuation).
+    /// `newName` must parse as the same kind of name run.
     fn with_position_and_new_name<R>(
         &self,
         params: &Value,
         f: impl FnOnce(&Self, &str, &str, Position, &str) -> R,
     ) -> Option<R> {
-        // `newName` is looked up before the closure so the closure keeps returning `R` directly.
         let new_name = params.get("newName").and_then(Value::as_str)?;
         self.with_position(params, |server, uri, src, position| {
             f(server, uri, src, position, new_name)
@@ -256,7 +238,7 @@ impl Server {
             return Value::Null; // hover on a broken program has no types to show
         };
         let offset = offset_at(src, position);
-        // The narrowest typed span containing the offset is the token the student is pointing at; an outer span would describe the whole expression the name sits inside.
+        // narrowest typed span at the offset is the token under the cursor
         let mut best: Option<(Span, &lagom_sema::Type)> = None;
         for (span, ty) in &checked.node_types {
             if span.start <= offset && offset < span.end {
@@ -272,7 +254,6 @@ impl Server {
         match best {
             None => Value::Null,
             Some((span, ty)) => {
-                // The name run's span may include the separator space after it; the hover reads better on the trimmed form.
                 let label = safe_slice(src, span.start, span.end).trim().to_string();
                 json!({
                     "contents": {
@@ -295,8 +276,7 @@ impl Server {
             .unwrap_or(Value::Null)
     }
 
-    /// The entity under the cursor: the shared shape behind definition, rename, and find-references.
-    /// They must agree on the target, or hover says one thing and rename changes another.
+    /// Entity under the cursor, shared by definition, rename, and references.
     fn find_target(
         &self,
         uri: &str,
@@ -305,7 +285,7 @@ impl Server {
         offset: usize,
     ) -> Option<Target> {
         let _ = uri;
-        // 0. The cursor sits on a declaration (the `make`/`takes` binding, a function header): the decl spans are the resolved_uses values, so the overlay check comes first. References and rename started from the declaration must find the same entity a use click finds.
+        // 0. cursor on a declaration
         let decl_hits: Vec<&Span> = checked
             .resolved_uses
             .values()
@@ -315,7 +295,7 @@ impl Server {
             return Some(Target::Use(**decl));
         }
 
-        // 1. A use the checker resolved to a binding or a function value: the direct resolved_uses entry (the whole-run case, single- or multi-word).
+        // 1. resolved use
         if let Some(decl) = smallest_containing(&checked.resolved_uses, offset)
             .and_then(|use_span| checked.resolved_uses.get(use_span))
         {
@@ -323,7 +303,7 @@ impl Server {
         }
 
 
-        // 2. A call: the callee-name text names a checked function (LOM's provenance anchor spans cover the call's name run).
+        // 2. call: callee text names a checked function
         let callee_hit = checked
             .callee_spans
             .values()
@@ -338,7 +318,7 @@ impl Server {
             }
         }
 
-        // 3. Bare word under the cursor matching a callable's name (first-class function references, header clicks). Single words only: multi-word runs belong to edges 1 and 2, and guessing run boundaries here would risk the wrong jump.
+        // 3. bare word matching a callable name (single words only)
         if let Some(word) = word_at(src, offset) {
             if let Some(decl) = decl_span_of(checked, &word) {
                 return Some(Target::Callable { decl });
@@ -347,18 +327,15 @@ impl Server {
         None
     }
 
-    /// The spans in this document that name the entity `target` names.
     fn spans_of_target(&self, src: &str, checked: &Checked, target: &Target) -> Vec<Span> {
         let decl = target.decl_span();
-        // Every resolved use that lands on the declaration: binding reads, first-class function values, multi-word runs alike.
         let mut spans: Vec<Span> = checked
             .resolved_uses
             .iter()
             .filter(|(_, use_decl)| *use_decl == &decl)
             .map(|(use_span, _)| *use_span)
             .collect();
-        // Callables also collect their call sites: a call whose callee span's text equals the callable's own displayed name (the text the decl range carries).
-        // For bindings there is no callable with that declaration span, so this arm contributes nothing.
+        // callables also add call sites whose callee text matches the callable name
         let own_name = safe_slice(src, decl.start, decl.end).trim().to_string();
         let is_callable = decl_span_of(checked, &own_name) == Some(decl);
         if is_callable {
@@ -369,7 +346,7 @@ impl Server {
                 }
             }
         }
-        // `Span` carries no ordering; the start offset orders and dedups (adjacent duplicates after the key sort are the only repeats).
+        // Span has no ordering; sort and dedup by start offset
         spans.sort_by_key(|s| s.start);
         spans.dedup_by_key(|s| s.start);
         spans
@@ -435,7 +412,6 @@ impl Server {
     }
 }
 
-/// The entity the cursor points at: a resolved use (whose declaration stands alone) or a callable (named only through its declaration's text; the spans_of_target funnel reads the name there, uniformly for both call sites and first-class references).
 enum Target {
     Use(Span),
     Callable { decl: Span },
@@ -455,15 +431,12 @@ fn edit_of(uri: &str, src: &str, span: Span, replacement: &str) -> Value {
     json!({ "range": range_of(src, span), "newText": replacement })
 }
 
-/// The smallest span containing the offset.
 fn smallest_containing<V>(map: &HashMap<Span, V>, offset: usize) -> Option<&Span> {
     map.keys()
         .filter(|s| s.start <= offset && offset < s.end)
         .min_by_key(|s| s.end - s.start)
 }
 
-/// A callable's declaration span by its displayed name.
-/// This is the one index the checker's side tables do not keep, so it is built from the checked items.
 fn decl_span_of(checked: &Checked, name: &str) -> Option<Span> {
     for item in &checked.items {
         match item {
@@ -499,7 +472,6 @@ fn decl_span_of(checked: &Checked, name: &str) -> Option<Span> {
     None
 }
 
-/// The single word at (or past) the offset.
 fn word_at(src: &str, offset: usize) -> Option<String> {
     let bytes = src.as_bytes();
     let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
@@ -518,9 +490,7 @@ fn word_at(src: &str, offset: usize) -> Option<String> {
     }
 }
 
-// Analysis + diagnostic mapping
-
-/// One analysis pass of a document: the checked program when the front end is clean (`None` otherwise, so hover on a broken program shows nothing rather than a type the checker cannot stand behind), and the diagnostics to publish (parse errors, check errors, or warnings).
+/// One analysis pass: checked program (None if errors) and diagnostics to publish.
 fn analyze(src: &str) -> (Option<Checked>, Vec<Diagnostic>) {
     let (program, parse_diags) = lagom_parser::parse(src);
     if !parse_diags.is_empty() {
@@ -529,8 +499,7 @@ fn analyze(src: &str) -> (Option<Checked>, Vec<Diagnostic>) {
     let checked = lagom_sema::check(&program, src);
     let items = checked.diags.items.clone();
     if items.iter().any(|d| d.severity == Severity::Error) {
-        // Errors (with their notes) only.
-        // Warnings during a failing check are noise, matching the pipeline's own filter.
+        // errors only; warnings during a failing check are noise
         return (
             None,
             items
@@ -543,10 +512,7 @@ fn analyze(src: &str) -> (Option<Checked>, Vec<Diagnostic>) {
         .into_iter()
         .filter(|d| d.severity == Severity::Warning)
         .collect();
-    // The rest of the pipeline (HIR → MIR → verify) never fails on a clean check except internally, and an internal failure is a document event the editor must see.
-    // The first check's side tables stay alive for hover/definition; the verification pass re-runs `check` and hands it to the lowering.
-    // Small documents make the duplicate pass invisible.
-    // Correctness first.
+    // verification re-runs check; cheap on small documents
     let verify_check = lagom_sema::check(&program, src);
     let mir = lagom_mir::lower(lagom_hir::lower(verify_check));
     if let Err(message) = lagom_mir::verify(&mir) {
@@ -600,15 +566,13 @@ fn severity_code(s: Severity) -> u8 {
     }
 }
 
-// Position conversion (the only LSP-unit code in the workspace)
+// position conversion (UTF-16)
 
 struct Position {
     line: usize,
-    /// UTF-16 code units, as LSP speaks.
     character: usize,
 }
 
-/// An LSP {start, end} range read into positions.
 fn read_range(range: Option<&Value>) -> Option<(Position, Position)> {
     let range = range?.as_object()?;
     let start = Position::from_json(range.get("start"))?;
@@ -626,7 +590,6 @@ impl Position {
     }
 }
 
-/// Byte offset of an LSP position in this source.
 fn offset_at(src: &str, p: &Position) -> usize {
     let mut line = 0usize;
     let mut offset = 0usize;
@@ -648,7 +611,6 @@ fn offset_at(src: &str, p: &Position) -> usize {
     offset.min(src.len())
 }
 
-/// The LSP range of a compiler span: 0-based lines, UTF-16 columns.
 fn range_of(src: &str, span: Span) -> Value {
     json!({
         "start": point_of(src, span.start),
@@ -656,7 +618,6 @@ fn range_of(src: &str, span: Span) -> Value {
     })
 }
 
-/// The LSP point of a byte offset.
 fn point_of(src: &str, offset: usize) -> Value {
     let mut o = offset.min(src.len());
     while o > 0 && !src.is_char_boundary(o) {
@@ -694,7 +655,7 @@ fn safe_slice(src: &str, start: usize, end: usize) -> String {
     src[start..end].to_string()
 }
 
-// Tests
+// tests
 
 #[cfg(test)]
 mod analysis_tests {
@@ -702,7 +663,6 @@ mod analysis_tests {
 
     #[test]
     fn analyze_produces_side_tables_for_a_clean_program() {
-        // The block form of `if` takes no `then` (`then` is the one-line form), and the body indents under the `if`.
         let src = "make top score equal to 10\n\nif top score is greater than 5\n    say \"high\"\n";
         let (checked, diags) = analyze(src);
         let some = checked.expect("a clean program yields its side tables");
@@ -722,14 +682,11 @@ mod analysis_tests {
 
     #[test]
     fn a_ranged_change_splices_its_span() {
-        // Insert, replace, delete, and a multi-line edit, in one batch.
-        // The server reanalyses once at the end.
         let mut server = Server::new();
         server.open(
             "file:///t.lagom",
             "make a equal to 1\nmake b equal to 2\n",
         );
-        // The `2` on line 1 is character 16; the `1` on line 0 is 16 too.
         let changes = vec![
             serde_json::json!({
                 "range": {"start": {"line": 1, "character": 16}, "end": {"line": 1, "character": 17}},
@@ -778,15 +735,13 @@ mod analysis_tests {
     #[test]
     fn offset_at_reads_lsp_positions() {
         let src = "ab\nmake x equal to 1\n";
-        // line 1 starts at offset 3; `character: 7` walks `mk`… to the space after `x` (offset 10, characters and bytes agree in ASCII).
         assert_eq!(offset_at(src, &Position { line: 1, character: 7 }), 10);
         assert_eq!(offset_at(src, &Position { line: 0, character: 1 }), 1);
-        // A line past the end clamps to the text length.
         assert_eq!(offset_at("x", &Position { line: 5, character: 0 }), 1);
     }
 }
 
-// Framing
+// framing
 
 pub(crate) fn read_message(reader: &mut impl BufRead) -> Option<String> {
     let mut length = None;
@@ -817,7 +772,7 @@ fn write_message(body: &Value) {
     let mut out = std::io::stdout().lock();
     let _ = write!(out, "Content-Length: {}\r\n\r\n{}", text.len(), text);
     let _ = out.flush();
-    // stdout stays exclusively the LSP channel; human chatter is stderr's.
+    // stdout is the LSP channel; chatter goes to stderr
 }
 
 fn respond(id: Option<Value>, result: Option<Value>, error: Option<Value>) {
@@ -852,7 +807,6 @@ mod coverage_tests {
         let extra = b"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: 3\r\n\r\nabc";
         let mut cur = Cursor::new(extra.to_vec());
         assert_eq!(read_message(&mut cur), Some("abc".to_string()));
-        // Two frames back to back.
         let two = b"Content-Length: 2\r\n\r\n{}Content-Length: 5\r\n\r\n[1,2]";
         let mut cur = Cursor::new(two.to_vec());
         assert_eq!(read_message(&mut cur), Some("{}".to_string()));
@@ -923,7 +877,7 @@ mod coverage_tests {
         let src = "a😀b\nc";
         assert_eq!(point_of(src, 0), json!({"line": 0, "character": 0}));
         assert_eq!(point_of(src, 1), json!({"line": 0, "character": 1}));
-        // Offset 2 lands inside the four-byte emoji; it clamps back to the char boundary.
+        // offset inside the emoji clamps to a char boundary
         assert_eq!(point_of(src, 2), json!({"line": 0, "character": 1}));
         assert_eq!(point_of(src, 5), json!({"line": 0, "character": 3}));
         assert_eq!(point_of(src, 6), json!({"line": 0, "character": 4}));
@@ -1018,7 +972,6 @@ mod coverage_tests {
         assert_eq!(def["uri"], uri);
         assert_eq!(def["range"]["start"], json!({"line": 0, "character": 5}));
         assert_eq!(def["range"]["end"], json!({"line": 0, "character": 15}));
-        // Clicking the declaration itself resolves to the same declaration.
         let decl_pos = Position { line: 0, character: 6 };
         let def_decl = server.definition(uri, MULTIWORD_SRC, &decl_pos);
         assert_eq!(def_decl["range"]["start"], json!({"line": 0, "character": 5}));

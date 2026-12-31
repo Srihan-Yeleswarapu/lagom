@@ -1,15 +1,8 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom debug --dap`: the M3 teaching debugger's adapter (doc 09 §5).
-//!
-//! The adapter speaks the Debug Adapter Protocol over stdio (`Content-Length` framing) and runs the program on the one interpreter evaluator, so a paused value is exactly the value a normal run sees.
-//! It supports the teaching subset: line breakpoints, instruction stepping (`next`/`stepIn` move one instruction, the interpreter's unit), continue, pause-at-next-instruction, one frame with `Locals` scopes/variables, `evaluate` for a local name, and terminate/disconnect.
-//! Program output streams as DAP `output` events; `ask` reads the lines supplied by `launch.arguments.stdin`.
-//! The teaching pane is the custom `lagom/teaching` event after each stop (`teaching.rs`), which the VS Code extension writes to its Lagom output channel.
-//!
-//! Limits: this is the interpreter adapter.
-//! Doc 09's native DWARF story (Cranelift debug info, multi-frame stacks) is the later upgrade; the protocol surface here does not change when it lands.
+//! `lagom debug --dap`: the Debug Adapter Protocol server over stdio (doc 09 §5).
+//! Line breakpoints, instruction stepping, one frame with locals, and `lagom/teaching` events.
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -26,14 +19,12 @@ use super::lsp::read_message;
 use super::profile::friendly_fn;
 use super::teaching::ChangeTracker;
 
-/// One message from the client reader thread.
 enum Incoming {
     Message(Value),
     Eof,
 }
 
-/// The protocol writer.
-/// All server messages go through here so `seq` is monotonic and stdout stays exclusively the DAP channel.
+/// Protocol writer; all output goes through it so `seq` stays monotonic.
 struct DapOut {
     seq: i64,
 }
@@ -92,8 +83,7 @@ fn args_of(request: &Value) -> &Value {
     request.get("arguments").unwrap_or(&Value::Null)
 }
 
-/// Read DAP-framed messages on a thread, so a paused program can still see `continue`, `disconnect`, and inspection requests.
-/// The reader never writes; every response is emitted by the session thread, keeping `seq` ordered.
+/// Reader thread so a paused program still sees `continue`, `disconnect`, and inspection.
 fn start_reader() -> Receiver<Incoming> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -114,7 +104,6 @@ fn start_reader() -> Receiver<Incoming> {
     rx
 }
 
-/// What the pre-run conversation produced.
 enum Ready {
     Wait,
     Start(Launch, HashSet<usize>),
@@ -129,8 +118,7 @@ struct Launch {
     workdir: Option<PathBuf>,
 }
 
-/// The initialize/launch/setBreakpoints/configurationDone conversation that precedes execution.
-/// The program starts only when launch and configurationDone have both arrived, in either order (clients differ).
+/// Pre-run conversation: launch and configurationDone are both required, in either order.
 struct PreRun {
     out: Arc<Mutex<DapOut>>,
     cli_path: PathBuf,
@@ -181,7 +169,6 @@ impl PreRun {
                         "exceptionBreakpointFilters": [],
                     })),
                 );
-                // The client may now send setBreakpoints/configurationDone.
                 out.event("initialized", json!({}));
                 Ready::Wait
             }
@@ -261,7 +248,7 @@ impl PreRun {
         } else {
             std::env::current_dir().unwrap_or_default().join(program)
         };
-        // VS Code matches breakpoints by the path it launched, so answer with the canonical one whenever the file exists.
+        // VS Code matches breakpoints by launched path; answer with the canonical path
         let path = std::fs::canonicalize(&path).unwrap_or(path);
         let src = match read_source(&path) {
             Ok(src) => src,
@@ -356,8 +343,7 @@ fn send_run_failure(out: &mut DapOut, text: &str, code: u32) {
     out.event("terminated", json!({}));
 }
 
-/// Compile and execute one launch.
-/// Program output is tapped into `output` events while the run is live; the buffered host transcript is not replayed, so every printed line appears exactly once.
+/// Compile and run one launch, tapping program output into `output` events.
 fn run_program(
     launch: Launch,
     breaks: HashSet<usize>,
@@ -404,7 +390,7 @@ fn run_program(
         launch.stop_on_entry,
     )));
     let outcome = interp.run(&frontend.mir, &launch.src);
-    // Drop the output tap before the final events so the host's replacement cannot keep a writer alive (and so no line can arrive after `exited`).
+    // drop the output tap before final events so no line arrives after `exited`
     let _ = std::mem::replace(&mut interp.host, lagom_interp::Host::new(Vec::new()));
 
     let mut out = out.lock().unwrap();
@@ -430,7 +416,7 @@ fn run_program(
     Ok(())
 }
 
-// The interpreter hook
+// interpreter hook
 
 enum Mode {
     Continue,
@@ -456,7 +442,7 @@ struct DapHook {
     path: PathBuf,
     src: String,
     breaks: HashSet<usize>,
-    /// Breakpoints not yet hit on the current line visit (a loop body re-arms when control leaves the line, matching `lagom debug`).
+    /// Breakpoints not yet hit on the current line visit.
     armed: HashSet<usize>,
     last_line: Option<usize>,
     mode: Mode,
@@ -465,7 +451,6 @@ struct DapHook {
     pending_reason: &'static str,
     paused: Option<Paused>,
     terminating: bool,
-    /// The teaching pane's memory of the last stop in each function.
     tracker: ChangeTracker,
 }
 
@@ -496,8 +481,7 @@ impl DapHook {
         }
     }
 
-    /// Serve requests while the program runs.
-    /// Only control/configuration requests can be honored; inspection needs a stop.
+    /// Serve requests while running; only control requests work without a stop.
     fn poll_running(&mut self) {
         loop {
             match self.rx.try_recv() {
@@ -550,7 +534,7 @@ impl DapHook {
         let lines = requested_lines(request);
         self.breaks = lines.iter().copied().collect();
         self.armed = self.breaks.clone();
-        // A breakpoint added on the line we are stopped at must not re-fire the instant the user continues.
+        // a breakpoint on the current line must not re-fire on continue
         if let Some(line) = self
             .paused
             .as_ref()
@@ -726,7 +710,6 @@ impl lagom_interp::DebugHook for DapHook {
     fn wants(&mut self, _function: &str, span: Span) -> bool {
         self.poll_running();
         if self.terminating {
-            // `pause` turns this into a clean DebugStop.
             return true;
         }
         let line = line_at(&self.src, span.start);
@@ -857,8 +840,7 @@ impl DapHook {
     }
 }
 
-/// `lagom debug --dap`: the adapter entry point.
-/// `cli_path` is the optional file from the command line (a launch request's `program` wins).
+/// `lagom debug --dap` entry point; a launch request's `program` wins over `cli_path`.
 pub fn run(cli_path: PathBuf, initial_breaks: HashSet<usize>) -> CliResult {
     let out = Arc::new(Mutex::new(DapOut::new()));
     let rx = start_reader();
@@ -946,8 +928,6 @@ mod coverage_tests {
     fn dapout_starts_seq_at_one_and_increments() {
         let mut out = DapOut::new();
         assert_eq!(out.seq, 1);
-        // `send` writes to stdout; use the lower-level seq arithmetic via a response only,
-        // which messages writes too. Verify the counter by cloning the struct shape.
         out.seq = 5;
         assert_eq!(out.seq, 5);
         let _ = &out;

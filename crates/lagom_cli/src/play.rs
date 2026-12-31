@@ -2,19 +2,17 @@
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
 //! `lagom play`: the REPL (00 §26.4, doc 09 §18).
-//! It evaluates on the interpreter backend and shows each new binding with its type and value as it goes.
-//! `#replay` re-runs the accepted history deterministically (26.5's replay story, scoped to the session).
+//! Evaluates on the interpreter, echoes new bindings; `#replay` re-runs the session history.
 
 use std::io::{BufRead, Write};
 
 use super::args::{CliError, CliResult};
 use lagom_driver::{Session, StepOutcome};
 
-/// The banner: what the mode shows and the three session commands.
 const BANNER: &str = "lagom play — type Lagom, one statement at a time.\n  Each line runs right away; new bindings print as `name is a <type> = <value>`.\n  Session commands: #replay (re-run everything), #history (step/value history), #exit";
 
 pub fn cmd_play(rest: &[String]) -> CliResult {
-    // A seed makes the session replayable: explicit `#seed N`, else a clock-derived one (printed, so it can be re-pinned).
+    // explicit `#seed N`, else clock-derived (printed so it can be pinned)
     let seed: u64 = rest
         .iter()
         .position(|a| a == "--seed")
@@ -75,7 +73,6 @@ pub fn cmd_play(rest: &[String]) -> CliResult {
             }
             StepOutcome::Rejected { rendered } => {
                 eprint!("{rendered}");
-                // A rejected line must not poison the transcript.
                 let _ = stdout.flush();
             }
         }
@@ -83,11 +80,9 @@ pub fn cmd_play(rest: &[String]) -> CliResult {
     Ok(())
 }
 
-/// The REPL reads stdin itself (it is the interactive surface), so unlike `run --trace` it never pre-reads the piped lines.
-/// Piped sessions work: each line evaluates in turn and EOF ends the session.
+/// REPL reads stdin itself; piped lines work line by line until EOF.
 pub fn _doc() {}
 
-// `play` reports through stdout/stderr and returns Ok; CliError stays imported for the signature's future needs.
 #[allow(unused)]
 fn _assert_error_used(e: CliError) -> CliError {
     e

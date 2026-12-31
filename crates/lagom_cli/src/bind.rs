@@ -1,11 +1,8 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom bind` (17.2): read a C header and emit Lagom `from the C library` declarations.
-//!
-//! Clang parses the header (`-Xclang -ast-dump=json`), so the tool sees the real declarations rather than guessing from text.
-//! Only signatures the FFI can represent are emitted: C numbers, C decimals (`double`), and C strings (`char *`).
-//! Void returns, pointers other than `char *`, `float`, structs, and arrays are skipped and counted; the emitted file is ordinary Lagom and can be checked with `lagom check`.
+//! `lagom bind` (17.2): read a C header with clang's JSON AST dump and emit `from the C library` declarations.
+//! Only C numbers, C decimals, and C strings are emitted; anything else is skipped and counted.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -46,12 +43,10 @@ fn kind(v: &Value) -> &str {
     text(v, "kind").unwrap_or("")
 }
 
-/// The absolute file of a node's source location, when clang printed one.
 fn loc_file(v: &Value) -> Option<&str> {
     v.get("loc")?.get("file")?.as_str()
 }
 
-/// Strip C qualifiers and collapse whitespace.
 fn normalize(ty: &str) -> String {
     let mut out = String::new();
     for word in ty.split_whitespace() {
@@ -114,10 +109,9 @@ fn is_int_name(t: &str) -> bool {
     )
 }
 
-/// A C type the FFI can carry, or why it cannot.
 fn map_type(ty: &str, typedefs: &HashMap<String, String>) -> Result<CType, String> {
     let mut t = normalize(ty);
-    // Follow typedef chains; a cycle or a missing name ends the walk.
+    // follow typedef chains; a cycle or missing name ends the walk
     for _ in 0..16 {
         let Some(next) = typedefs.get(&t) else { break };
         let next = normalize(next);
@@ -149,7 +143,6 @@ fn map_type(ty: &str, typedefs: &HashMap<String, String>) -> Result<CType, Strin
     Err(format!("type `{t}` has no Lagom C form"))
 }
 
-/// A Lagom word name derived from a C parameter name.
 fn param_name(name: &str, index: usize) -> String {
     let mut out = String::new();
     for c in name.chars() {
@@ -194,7 +187,6 @@ fn collect_typedefs(node: &Value, out: &mut HashMap<String, String>) {
     }
 }
 
-/// Walk in source order, tracking the current file the way clang prints it (only the first declaration in a file carries `loc.file`).
 fn collect_functions(
     node: &Value,
     target: &str,
@@ -238,18 +230,17 @@ fn bind_one(
         skipped.push((name.to_string(), "no type information".to_string()));
         return;
     };
-    // Function-pointer returns are not scalar C values.
     if qual.contains("(*") {
         skipped.push((name.to_string(), "function-pointer signature".to_string()));
         return;
     }
-    // The return type ends at the parameter list; `const char *(…)` has no space before its `(`, so split on the first parenthesis, not on " (".
+    // split at the first `(`; `const char *(...)` has no space before it
     let Some(paren) = qual.find('(') else {
         skipped.push((name.to_string(), format!("unrecognized signature `{qual}`")));
         return;
     };
     let ret_text = qual[..paren].trim();
-    // The FFI has no void return: a C function that returns nothing cannot be declared (`returns` is required and names a value).
+    // FFI has no void return; `returns` is required
     if normalize(ret_text) == "void" {
         skipped.push((name.to_string(), "void return".to_string()));
         return;
@@ -608,7 +599,6 @@ mod coverage_tests {
         assert_eq!(fns[0].symbol, "add_twice");
         assert_eq!(fns[0].ret, CType::Number);
         assert_eq!(fns[0].params, vec![("label".to_string(), CType::Text), ("argument_2".to_string(), CType::Decimal)]);
-        // A repeated declaration is skipped silently.
         bind_one(&node, "add_twice", &typedefs, &mut fns, &mut skipped, &mut seen);
         assert_eq!(fns.len(), 1);
         assert!(skipped.is_empty());

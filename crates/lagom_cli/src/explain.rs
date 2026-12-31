@@ -1,11 +1,8 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom explain <code>`: the teaching write-ups (00 §26.1/§26.2: docs in the compiler, so explanations ship with the version that emits them).
-//! M0 covers the concepts every diagnostic links to.
-//! The code index below is the full M0 diagnostic surface.
+//! `lagom explain <code>`: teaching write-ups for diagnostic and runtime lesson codes (26.1).
 
-/// The write-up for a code, if one exists.
 pub fn lookup(code: &str) -> Option<String> {
     let body = match code {
         "E0400" => (
@@ -51,10 +48,10 @@ pub fn lookup(code: &str) -> Option<String> {
             "Ownership and borrowing (9.6)",
         ),
         "E0407" => (
-            "M3 understands `within owning`; arenas arrive at M4.",
-            "The ownership region is the expert tier's zero-cost region (9.6). Allocator-backed arenas (9.8) are a later layer; this build refuses the region rather than pretending the allocations inside go to one.",
+            "After `within`, write `owning` or `arena <name>`.",
+            "`within owning` is the ownership tier (9.6); `within arena <name>` is an allocator-backed arena region (9.8) whose name is used by `free all at <name>`.",
             "within owning",
-            "Ownership and borrowing (9.6)",
+            "Ownership, borrowing, and arenas (9.6, 9.8)",
         ),
         "E0408" => (
             "A C function is called only inside `unsafe because …`.",
@@ -82,7 +79,7 @@ pub fn lookup(code: &str) -> Option<String> {
         ),
         "E0416" => (
             "This type cannot cross the C boundary.",
-            "An exported signature carries C's scalar and string types: `C number` (int64_t), `C decimal` (double), and `C string` (const char *). Lists, maps, options, structures, and classes have no agreed C layout, and ownership modes describe an internal transfer C cannot join.",
+            "An exported signature carries C's scalar and string types — `C number` (int64_t), `C decimal` (double), and `C string` (const char *) — plus `export structure` types with a fixed C layout. Lists, maps, options, plain structures, and classes have no agreed C layout, and ownership modes describe an internal transfer C cannot join. Inside an exported structure, `unsigned 64 bit number` is also refused because Lagom's signed 64-bit `number` cannot hold every C `uint64_t` value exactly; use `signed 64 bit number` or a narrower unsigned field.",
             "takes a C number called n",
             "Being called from C (17.3)",
         ),
@@ -99,16 +96,52 @@ pub fn lookup(code: &str) -> Option<String> {
             "Being called from C (17.3)",
         ),
         "E0419" => (
-            "Two exported functions would become one C symbol.",
-            "An exported name's words join with underscores, so `a b` and `a_b` both become `a_b`. A C symbol identifies exactly one function; rename one of them.",
+            "Two exported declarations would generate the same C name.",
+            "Exported names join their words with underscores, so `a b` and `a_b` both become `a_b`. Exported functions and generated `lagom_<name>` structure typedefs share C's ordinary identifier namespace, and structure fields share one member namespace: `foo bar` and `foo_bar` also collapse to the same member, and keyword or digit-leading fields fall back to `f<index>`. Rename one declaration or field so every generated C name is unique.",
             "export function lagom add",
             "Being called from C (17.3)",
         ),
         "E0418" => (
             "This name is reserved for the generated library surface.",
-            "The compiler emits `lagom_main`, `lagom_library_init`, `lagom_free_string`, the `lagom_c_export_*` wrappers, and the runtime's `rt_*` functions into every library build. An export with one of those symbols would collide with (or override) generated code instead of naming a new C entry point.",
+            "The compiler emits `lagom_main`, `lagom_library_init`, `lagom_free_string`, the `lagom_c_export_*` wrappers, and the runtime's `rt_*` functions into every library build. Exported functions and exported structure typedefs (`lagom_<name>`) must not claim those names, because they would collide with (or override) generated code instead of naming a new C declaration.",
             "export function lagom greet",
             "Being called from C (17.3)",
+        ),
+        "E0430" => (
+            "This raw memory operation needs an `unsafe` or `within owning` region.",
+            "Raw memory bypasses the safe language's bounds and lifetime checks: allocations, deallocations, raw loads and stores, pointer reinterpretation, and `free all at` are only allowed inside a region that declares why the operation is needed. Wrap the statement in `unsafe because <reason>` (or, for allocation and deallocation, in `within owning` or `within arena <name>`).",
+            "unsafe because manipulating a raw buffer",
+            "Unsafe regions and raw memory (18, 9.8)",
+        ),
+        "E0431" => (
+            "Atomic operations and raw memory access are only allowed inside `unsafe because …`.",
+            "Atomics and raw pointer dereferences bypass the safe language's guarantees, so they must sit in an `unsafe` region with a written reason. Wrap the code in `unsafe because <reason>` explaining what the shared state or raw access is for.",
+            "unsafe because updating a shared counter",
+            "Unsafe regions and atomics (18.1, 14.5)",
+        ),
+        "E0432" => (
+            "C structures and fixed-size C types are only allowed in expert code.",
+            "A `C structure` has a fixed byte layout and fixed-width fields. Constructing one, reading or assigning its fields, or using a fixed-size type outside a C structure is only allowed inside `unsafe because <reason>` or `within owning`. Wrap the operation in `unsafe because <reason>` explaining what the C layout is for, or declare a normal `structure`.",
+            "unsafe because building a C packet header",
+            "C structures and expert types (17.3, 18.1)",
+        ),
+        "E0433" => (
+            "A C structure has an invalid field type, width, or layout clause.",
+            "Every field of a `C structure` must be a fixed-size C type (`unsigned 8/16/32/64 bit number`, `signed 8/16/32/64 bit number`, or `a 32/64 bit decimal`). `is packed to N byte(s)` and `is aligned to N bytes` need a positive power-of-two size, and a structure's explicit alignment cannot be smaller than its fields' natural alignment.",
+            "C structure point\n    has x of type signed 32 bit number\n    has y of type signed 32 bit number",
+            "C structures and layout (17.3)",
+        ),
+        "E0434" => (
+            "This literal does not fit in its fixed-width field.",
+            "A fixed-width C integer holds only the range its bits can represent: an unsigned N-bit field holds 0 to 2^N - 1, and a signed N-bit field holds -2^(N-1) to 2^(N-1) - 1. Change the literal to a value in range, or widen the field's type.",
+            "C structure packet header\n    has magic of type unsigned 16 bit number",
+            "C structures and fixed-size types (17.3)",
+        ),
+        "E0435" => (
+            "`free all at <name>` must name the innermost enclosing arena.",
+            "`free all at <name>` releases the allocations of the innermost `within arena <name>` region it sits in. It is an error outside an arena region, and an error inside an arena with a different name: freeing an outer arena would dangle the inner one's allocations. Move the call inside a matching `within arena <name>` region, or change the name to the innermost arena.",
+            "within arena scratch\n    free all at scratch",
+            "Arenas (9.8)",
         ),
         "E0414" => (
             "A property belongs in a test.",
@@ -255,10 +288,10 @@ pub fn lookup(code: &str) -> Option<String> {
             "Structures (7.11)",
         ),
         "E0353" => (
-            "The math module's functions need the right kinds of values.",
-            "`square root of n` takes a number or decimal and gives a decimal; `floor of n` takes a decimal and gives a number.",
-            "use math for square root\nsay square root of 16",
-            "The math module (docs/13 S-7/G-9)",
+            "This name belongs to a module that the file does not use.",
+            "Modules such as `math`, `text`, `csv`, `environment`, `time`, `testing`, and `errors` keep their functions out of scope until the top of the file writes `use <module>`. Add that line, or check that you named the right module.",
+            "use math\nsay square root of 16",
+            "Modules and `use` (docs/07)",
         ),
         "E0354" => (
             "This call needs a different number of arguments.",
@@ -267,10 +300,10 @@ pub fn lookup(code: &str) -> Option<String> {
             "Functions (7.8)",
         ),
         "E0355" => (
-            "A condition must be a boolean.",
-            "`if` (and `repeat while`) needs a value that is `true` or `false`. Use a comparison, not a bare value.",
-            "if score is at least 50\n    say \"pass\"",
-            "Conditions and booleans (7.3, 7.4)",
+            "These two values cannot be compared.",
+            "Equality compares two values only when they have the same type. Convert one side first, or compare values of matching types. `ensure equal` and `ensure different` use the same rule.",
+            "if score is equal to 10\n    say \"pass\"",
+            "Comparisons and equality (7.3)",
         ),
         "E0356" => (
             "Only numbers and decimals can be ordered.",
@@ -635,8 +668,7 @@ send \"hello\" to messages",
     ))
 }
 
-/// Every code the compiler emits, grouped by stage (codes are stable identifiers: E01xx lexer, E02xx parser, E03xx semantics).
-/// The M2 index is the full table, so `lagom explain <code>` is discoverable without the compiler having to fail first.
+/// All emitted codes by stage (E01xx lexer, E02xx parser, E03xx sema).
 pub fn code_index() -> String {
     let mut out = String::new();
     out.push_str("  lexer   E0101–E0108: characters and text that cannot be read\n");
@@ -646,8 +678,7 @@ pub fn code_index() -> String {
     out
 }
 
-/// The runtime lesson pages (M2): the concept footers the LOM failure report links to.
-/// The report teaches one sentence at the crash site; `lagom explain R00n` carries the full write-up (docs-in-the-compiler, 26.1).
+/// Runtime lesson pages (M2), linked from the LOM failure report.
 pub fn runtime_lesson(code: &str) -> Option<String> {
     let body = match code {
         "R001" => (
@@ -690,8 +721,6 @@ pub fn runtime_lesson(code: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    /// Doc 09's rule: the write-ups ship with the version that emits them.
-    /// The two 12.3 constraint codes have pages naming the concept, so an emitted diagnostic never meets `no write-up yet`.
     #[test]
     fn constraint_diagnostics_have_explain_pages() {
         for code in ["E0383", "E0384"] {
@@ -707,7 +736,6 @@ mod tests {
             );
         }
     }
-    /// The index's range strings are claims about real pages: every code a range names must resolve, so the strings cannot drift from the registry again (E0390 once had a page under the wrong key).
     #[test]
     fn index_ranges_name_only_real_pages() {
         let idx = super::code_index();
@@ -729,9 +757,7 @@ mod tests {
         assert!(idx.contains("E0302"), "the index highlights a real code");
     }
 
-    /// The full coverage contract, enforced mechanically: every `"E####"` literal in every compiler crate's source is an emitted diagnostic, so every one must resolve to a teaching page.
-    /// The write-ups ship with the version that emits them (doc 09).
-    /// An emission added without its page fails this test, so every diagnostic the compiler can produce has a `lagom explain` page.
+/// Every `"E####"` literal in compiler crates must resolve to a teaching page.
     #[test]
     fn every_emitted_code_has_a_page() {
         let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -745,7 +771,6 @@ mod tests {
             for entry in std::fs::read_dir(&dir).expect("crates dir").flatten() {
                 let path = entry.path();
                 if path.is_dir() {
-                    // Integration-test directories use fake codes to probe the renderer; only the crates' source emits.
                     if path.file_name().map_or(false, |n| n == "tests") {
                         continue;
                     }
@@ -767,7 +792,6 @@ mod tests {
             let b = text.as_bytes();
             let mut i = 0;
             while i + 7 <= b.len() {
-                // The emitted shape: "E####" exactly.
                 if b[i] == b'"'
                     && b[i + 1] == b'E'
                     && (i + 7 == b.len() || b[i + 6] == b'"')
@@ -794,7 +818,6 @@ mod tests {
             );
         }
     }
-    /// The 11.3 protocol pages exist and teach the right shape (the option contract that makes a walk endable).
     #[test]
     fn iterable_protocol_pages_teach_the_contract() {
         for code in ["E0395", "E0396", "E0397", "E0398"] {
@@ -836,7 +859,6 @@ mod coverage_tests {
                 let mut lines = page.lines();
                 let head = lines.next().unwrap();
                 assert!(head.len() > 10, "{code}: {head}");
-                // The blank line, explanation paragraph, fix block, and concept line are all present.
                 assert!(page.matches("\n\n").count() >= 3, "{code}: {page}");
             }
         }

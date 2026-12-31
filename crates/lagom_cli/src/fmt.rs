@@ -1,16 +1,13 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The canonical formatter (00 §26.3): 4-space indentation, zero-config, lossless in meaning (the AST round-trips through parse → format → parse to the same AST modulo spans).
-//! Idempotent by construction: the output is produced by one deterministic walk.
+//! The canonical formatter (00 §26.3): 4-space indent, zero config, parse/format/parse round-trips.
 
 use lagom_ast::*;
 
 const INDENT: &str = "    ";
 
-/// Re-escape text for a string literal (7.7's escape set): `"`, `\\`, and the interpolation braces are escapable, so any of them in the value must print escaped or the formatted file would not reparse to the same AST (the formatter's lossless contract).
-/// `\n` is string content (G-5's verbatim form), so it prints as itself.
-/// A CR prints as the `\r` escape: a raw CR is invisible line-glue next to the verbatim newline it precedes (M2's HTTP headers are written `\r\n`, and the formatted form must show where the header ends).
+/// Escape a value for a string literal (7.7); `\n` stays bare, CR prints as `\r`.
 fn escape_text(out: &mut String, s: &str) {
     for ch in s.chars() {
         match ch {
@@ -24,7 +21,6 @@ fn escape_text(out: &mut String, s: &str) {
     }
 }
 
-/// Format a whole program.
 pub fn format(program: &Program) -> String {
     let mut out = String::new();
     let mut first = true;
@@ -42,7 +38,16 @@ fn format_item(out: &mut String, item: &Item) {
     match item {
         Item::Function(f) => format_function(out, f),
         Item::Structure(s) => {
-            out.push_str(&format!("structure {}\n", s.name.display()));
+            out.push_str(&format!(
+                "{} {}\n",
+                match (s.exported, s.is_c) {
+                    (true, true) => "export C structure",
+                    (true, false) => "export structure",
+                    (false, true) => "C structure",
+                    (false, false) => "structure",
+                },
+                s.name.display()
+            ));
             for field in &s.fields {
                 out.push_str(&format!(
                     "{INDENT}has {} of type {}\n",
@@ -50,9 +55,20 @@ fn format_item(out: &mut String, item: &Item) {
                     field.ty.display()
                 ));
             }
+            if let Some(n) = s.packed {
+                out.push_str(&format!(
+                    "{INDENT}is packed to {n} {}\n",
+                    if n == 1 { "byte" } else { "bytes" }
+                ));
+            }
+            if let Some(n) = s.align {
+                out.push_str(&format!(
+                    "{INDENT}is aligned to {n} {}\n",
+                    if n == 1 { "byte" } else { "bytes" }
+                ));
+            }
         }
         Item::Kind(k) => {
-            // `kind name ⏎ INDENT { is a variant [with f of type T …] }`
             out.push_str(&format!("kind {}\n", k.name.display()));
             for v in &k.variants {
                 out.push_str(&format!("{INDENT}is a {}", v.name.display()));
@@ -63,8 +79,7 @@ fn format_item(out: &mut String, item: &Item) {
             }
         }
         Item::Class(c) => {
-            // `class name ⏎ INDENT { has … | can <name> … block }` (10.2).
-            // Methods re-render from their receiver-first function form; the receiver parameter (`myself`) is synthesis machinery, not source, so the clause lines re-emit from the body's leading clauses while the receiver param itself is skipped.
+            // methods re-render from the receiver-first form; skip the synthetic `myself`
             out.push_str(&format!("class {}", c.name.display()));
             if let Some(base) = &c.extends {
                 out.push_str(&format!(" extends {}", base.display()));
@@ -76,7 +91,6 @@ fn format_item(out: &mut String, item: &Item) {
             out.push('\n');
             for field in &c.fields {
                 if field.shared {
-                    // 14.4: the guard clause is mandatory on a shared field, so the formatter always restores both halves.
                     out.push_str(&format!(
                         "{INDENT}has shared {} of type {} guarded by a lock\n",
                         field.name.display(),
@@ -95,7 +109,6 @@ fn format_item(out: &mut String, item: &Item) {
                 format_body_without_receiver(out, m);
             }
             if let Some(d) = &c.deinit {
-                // 10.4: the finalizer re-renders from its receiver-first form; the body has no clauses of its own (no takes /returns / can fail on a finalizer).
                 out.push_str(&format!(
                     "{INDENT}before last reference disappears\n"
                 ));
@@ -103,8 +116,6 @@ fn format_item(out: &mut String, item: &Item) {
             }
         }
         Item::Interface(i) => {
-            // `interface name ⏎ INDENT { can <name> [body] }` (10.6).
-            // A requirement line has no body; a default re-renders its body.
             out.push_str(&format!("interface {}\n", i.name.display()));
             for (mname, body) in &i.methods {
                 out.push_str(&format!("{INDENT}can {}\n", mname.display()));
@@ -114,7 +125,6 @@ fn format_item(out: &mut String, item: &Item) {
             }
         }
         Item::TypeAlias(a) => {
-            // One canonical line: the article spelling is uniform, the target type renders in its 7.10 word style.
             out.push_str(&format!(
                 "a type called {} is a {}\n",
                 a.name.display(),
@@ -126,7 +136,6 @@ fn format_item(out: &mut String, item: &Item) {
             format_block(out, &t.body, 1);
         }
         Item::CLibrary(c) => {
-            // 17.2: the fixed header, then each function's signature clauses.
             out.push_str(&format!("from the C library \"{}\"\n", c.library));
             for f in &c.functions {
                 out.push_str(&format!("{INDENT}function {}\n", f.name.display()));
@@ -150,8 +159,6 @@ fn format_item(out: &mut String, item: &Item) {
             }
         }
         Item::Comptime(c) => {
-            // 16.2: header, then the region's functions and statements one indent deeper.
-            // Rendering to a buffer keeps their own nested indentation relative.
             out.push_str("at compile time\n");
             let mut inner = String::new();
             for f in &c.functions {
@@ -181,8 +188,7 @@ fn format_item(out: &mut String, item: &Item) {
     }
 }
 
-/// 9.6's transfer-mode prefix.
-/// The article agrees with the mode word (`an owned …`, `a borrowed …`), not with the type, which is why it is part of the mode rather than left to the type printer.
+/// Transfer-mode prefix (`an owned` / `a borrowed`); the article agrees with the mode word.
 fn param_mode_prefix(mode: lagom_ast::ParamMode) -> &'static str {
     match mode {
         lagom_ast::ParamMode::Owned => "an owned ",
@@ -192,7 +198,7 @@ fn param_mode_prefix(mode: lagom_ast::ParamMode) -> &'static str {
 }
 
 fn format_body_without_receiver(out: &mut String, m: &FunctionDecl) {
-    // Method bodies re-render from the receiver-first lowering (R-2): skip the leading receiver param (`myself`), print any further clauses.
+    // skip the synthetic receiver parameter
     for p in m.params.iter().skip(1) {
         if matches!(p.ty, TypeExpr::Inferred) {
             out.push_str(&format!("{INDENT}{INDENT}takes {}\n", p.name.display()));
@@ -215,7 +221,7 @@ fn format_body_without_receiver(out: &mut String, m: &FunctionDecl) {
 }
 
 fn format_function(out: &mut String, f: &FunctionDecl) {
-    // 17.3: `export` is part of the declaration, not a build flag.
+    // export is part of the declaration
     if f.exported {
         out.push_str("export ");
     }
@@ -249,7 +255,6 @@ fn format_block(out: &mut String, block: &Block, depth: usize) {
     }
 }
 
-/// Statements print with a trailing newline; nested blocks indent deeper.
 fn format_stmt(out: &mut String, s: &Stmt, depth: usize) {
     format_stmt_indented(out, s, depth)
 }
@@ -288,7 +293,7 @@ fn format_stmt_indented(out: &mut String, s: &Stmt, depth: usize) {
                 if i == 0 {
                     out.push_str("if ");
                 } else {
-                    // A continuation header line carries its own pad: the caller only indents the statement's first line.
+                    // continuation header lines carry their own pad
                     out.push_str(&format!("{}otherwise if ", INDENT.repeat(depth)));
                 }
                 format_expr(out, cond, 0, depth);
@@ -398,11 +403,11 @@ fn format_stmt_indented(out: &mut String, s: &Stmt, depth: usize) {
                 format_block(out, block, depth + 2);
             }
         }
-        // 18.1: the justification is part of the region's contract, so the formatter re-emits it in its quoted form (the `because` line is what the checker reads, and a lossy formatter would eat it).
+        // 18.1: keep the `because` justification; a lossy formatter would eat it
         Stmt::Unsafe { because, body, .. } => {
             match because {
                 Some(reason) => {
-                    // The documented style is words, not a quoted literal (18.1's example and every demo section): the reason is a one-line justification, re-emitted verbatim.
+                    // reasons print as bare words, verbatim
                     out.push_str("unsafe because ");
                     out.push_str(reason);
                     out.push('\n');
@@ -411,16 +416,30 @@ fn format_stmt_indented(out: &mut String, s: &Stmt, depth: usize) {
             }
             format_block(out, body, depth + 1);
         }
-        // 9.6: the region head and its nested block.
-        Stmt::Within { body, .. } => {
-            out.push_str("within owning\n");
+        Stmt::Within { arena, body, .. } => {
+            match arena {
+                Some(name) => out.push_str(&format!("within arena {}\n", name.display())),
+                None => out.push_str("within owning\n"),
+            }
             format_block(out, body, depth + 1);
+        }
+        Stmt::AtomicUpdate { target, value, ordering, .. } => {
+            out.push_str(&format!("increase atomic {} by ", target.display()));
+            format_expr(out, value, 0, depth);
+            out.push_str(&format!(" with {} ordering\n", ordering_text(*ordering)));
+        }
+        Stmt::CompareAndExchange { target, expected, replacement, ordering, .. } => {
+            out.push_str(&format!("compare and exchange {} from ", target.display()));
+            format_expr(out, expected, 0, depth);
+            out.push_str(" to ");
+            format_expr(out, replacement, 0, depth);
+            out.push_str(&format!(" with {} ordering\n", ordering_text(*ordering)));
         }
         Stmt::ExprStmt { expr, .. } => {
             format_expr(out, expr, 0, depth);
             out.push('\n');
         }
-        // 14.2: the spawn's body prints as an indented block; the `keep going` suffix prints on its own line at the spawn's depth.
+        // spawn body is an indented block; `keep going` prints at spawn depth
         Stmt::StartTask { body, keep_going, .. } => {
             out.push_str("start a task\n");
             format_block(out, body, depth + 1);
@@ -433,7 +452,6 @@ fn format_stmt_indented(out: &mut String, s: &Stmt, depth: usize) {
     }
 }
 
-/// One `when` arm's pattern in canonical spelling (7.12/7.15).
 fn format_pattern(out: &mut String, p: &Pattern) {
     match p {
         Pattern::Literal { value, .. } => match value {
@@ -453,8 +471,7 @@ fn format_pattern(out: &mut String, p: &Pattern) {
             for (fname, sub) in fields {
                 out.push_str(" with ");
                 out.push_str(&fname.display());
-                // `with radius r` (field + binding) vs `with radius` (the binding is the field).
-                // Print the pair only when they differ.
+                // print field and binding only when the names differ
                 match sub {
                     Pattern::Name { name: binding } if binding.words == fname.words => {}
                     other => {
@@ -474,7 +491,7 @@ fn format_pattern(out: &mut String, p: &Pattern) {
             out.push_str(" and ");
             format_pattern(out, second);
         }
-        // The parser never produces a wildcard pattern (`otherwise` carries the catch-all arm); print the word that would mean the same thing.
+        // parser has no wildcard pattern; print the catch-all word
         Pattern::Wildcard => out.push_str("otherwise"),
     }
 }
@@ -494,8 +511,7 @@ fn format_target(out: &mut String, t: &Target) {
     }
 }
 
-/// Expression printing with minimal parentheses (the precedence ladder of 7.3).
-/// `depth` is the enclosing block's depth: multi-line expressions (block lambdas) indent their bodies one level under their header line.
+/// Print an expression with minimal parentheses (7.3); `depth` is the enclosing block depth.
 pub fn format_expr(out: &mut String, e: &Expr, parent_prec: u8, depth: usize) {
     let prec = expr_prec(e);
     let needs_parens = prec < parent_prec;
@@ -508,7 +524,6 @@ pub fn format_expr(out: &mut String, e: &Expr, parent_prec: u8, depth: usize) {
     }
 }
 
-/// Precedence: higher binds tighter (7.3's ladder).
 fn expr_prec(e: &Expr) -> u8 {
     match e {
         Expr::Binary { op, .. } => match op {
@@ -574,7 +589,6 @@ fn format_expr_inner(out: &mut String, e: &Expr, depth: usize) {
             format_expr(out, right, p + 1, depth);
         }
         Expr::Call(c) => format_call(out, c, depth),
-        // 14.3: the channel construction is the type phrase itself.
         Expr::ChannelLit { elem, .. } => {
             out.push_str("a channel of ");
             out.push_str(&elem.display());
@@ -618,7 +632,6 @@ fn format_expr_inner(out: &mut String, e: &Expr, depth: usize) {
             }
         }
         Expr::NewObject { name, fields, .. } => {
-            // Class construction (10.2) prints its canonical form.
             out.push_str(&format!("a new {}", name.display()));
             for (i, (fname, val)) in fields.iter().enumerate() {
                 out.push_str(if i == 0 { " with " } else { " and " });
@@ -628,7 +641,6 @@ fn format_expr_inner(out: &mut String, e: &Expr, depth: usize) {
             }
         }
         Expr::VariantLit { name, fields, .. } => {
-            // Variant construction (7.12) prints exactly like construction (`a circle with radius 5`); sema resolved the name.
             out.push_str(&format!("a {}", name.display()));
             for (i, (fname, val)) in fields.iter().enumerate() {
                 out.push_str(if i == 0 { " with " } else { " and " });
@@ -641,8 +653,37 @@ fn format_expr_inner(out: &mut String, e: &Expr, depth: usize) {
             out.push_str("attempt ");
             format_expr_inner(out, expr, depth);
         }
+        Expr::Allocate { elem, size, .. } => {
+            out.push_str(&format!("a raw pointer to {} with size ", elem.display()));
+            format_expr(out, size, 0, depth);
+        }
+        Expr::RawStore { value, pointer, .. } => {
+            out.push_str("store ");
+            format_expr(out, value, 0, depth);
+            out.push_str(" at ");
+            format_expr(out, pointer, 0, depth);
+        }
+        Expr::ReinterpretPointer { value, to, .. } => {
+            out.push_str("reinterpret ");
+            format_expr(out, value, 0, depth);
+            out.push_str(&format!(" as {}", to.display()));
+        }
+        Expr::AtomicNew { boolean, .. } => {
+            out.push_str(if *boolean { "an atomic boolean" } else { "an atomic number" });
+        }
+        Expr::AtomicLoad { target, ordering, .. } => {
+            out.push_str("load ");
+            format_expr(out, target, 0, depth);
+            out.push_str(&format!(" with {} ordering", ordering_text(*ordering)));
+        }
+        Expr::AtomicStore { value, target, ordering, .. } => {
+            out.push_str("store ");
+            format_expr(out, value, 0, depth);
+            out.push_str(" at ");
+            format_expr(out, target, 0, depth);
+            out.push_str(&format!(" with {} ordering", ordering_text(*ordering)));
+        }
         Expr::SomeValue { value, .. } => {
-            // The option construction (8.5/G-21) prints its canonical form.
             out.push_str("something with value ");
             format_expr(out, value, 0, depth);
         }
@@ -696,7 +737,7 @@ fn format_call(out: &mut String, c: &CallExpr, depth: usize) {
         out.push_str(&format!(" with {} ", name.display()));
         format_expr(out, &arg.expr, 0, depth);
     }
-    // The M1 call suffixes round-trip (R-3's fixed suffix order).
+    // call suffixes (R-3 order)
     if let Some(lam) = &c.using_arg {
         out.push_str(" using ");
         format_expr(out, lam, 0, depth);
@@ -707,12 +748,22 @@ fn format_call(out: &mut String, c: &CallExpr, depth: usize) {
     }
 }
 
+fn ordering_text(o: lagom_ast::AtomicOrdering) -> &'static str {
+    match o {
+        lagom_ast::AtomicOrdering::Relaxed => "relaxed",
+        lagom_ast::AtomicOrdering::Acquire => "acquire",
+        lagom_ast::AtomicOrdering::Release => "release",
+        lagom_ast::AtomicOrdering::AcquireRelease => "acquire release",
+        lagom_ast::AtomicOrdering::SeqCst => "seq cst",
+    }
+}
+
 fn binop_text(op: BinOp) -> &'static str {
     match op {
         BinOp::Add => "+",
         BinOp::Sub => "-",
         BinOp::Mul => "*",
-        // The canonical spelling is the word (D-7: the two division concepts are taught through the words; `/` is the alias).
+        // `divided evenly by` is canonical; `/` is the alias (D-7)
         BinOp::Div => "divided by",
         BinOp::DivEvenly => "divided evenly by",
         BinOp::Rem => "remainder of",
@@ -731,7 +782,7 @@ fn binop_text(op: BinOp) -> &'static str {
 mod tests {
     use super::*;
 
-    /// fmt's own contract (module doc): parse → format → parse is the same AST modulo spans, and the output reparses without diagnostics.
+    /// Round-trip contract: parse, format, parse gives the same AST modulo spans.
     fn assert_roundtrips(src: &str) {
         let (p1, diags) = lagom_parser::parse(src);
         assert!(diags.is_empty(), "source must parse: {diags:?}");
@@ -742,7 +793,7 @@ mod tests {
         assert_eq!(formatted, again, "fmt must be idempotent");
     }
 
-    /// A `"` inside a string must print escaped, or the formatted file does not reparse (audit 2026-09-13: csv_parser's `split part and "\""` formatted to `"""` and died at parse).
+    /// Regression: a `"` inside a string must print escaped (csv_parser broke on this).
     #[test]
     fn text_literals_reparse_after_format() {
         assert_roundtrips("make s equal to \"say \\\"hi\\\" now\"\n");
@@ -750,8 +801,7 @@ mod tests {
         assert_roundtrips("make u equal to \"tab\tinside\"\n");
     }
 
-    /// Nested `otherwise` headers carry their own indentation (the caller pads only the statement's first line).
-    /// Audit note, 2026-09-13.
+    /// Regression: nested `otherwise` headers carry their own indentation.
     #[test]
     fn nested_otherwise_stays_indented() {
         assert_roundtrips("if true\n    say \"a\"\notherwise\n    if false\n        say \"b\"\n    otherwise\n        say \"c\"\n");

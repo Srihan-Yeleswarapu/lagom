@@ -1,10 +1,8 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom profile` (doc 09 §6, M2 slice): run the program on the interpreter with the LOM ring live and report where the calls went.
-//! It gives exact per-function call counts from the profiled interpreter (independent of ring eviction), inclusive wall-clock time from that run, and the compile-time breakdown.
-//! Tasks get their own wall-clock view from the interpreter's task drain.
-//! This is a teaching profiler: exact counts, clear limits, no sampling magic.
+//! `lagom profile` (doc 09 §6): per-function call counts from the LOM ring plus inclusive wall-clock time.
+//! Exact counts, no sampling.
 
 use std::path::Path;
 use std::time::Instant;
@@ -14,9 +12,7 @@ use super::args::{
     CliResult,
 };
 
-/// The user-facing form of a profiled function's internal name: a student's functions print as themselves; a compiler-synthesized lambda names the construct and where it sits, with the internal name kept after it for cross-reference against `--trace`.
-/// Keep only the most useful profile rows on screen: calls by frequency and function time by inclusive duration.
-/// Both sorts are stable, so equal values retain first-call order.
+/// Student-facing function name; profile rows sort stably (ties keep first-call order).
 const PROFILE_ROWS: usize = 15;
 
 fn ranked_calls(calls: &[(String, u64)]) -> Vec<(String, u64)> {
@@ -35,7 +31,6 @@ pub fn friendly_fn(name: &str) -> String {
     if let Some(owner) = name.strip_prefix("%lambda fn:") {
         return format!("a lambda inside `{owner}`");
     }
-    // Script form: `%lambda <owner>s<seq>` (MIR's next_lambda_name bakes the owner in and separates it with `s`).
     if let Some(rest) = name.strip_prefix("%lambda ") {
         let digits = rest.len() - rest.trim_end_matches(|c: char| c.is_ascii_digit()).len();
         if digits > 0 {
@@ -57,17 +52,14 @@ pub fn cmd_profile(rest: &[String]) -> CliResult {
     } else {
         Vec::new()
     };
-    // Compile timing: the shared front end (parse+check+lower+verify), the number 24.3's budget talks about.
     let t0 = Instant::now();
     let fe = match lagom_driver::frontend(&src) {
         Ok(fe) => fe,
         Err(e) => return Err(render_failure(&path, &src, &e)),
     };
     let compile_time = t0.elapsed();
-    // One execution supplies the rest: the program output and the per-function call counts from the LOM ring of that same run.
-    // Those counts describe the run the student saw.
+    // one profiled interpreter run gives output and per-function call counts
     let (host, outcome, interp) = lagom_driver::run_fe_profiled(fe, &src, stdin, None);
-    // Program output first: profiling must not swallow the run itself.
     for line in &host.stdout {
         println!("{line}");
     }
@@ -128,6 +120,55 @@ pub fn cmd_profile(rest: &[String]) -> CliResult {
                 "  ({} calls were not timed — the fixed function-name budget is {}.)",
                 interp.function_times_dropped(),
                 lagom_interp::FUNCTION_TIME_BUDGET
+            );
+        }
+    }
+    let totals = interp.allocation_totals();
+    let total_allocs: u64 = totals.iter().sum();
+    if total_allocs == 0 {
+        println!("allocations: none recorded (this run constructed no text, list, map, pair, structure, object, closure, or channel).");
+    } else {
+        println!("allocations ({total_allocs} total):");
+        for kind in lagom_interp::AllocKind::ALL {
+            let count = totals[kind.index()];
+            if count > 0 {
+                println!("  {:>12}  {count}", kind.label());
+            }
+        }
+        let mut rows = interp.allocation_functions().to_vec();
+        rows.sort_by(|a, b| b.total.cmp(&a.total));
+        println!("allocations by function (most first):");
+        for row in rows.iter().take(PROFILE_ROWS) {
+            let breakdown: Vec<String> = lagom_interp::AllocKind::ALL
+                .iter()
+                .filter_map(|kind| {
+                    let count = row.by_kind[kind.index()];
+                    if count > 0 {
+                        Some(format!("{} {count}", kind.label()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            println!(
+                "  {:>28}  {:>8}  ({})  [{}]",
+                friendly_fn(&row.function),
+                row.total,
+                breakdown.join(", "),
+                row.function
+            );
+        }
+        if rows.len() > PROFILE_ROWS {
+            println!(
+                "  ({} more functions; the total above includes them.)",
+                rows.len() - PROFILE_ROWS
+            );
+        }
+        if interp.allocation_functions_dropped() > 0 {
+            println!(
+                "  ({} allocations were not attributed — the fixed function-name budget is {}.)",
+                interp.allocation_functions_dropped(),
+                lagom_interp::ALLOC_FUNCTION_BUDGET
             );
         }
     }

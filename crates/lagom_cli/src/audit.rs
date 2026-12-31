@@ -1,19 +1,8 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom audit` (20.1, 28.4): check a project's pinned dependencies against a local advisory feed, and check that git dependencies are pinned at all.
-//!
-//! The feed is ordinary JSON, so a project can vendor it or generate it from any registry:
-//!
-//! ```json
-//! [
-//!   {"id": "LAGOM-2026-0001", "package": "cards",
-//!    "affected": "<0.2.0", "summary": "Cards before 0.2.0 trust the suit name."}
-//! ]
-//! ```
-//!
-//! `affected` accepts `*`, an exact version, or `<`, `<=`, `>`, `>=` with a dotted numeric version.
-//! A dependency whose version is a git commit matches only `*`: commit ranges need a commit-aware feed, which this build does not have.
+//! `lagom audit` (20.1, 28.4): check pinned dependencies against a local advisory feed.
+//! `affected` accepts `*`, an exact version, or a `<`/`<=`/`>`/`>=` dotted version; git commits match only `*`.
 
 use std::path::{Path, PathBuf};
 
@@ -62,7 +51,6 @@ fn version_matches(affected: &str, version: Option<&str>) -> bool {
         return false;
     };
     let Some(v) = version_triple(version) else {
-        // A commit hash can only be compared for equality.
         return affected == version;
     };
     for (op, rest) in [
@@ -101,7 +89,6 @@ fn pinned_commit(source: &str) -> Option<&str> {
     }
 }
 
-/// The dependency's version for advisory matching: the manifest version for a registry dependency, the dependency manifest's `[package] version` for a path, and none for a git source (its resolved SHA is not a semver).
 fn dep_version(package: &Path, dep: &Dependency) -> Option<String> {
     if is_git(&dep.source) {
         return None;
@@ -141,7 +128,6 @@ fn collect_findings(
     deps: &[Dependency],
     feed: Option<&[Value]>,
 ) -> Vec<Finding> {
-    // The lock and the vendors are shared by the workspace root; the dependencies and their path sources belong to the package.
     let lock = read_lock(root);
     let mut findings = Vec::new();
     for dep in deps {
@@ -153,11 +139,9 @@ fn collect_findings(
             });
             continue;
         }
-        // The lock's resolved version is what the build uses.
         let resolved = resolve_with_lock(dep, &lock);
         let version = dep_version(package, &resolved);
-        // 28.3: a dependency that uses `unsafe` must say so in its manifest.
-        // Resolve the same way the build does: git clones, path deps in place, and registry packs under `.lagom/<name>-<version>/`.
+        // 28.3: a dependency that uses `unsafe` must declare it; resolve deps like the build does
         if let Some(package_dir) = dependency_dir(package, root, &resolved) {
             if contains_unsafe(&package_dir) && !declares_unsafe(&package_dir) {
                 findings.push(Finding {

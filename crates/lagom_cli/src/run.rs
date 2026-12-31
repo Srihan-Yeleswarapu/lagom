@@ -1,8 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom run` and `lagom build`: the two native-backend commands.
-//! They share one helper for the source → (stem, dev) → executable plumbing.
+//! `lagom run` and `lagom build`: the native-backend commands and their shared source-to-exe plumbing.
 
 use std::path::{Path, PathBuf};
 
@@ -10,26 +9,49 @@ use super::args::{
     has_flag, read_stdin_lines, render_failure, report_outcome, source_path, CliError, CliResult,
 };
 use super::packages;
+use super::replay;
 
-/// Whether the source argument was explicit (vs the `main.lagom` default).
+/// True when the source argument was explicit; flags that take a value are skipped.
 fn explicit_source(rest: &[String]) -> bool {
-    rest.iter().any(|a| !a.starts_with('-') && a != "-o" && a != "--release" && a != "--pdb" && a != "--trace" && Path::new(a).exists())
+    let mut skip = false;
+    for a in rest {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if a == "-o" || a == "--target" || a == "--record" || a == "--seed" {
+            skip = true;
+            continue;
+        }
+        if !a.starts_with('-') && Path::new(a).exists() {
+            return true;
+        }
+    }
+    false
 }
 
-/// Everything both commands need before touching the backend: the source, its stem, the dev/release choice, and whether debug info should be emitted (`--pdb`).
+fn flag_value(rest: &[String], flag: &str) -> Result<Option<String>, CliError> {
+    let Some(i) = rest.iter().position(|a| a == flag) else {
+        return Ok(None);
+    };
+    match rest.get(i + 1) {
+        Some(v) if !v.starts_with("--") => Ok(Some(v.clone())),
+        _ => Err(CliError::Message(format!("`{flag}` needs a value."))),
+    }
+}
+
 struct BuildRequest {
     path: PathBuf,
     src: String,
     stem: String,
     dev: bool,
-    /// `true` when the user passed `--pdb`.
     want_pdb: bool,
 }
 
 impl BuildRequest {
     fn parse(rest: &[String]) -> Result<BuildRequest, CliError> {
         let explicit = explicit_source(rest);
-        // A workspace root has no program of its own; name the members instead of failing later with a missing `main.lagom`.
+        // workspace root: name the members instead of failing on a missing main.lagom
         if !explicit {
             let ctx = packages::context(Path::new("."));
             if ctx.is_virtual_workspace() {
@@ -55,10 +77,8 @@ impl BuildRequest {
     }
 }
 
-/// `lagom run [file] [--release]`: compile and execute.
 pub fn cmd_run(rest: &[String]) -> CliResult {
-    // `--trace` runs on the interpreter backend (26.5.3, the teaching mode): LOM probes are live and an unhandled failure prints the failure report.
-    // Compile errors still render as student diagnostics, never a panic.
+    // --trace runs on the interpreter; compile errors still render as student diagnostics
     if has_flag(rest, "--target") {
         return Err(CliError::Message(
             "`lagom run` cannot execute a cross-target binary.\n\nCheck the program with `lagom check`, or build it with `lagom build <file> --target <triple> -o <file>` (add `--emit-object` for the object only)."
@@ -71,7 +91,8 @@ pub fn cmd_run(rest: &[String]) -> CliResult {
                 .to_string(),
         ));
     }
-    if has_flag(rest, "--trace") {
+    // --record implies the interpreter path
+    if has_flag(rest, "--trace") || has_flag(rest, "--record") {
         return cmd_run_trace(rest);
     }
     let req = BuildRequest::parse(rest)?;
@@ -79,7 +100,7 @@ pub fn cmd_run(rest: &[String]) -> CliResult {
     let build = lagom_driver::NativeBuild::new(&req.stem).map_err(CliError::Tool)?;
     let compiled = lagom_driver::compile_object(&req.src, req.dev, !req.want_pdb)
         .map_err(|e| render_failure(&req.path, &req.src, &e))?;
-    // A file with no script body has nothing for `run` to execute; say so instead of launching a binary that would only initialize the runtime.
+    // no script body: nothing for run to execute
     if !compiled.has_entry {
         nothing_to_run(&req.path, compiled.test_count);
         return Ok(());
@@ -99,14 +120,12 @@ pub fn cmd_run(rest: &[String]) -> CliResult {
     }
 }
 
-/// The `--trace` path: the interpreter, with stdin only when the program asks for it (the driver owns that policy).
-/// Source resolution matches the native path, so a project's dependencies merge here too and `--trace` runs the same program as a native build.
+/// `--trace`: run on the interpreter; same source resolution as the native path.
 fn cmd_run_trace(rest: &[String]) -> CliResult {
     let req = BuildRequest::parse(rest)?;
     let path = req.path;
     let src = req.src;
     let fe = lagom_driver::frontend(&src).map_err(|e| render_failure(&path, &src, &e))?;
-    // Same report as the native path (the interpreter would run nothing and exit silently).
     if !fe.has_entry {
         nothing_to_run(&path, fe.test_count);
         return Ok(());
@@ -116,20 +135,38 @@ fn cmd_run_trace(rest: &[String]) -> CliResult {
     } else {
         Vec::new()
     };
-    // One execution supplies everything: the output, the outcome, and the trace timeline (26.5).
-    // Program output prints first, then the steps.
+    let record_path = flag_value(rest, "--record")?.map(PathBuf::from);
+    let seed = match flag_value(rest, "--seed")? {
+        Some(v) => v.parse::<u64>().map_err(|_| {
+            CliError::Message(format!("`--seed` needs a whole number, not `{v}`."))
+        })?,
+        None => lagom_interp::default_seed(),
+    };
+    // one execution gives output, outcome, and trace timeline; print output first
     let (report, host, outcome) =
-        lagom_driver::run_traced_fe(fe, &src, stdin, None);
-    // The interpreter buffers output in the host; flush it in order.
+        lagom_driver::run_traced_fe(fe, &src, stdin.clone(), Some(seed));
     for line in &host.stdout {
         println!("{line}");
     }
     println!("\n---- trace ----");
     print!("{report}");
+    if let Some(record_path) = record_path {
+        let record = replay::Record {
+            source_name: path.display().to_string(),
+            source: src.clone(),
+            stdin,
+            seed,
+            stdout: host.stdout.clone(),
+            report: report.clone(),
+        };
+        let encoded = replay::encode(&record);
+        std::fs::write(&record_path, encoded)
+            .map_err(|e| CliError::Message(format!("writing {}: {e}", record_path.display())))?;
+        println!("\nrecorded the run to {} (seed {seed})", record_path.display());
+    }
     report_outcome(outcome)
 }
 
-/// `lagom build [file] [-o out] [--release]`: compile to an executable.
 pub fn cmd_build(rest: &[String]) -> CliResult {
     let req = BuildRequest::parse(rest)?;
     let target = rest
@@ -150,7 +187,6 @@ pub fn cmd_build(rest: &[String]) -> CliResult {
         ));
     }
 
-    // `-o out` wins; otherwise the binary, object, or library lands next to the invocation dir.
     let out: PathBuf = match rest.iter().position(|a| a == "-o") {
         Some(i) => rest
             .get(i + 1)
@@ -160,7 +196,7 @@ pub fn cmd_build(rest: &[String]) -> CliResult {
             format!("{}.o", req.stem)
         } else if library {
             let ext = lagom_driver::library_extension(target.as_deref());
-            // Windows ships a bare `<name>.dll`; ELF/Mach-O use `lib<name>`.
+            // Windows ships <name>.dll; ELF/Mach-O use lib<name>.
             let prefix = if ext == "dll" { "" } else { "lib" };
             format!("{prefix}{}.{ext}", req.stem)
         } else if cfg!(windows) {
@@ -228,9 +264,7 @@ pub fn cmd_build(rest: &[String]) -> CliResult {
     Ok(())
 }
 
-/// The report for a program with no script body.
-/// `run` executes the script, and tests belong to `lagom test`.
-/// This is informational and exits 0: nothing failed.
+/// Report for a program with no script body (exit 0).
 fn nothing_to_run(path: &Path, test_count: usize) {
     if test_count > 0 {
         println!(

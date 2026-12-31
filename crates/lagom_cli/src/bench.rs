@@ -1,18 +1,8 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom bench` (00 §26.3, doc 09 §6): run a program repeatedly and report the distribution of wall-clock times.
-//! This is the local teaching benchmark tool, not the cross-language suite of 00 §25.1.
-//! Warmup runs are discarded, the reported center is the median (which tolerates a stray scheduling spike), and the summary says what was measured.
-//!
-//! Three modes:
-//! - native release (default): build one executable, then time whole process runs. Startup and runtime initialization are included, because that is what a student's program costs end to end.
-//! - `--interpreter`: time the evaluator in-process, excluding process startup. Useful for algorithmic comparisons while iterating.
-//! - `--compile`: time the compiler itself, source through codegen to an object, repeated. Linking and running are excluded, so this measures the compiler rather than the linker or the program.
-//!
-//! Program output is discarded (a benchmark that prints a million lines is measuring the terminal).
-//! A program that reads input with `ask` is refused in the two run modes, because a benchmark must not wait for a person.
-//! `--seed` pins `random` for both run backends.
+//! `lagom bench` (00 §26.3, doc 09 §6): repeated runs with warmup, median, and spread.
+//! Modes: native release (default), `--interpreter`, `--compile`; `ask` programs are refused.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -36,8 +26,7 @@ fn nanos(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1_000_000_000.0
 }
 
-/// Median-first statistics over the measured runs.
-/// `sd` is the sample standard deviation (n−1); a single sample has no spread.
+/// Median and sample standard deviation (n-1) over measured runs.
 fn stats(samples: &[Duration]) -> Stats {
     let mut values: Vec<f64> = samples.iter().map(|sample| nanos(*sample)).collect();
     values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -168,7 +157,6 @@ fn number(rest: &[String], i: &mut usize, flag: &str) -> Result<u64, CliError> {
         .map_err(|_| CliError::Message(format!("`{flag}` needs a whole number, not `{text}`.")))
 }
 
-/// `lagom bench [file] [--runs N] [--warmup N] [--seed N] [--interpreter] [--compile] [--dev]`.
 pub fn cmd_bench(rest: &[String]) -> CliResult {
     let mut path: Option<PathBuf> = None;
     let mut runs = DEFAULT_RUNS;
@@ -444,7 +432,6 @@ mod coverage_tests {
         assert!(close(s.max, 30.0), "{}", s.max);
         assert!(close(s.median, 20.0), "{}", s.median);
         assert!(close(s.mean, 20.0), "{}", s.mean);
-        // Sample sd of [10,20,30]: sqrt((100+0+100)/2) = 10.
         assert!(close(s.sd, 10.0), "{}", s.sd);
     }
 

@@ -1,11 +1,8 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom debug` (26.3, the M3 teaching debugger): run the program on the interpreter with line breakpoints and instruction stepping.
-//!
-//! This is a terminal debugger: `--break <line>` stops before the first instruction on that line; at the prompt you can continue, step one instruction, inspect locals, print a binding, add or delete breakpoints, or quit.
-//! `--dap` switches the same evaluator to the editor adapter (doc 09 §5, `dap.rs`).
-//! The paused values are the values a normal run would see, and each stop starts with the teaching pane's `what changed` summary (`teaching.rs`, shared with the adapter).
+//! `lagom debug` (26.3): terminal debugger on the interpreter with breakpoints and instruction stepping.
+//! `--dap` switches to the editor adapter (`dap.rs`); both share the teaching pane (`teaching.rs`).
 
 use std::collections::HashSet;
 use std::io::{BufRead, Write};
@@ -22,8 +19,7 @@ pub(crate) fn line_at(src: &str, offset: usize) -> usize {
     src.as_bytes()[..end].iter().filter(|b| **b == b'\n').count() + 1
 }
 
-/// A stopped frame's display label.
-/// User functions get source-style backticks; a friendly synthetic label (already naming its owner in backticks) is left alone so the prompt does not nest punctuation.
+/// Backticked source label; a pre-labelled synthetic name stays as is.
 pub(crate) fn frame_label(function: &str) -> String {
     if function.contains('`') {
         function.to_string()
@@ -35,20 +31,17 @@ pub(crate) fn frame_label(function: &str) -> String {
 struct TermDebug {
     src: String,
     breaks: HashSet<usize>,
-    /// Pause at the next instruction after a `step`.
     stepping: bool,
-    /// The first instruction always stops, so the prompt is reachable even without a breakpoint.
     started: bool,
     last_line: Option<usize>,
-    /// Breakpoint lines not yet hit on the current line visit (a loop body re-arms when control leaves the line, so it can stop again next time).
+    /// Breakpoint lines not yet hit on the current line visit.
     armed: HashSet<usize>,
-    /// The teaching pane's memory of the last stop in each function.
     tracker: ChangeTracker,
 }
 
 impl TermDebug {
     fn new(src: String, breaks: HashSet<usize>) -> Self {
-        // With breakpoints, run to the first one; without, stop at the first instruction so the prompt is always reachable.
+        // with breakpoints run to the first; otherwise stop at the first instruction
         let started = !breaks.is_empty();
         TermDebug {
             src,
@@ -270,7 +263,7 @@ pub fn cmd_debug(rest: &[String]) -> CliResult {
 
     let path = path.unwrap_or_else(|| PathBuf::from("main.lagom"));
     if dap {
-        // The launch request may name the program, so a missing default path is a `launch` error (a DAP response), not a CLI-level failure.
+        // launch's program wins; a missing default path is a launch error
         return super::dap::run(path, breaks);
     }
     if !path.exists() {

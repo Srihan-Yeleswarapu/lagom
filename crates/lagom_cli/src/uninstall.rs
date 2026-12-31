@@ -1,23 +1,13 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom uninstall`: remove an installed copy of the compiler (doc 09; an install story owes its users the reverse steps).
-//!
-//! The release page's install is two things: unpack a folder (`lagom` plus its bundled `lib/lagom` runtime, anywhere the user chose), and optionally append a PATH line to a shell rc file.
-//! Uninstall deletes that folder and, with `--rc`, removes the PATH line from the rc files that contain it.
-//! Nothing else is touched: not `~/.cargo` (a `cargo install` copy is removed with `cargo uninstall lagom`), and a folder holding `Cargo.toml` is reported and skipped, since a source checkout was not installed by the release page and must not be deleted from inside it.
-//!
-//! The copy the user is running is usually the copy being removed (it is the one on their PATH).
-//! The running executable is attempted last and reported if the OS refuses (Windows locks a running exe).
-//! That leaves one file behind and says so, rather than failing silently.
-//!
-//! `lagom uninstall` alone only plans (prints, deletes nothing), the same shape as the compiler's own teaching diagnostics: show what, say why, act only when asked.
+//! `lagom uninstall`: remove an installed copy of the compiler (doc 09).
+//! Without `--yes` it only prints the plan; `--rc` also strips PATH lines from shell rc files.
 
 use std::path::{Path, PathBuf};
 
 use super::args::{has_flag, CliError, CliResult};
 
-/// Everything one plan step covers: where it is, whether it still exists, and why it will (or will not) be touched.
 struct PlanStep {
     label: &'static str,
     path: Option<PathBuf>,
@@ -40,8 +30,7 @@ impl PlanStep {
         }
     }
 
-    /// The shell startup files that currently contain a PATH line putting a `lagom` folder on PATH.
-    /// Missing files are simply absent.
+    /// Shell rc files that contain a PATH line for a `lagom` folder.
     fn rc_files() -> Vec<PathBuf> {
         let Some(home) = home_dir() else {
             return Vec::new();
@@ -59,7 +48,6 @@ impl PlanStep {
     }
 }
 
-/// The home directory (rc files live there; no external crates).
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -67,8 +55,7 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Why a folder must not be deleted by this tool.
-/// Returns `None` for the normal package layout: a `lagom` binary next to a bundled `lib/lagom`.
+/// Why a folder must not be deleted, or `None` for a normal package layout.
 fn refuse_reason(path: &Path) -> Option<String> {
     if path.parent().is_none() || path == Path::new("/") {
         return Some(
@@ -105,7 +92,6 @@ fn refuse_reason(path: &Path) -> Option<String> {
     None
 }
 
-/// The lines of `text` that put a `lagom` folder on PATH (the exact line the install page appends, or a hand-written variant pointing at `lagom`).
 fn rc_lines_installing_lagom(text: &str) -> impl Iterator<Item = usize> + '_ {
     text.lines()
         .enumerate()
@@ -116,9 +102,7 @@ fn rc_lines_installing_lagom(text: &str) -> impl Iterator<Item = usize> + '_ {
         .map(|(i, _)| i)
 }
 
-/// Delete `target` recursively.
-/// A file in `protect` (the running executable) is attempted and, if the OS refuses (a running exe on Windows), recorded as a leftover instead of failing the whole removal.
-/// Returns (files removed, files left behind).
+/// Delete `target` recursively; protected files (the running exe) are reported as leftovers.
 fn remove_tree(target: &Path, protect: &[PathBuf]) -> Result<(usize, Vec<PathBuf>), String> {
     let mut removed = 0usize;
     let mut leftovers: Vec<PathBuf> = Vec::new();
@@ -148,20 +132,16 @@ fn remove_tree(target: &Path, protect: &[PathBuf]) -> Result<(usize, Vec<PathBuf
             removed += 1;
         }
     }
-    // The folder itself goes too when everything inside it did (ignored when something remained, e.g. a protected running exe on Windows).
     let _ = std::fs::remove_dir(target);
     Ok((removed, leftovers))
 }
 
-/// `lagom uninstall [--rc] [--yes]`
-///
-/// No flags: print the plan, touch nothing.
-/// `--yes`: execute it, removing the install folder(s) and, with `--rc`, stripping the PATH lines from the shell rc files that mention them.
+/// `lagom uninstall [--rc] [--yes]`: print the plan, or with `--yes` execute it.
 pub fn cmd_uninstall(rest: &[String]) -> CliResult {
     let with_rc = has_flag(rest, "--rc");
     let apply = has_flag(rest, "--yes");
 
-    // Candidates: the folder the running binary comes from (the one a PATH install actually uses), then the two conventional unpack spots from the release page's own examples.
+    // candidates: the running binary's folder, then the two conventional unpack spots
     let mut steps: Vec<PlanStep> = Vec::new();
     if let Some(dir) = std::env::current_exe()
         .ok()
@@ -180,7 +160,6 @@ pub fn cmd_uninstall(rest: &[String]) -> CliResult {
         ),
     ] {
         let Some(dir) = dir else { continue };
-        // Skip candidates already covered by the running copy's folder.
         if steps.iter().any(|s| s.path.as_ref() == Some(&dir)) {
             continue;
         }
@@ -217,7 +196,6 @@ pub fn cmd_uninstall(rest: &[String]) -> CliResult {
             println!("  (open a new terminal afterwards for PATH to catch up)");
         }
     } else if !PlanStep::rc_files().is_empty() {
-        // Only mention --rc when a PATH line actually exists somewhere.
         println!("  PATH lines in shell rc files can be cleaned too — rerun with --rc to include them");
     }
 
@@ -242,7 +220,6 @@ pub fn cmd_uninstall(rest: &[String]) -> CliResult {
             continue;
         }
         let Some(path) = &step.path else { continue };
-        // Protect the running executable itself (see the module doc).
         let protect: Vec<PathBuf> = running_exe
             .iter()
             .filter(|exe| exe.starts_with(path))
@@ -334,7 +311,6 @@ mod coverage_tests {
         std::fs::create_dir_all(&cache).unwrap();
         std::fs::write(cache.join("CACHEDIR.TAG"), "tag").unwrap();
         assert!(refuse_reason(&cache).unwrap().contains("cargo build cache"));
-        // A child of a tagged directory is also refused.
         let child = cache.join("debug");
         std::fs::create_dir_all(&child).unwrap();
         assert!(refuse_reason(&child).unwrap().contains("cargo build cache"));

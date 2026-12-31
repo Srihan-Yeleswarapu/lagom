@@ -1,42 +1,29 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom doc` renders `##` doc comments into a markdown page (00 §26.6: docs in the compiler; doc 09 §13: the rendered site with executable examples).
-//!
-//! Conventions, pinned by tests:
-//! - A `## …` line attaches to the next declaration (`function`, `structure`, `kind`, `test`, or `a type called …`) in the source.
-//! - A `## >>> <statement>` doc line starts an example; consecutive `>>>` lines are one example (a multi-statement session: later statements see earlier bindings, exactly like `lagom play`). Any other `##` line ends the example.
-//! - The example runs with the whole file in scope (the Rust doctest rule).
-//! - `## = <text>` lines after a `>>>` pin what the example produces: the `say` output it printed, or, when it printed nothing, the value of its last binding (D-40 in doc 09: a `make` example pins its bound value; the REPL teaching echo is the meaning of "=").
-//! - `--check` runs every example through the play session engine (`lagom_driver::Session`, the one evaluator). Any wrong output, compile error, or unpinnable `=` fails the command with a named, line-numbered error, so no doc can drift from the compiler and no example can pass without running.
+//! `lagom doc`: render `##` doc comments and `>>>` examples into a markdown page (00 §26.6, doc 09 §13).
+//! `--check` runs every example through the play session engine; `## =` lines pin expected output (D-40).
 
 use std::path::Path;
 
 use super::args::{read_source, source_path, CliError, CliResult};
 use lagom_driver::{Session, StepOutcome};
 
-/// One documented item: its name, its doc lines, the declaration's line.
 struct DocItem {
     name: String,
     doc: Vec<String>,
     line: usize,
 }
 
-/// One executable example: the statements and the expected output lines.
 struct Example {
     statements: Vec<String>,
     expected: Vec<String>,
-    /// Source line of the example's first `>>>` (for check errors).
     line: usize,
 }
 
-/// What the checked example produced, in D-40's precedence order.
 enum Produced {
-    /// The `say` output, in order (wins when present).
     Output(Vec<String>),
-    /// No output; the example's last binding, from the teaching echo.
     Value(String),
-    /// No output and no binding.
     Nothing,
 }
 
@@ -45,7 +32,6 @@ pub fn cmd_doc(rest: &[String]) -> CliResult {
     let src = read_source(&path)?;
     let items = extract(&src);
     if items.is_empty() {
-        // `--check` must not pass silently when nothing was documented: examples can exist without an attached declaration.
         if super::args::has_flag(rest, "--check") {
             return check_examples(&src, &examples(&src));
         }
@@ -63,8 +49,6 @@ pub fn cmd_doc(rest: &[String]) -> CliResult {
     Ok(())
 }
 
-/// Scan the source: `##` lines accumulate; the next declaration line claims them.
-/// A non-declaration line drops a pending doc (misplaced comment).
 fn extract(src: &str) -> Vec<DocItem> {
     let mut items = Vec::new();
     let mut pending: Vec<String> = Vec::new();
@@ -87,7 +71,6 @@ fn extract(src: &str) -> Vec<DocItem> {
     items
 }
 
-/// The declaration's display name, when the line starts one.
 fn declaration_name(line: &str) -> Option<String> {
     let mut words = line.split_whitespace();
     match words.next()? {
@@ -95,16 +78,13 @@ fn declaration_name(line: &str) -> Option<String> {
         "structure" | "kind" => words.next().map(|n| n.to_string()),
         "test" => Some(line.trim_start_matches("test").trim().trim_matches('"').to_string()),
         "a" if line.starts_with("a type called") => {
-            // `a type called score is a number`: the alias name.
             line.split_whitespace().nth(3).map(|n| n.to_string())
         }
         _ => None,
     }
 }
 
-/// The examples in source order.
-/// Consecutive `## >>>` lines are one example (D-40): the first line opens it, later ones append statements; any other `##` line ends it.
-/// `## =` lines pin the current example's output.
+/// `## >>>` lines form one example; any other `##` line ends it.
 fn examples(src: &str) -> Vec<Example> {
     let mut out: Vec<Example> = Vec::new();
     for (i, raw) in src.lines().enumerate() {
@@ -114,7 +94,6 @@ fn examples(src: &str) -> Vec<Example> {
         };
         if let Some(stmt) = doc.strip_prefix(">>>") {
             match out.last_mut() {
-                // A `=`-pinned example already ended: a new `>>>` opens one.
                 Some(ex) if ex.expected.is_empty() => ex.statements.push(stmt.trim().to_string()),
                 _ => out.push(Example {
                     statements: vec![stmt.trim().to_string()],
@@ -125,7 +104,6 @@ fn examples(src: &str) -> Vec<Example> {
         } else if let Some(want) = doc.strip_prefix('=') {
             match out.last_mut() {
                 Some(ex) => ex.expected.push(want.trim().to_string()),
-                // A `=` with no example above cannot be checked at all.
                 None => out.push(Example {
                     statements: Vec::new(),
                     expected: vec![want.trim().to_string()],
@@ -137,7 +115,6 @@ fn examples(src: &str) -> Vec<Example> {
     out
 }
 
-/// Render the markdown page.
 fn render(path: &Path, items: &[DocItem]) -> String {
     let mut out = String::new();
     out.push_str(&format!("# Documentation — {}\n\n", path.display()));
@@ -146,13 +123,11 @@ fn render(path: &Path, items: &[DocItem]) -> String {
         out.push_str(&format!("## `{}`\n\n", item.name));
         out.push_str(&format!("*line {}*\n\n", item.line));
         for line in &item.doc {
-            // Example lines render as fenced lagom code, not prose.
             if let Some(stmt) = line.strip_prefix(">>>") {
                 out.push_str("``` lagom\n");
                 out.push_str(stmt.trim());
                 out.push_str("\n```\n\n");
             } else if line.starts_with('=') {
-                // Expected output renders as a comment on the example.
                 out.push_str(&format!("<!-- says: {} -->\n\n", line[1..].trim()));
             } else {
                 out.push_str(line);
@@ -164,8 +139,7 @@ fn render(path: &Path, items: &[DocItem]) -> String {
     out
 }
 
-/// `--check`: run every example through the play session engine with the file's declarations in scope, and compare what it produced (D-40) with the `=` pins.
-/// Failures name the example's file line, so a bad example cannot pass unnoticed.
+/// Run every example and compare with its `=` pins; failures name the file line.
 fn check_examples(src: &str, examples: &[Example]) -> CliResult {
     if examples.is_empty() {
         println!("doc check: no examples to verify.");
@@ -189,18 +163,14 @@ fn check_examples(src: &str, examples: &[Example]) -> CliResult {
     }
 }
 
-/// Check one example.
-/// The file is the example's scope (declarations first); the example's statements run on top via the session engine, collecting each statement's own output and bindings.
+/// Run one example with the file's declarations in scope; collect output and bindings.
 fn check_one(src: &str, ex: &Example) -> Result<(), String> {
-    // A `=` with no statements above it has nothing to run.
     if ex.statements.is_empty() {
         return Err(
             "  `## =` with no `## >>>` example above it — write the example first.".to_string(),
         );
     }
     let mut session = Session::with_seed(1);
-    // The file itself is submitted as the scope.
-    // Compile errors here belong to the doc's source file, not the example.
     match session.submit(src) {
         StepOutcome::Accepted { .. } => {}
         StepOutcome::Rejected { rendered } => {
@@ -210,7 +180,6 @@ fn check_one(src: &str, ex: &Example) -> Result<(), String> {
             ));
         }
     }
-    // Run the example, collecting what it produces: per-statement output, then bindings from the teaching echo (name is a T = value), D-40.
     let mut output: Vec<String> = Vec::new();
     let mut bindings: Vec<String> = Vec::new();
     for stmt in &ex.statements {
@@ -229,11 +198,9 @@ fn check_one(src: &str, ex: &Example) -> Result<(), String> {
             Some(value) => Produced::Value(value.to_string()),
             None => Produced::Nothing,
         },
-        // A bare call prints nothing and binds nothing: its answer was discarded, so a `=` pin has nothing to attach to (D-40).
         ([], None) => Produced::Nothing,
         (said, _) => Produced::Output(said.to_vec()),
     };
-    // Pins are checked when present (the Rust doctest rule); an unpinned example still had to compile and run to get here.
     match (&produced, ex.expected.as_slice()) {
         (_, []) => Ok(()),
         (Produced::Output(actual), expected) => {

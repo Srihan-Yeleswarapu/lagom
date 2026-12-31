@@ -1,35 +1,29 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! Shared CLI infrastructure: the error type every command returns, the source-file argument convention, flag reading, stdin capture, and the one place a front-end failure becomes user output.
+//! Shared CLI helpers: error type, source-file argument, flag parsing, stdin capture, and failure rendering.
 
 use std::path::{Path, PathBuf};
 
 use lagom_driver::{render_diagnostics_in, Verbosity, FrontendError};
 
-/// A command's failure, and how `main` turns it into an exit code.
 #[derive(Debug)]
 pub enum CliError {
-    /// A plain CLI-level problem (usage, missing files).
     Message(String),
-    /// A compilation that stopped before code could run; the payload is the rendered diagnostics.
     Compile(String),
-    /// A toolchain or environment failure (missing runtime, rustc, output path).
-    /// This is the user's setup, not a compiler bug.
     Tool(String),
-    /// Propagate the child program's exit code.
     Exit(u8),
 }
 
 pub type CliResult = Result<(), CliError>;
 
-/// The file a command operates on: the argument, or `main.lagom` in the project directory the command is run from (33.1's `lagom new quiz && lagom run` flow).
+/// Argument path, or `main.lagom` in the current project.
 pub fn source_path(rest: &[String]) -> Result<PathBuf, CliError> {
-    // Flags (`--trace`, `--release`, `-o out`, …) never name the source.
+    // flags never name the source
     let mut args = rest.iter();
     let mut path = None;
     while let Some(a) = args.next() {
-        if a == "-o" || a == "--target" {
+        if a == "-o" || a == "--target" || a == "--record" || a == "--seed" {
             let _ = args.next();
         } else if !a.starts_with('-') {
             path = Some(PathBuf::from(a));
@@ -51,7 +45,6 @@ pub fn read_source(path: &Path) -> Result<String, CliError> {
         .map_err(|e| CliError::Message(format!("reading {}: {e}", path.display())))
 }
 
-/// Render a front-end failure the student way (26.2), with the file named.
 pub fn render_failure(path: &Path, src: &str, e: &FrontendError) -> CliError {
     match e {
         FrontendError::Diagnostics(diags) => {
@@ -70,10 +63,7 @@ pub fn render_failure(path: &Path, src: &str, e: &FrontendError) -> CliError {
     }
 }
 
-/// The diagnostics verbosity mode for this invocation (00 §26.2, docs/14 G-23).
-/// A `--student`/`--normal`/`--expert` flag wins.
-/// Otherwise the project's `Lagom.toml` `diagnostics = "…"` line sets it, and the default is student (what new projects get).
-/// Unknown spellings fall back to student too: a config typo must not hide the fix/concept footers from a learner.
+/// Diagnostics verbosity: explicit flag, then `Lagom.toml`, else student.
 pub fn diagnostics_mode(rest: &[String]) -> Verbosity {
     for flag in ["--student", "--normal", "--expert"] {
         if rest.iter().any(|a| a == flag) {
@@ -84,12 +74,10 @@ pub fn diagnostics_mode(rest: &[String]) -> Verbosity {
         .unwrap_or(Verbosity::Student)
 }
 
-/// The raw command tail for `diagnostics_mode` (the CLI passes `rest` through everywhere else; `render_failure` is reached from many sites).
 fn rest_flags() -> Vec<String> {
     std::env::args().skip(2).collect()
 }
 
-/// `diagnostics = "mode"` from `Lagom.toml` in the working directory.
 fn project_diagnostics_setting() -> Option<String> {
     let text = std::fs::read_to_string("Lagom.toml").ok()?;
     for line in text.lines() {
@@ -104,12 +92,10 @@ fn project_diagnostics_setting() -> Option<String> {
     None
 }
 
-/// `--release` and friends: simple boolean flags.
 pub fn has_flag(rest: &[String], name: &str) -> bool {
     rest.iter().any(|a| a == name)
 }
 
-/// Lines from stdin, for the interpreter backend (`--trace`, tests).
 pub fn read_stdin_lines() -> Vec<String> {
     use std::io::BufRead;
     let mut out = Vec::new();
@@ -122,7 +108,6 @@ pub fn read_stdin_lines() -> Vec<String> {
     out
 }
 
-/// Print an interpreter RunOutcome the student way: the message, and on unhandled failures the LOM failure report (26.5.2).
 pub fn report_outcome(outcome: lagom_interp::RunOutcome) -> CliResult {
     match outcome {
         lagom_interp::RunOutcome::Completed => Ok(()),
@@ -202,7 +187,6 @@ mod args_coverage {
 
     #[test]
     fn source_path_defaults_to_main_lagom_and_reports_when_absent() {
-        // The test process runs from crates/lagom_cli, which has no main.lagom.
         if Path::new("main.lagom").exists() {
             return;
         }
@@ -230,7 +214,6 @@ mod args_coverage {
         assert_eq!(diagnostics_mode(&args(&["--normal"])), Verbosity::Normal);
         assert_eq!(diagnostics_mode(&args(&["--expert"])), Verbosity::Expert);
         assert_eq!(diagnostics_mode(&args(&["--student"])), Verbosity::Student);
-        // The loop checks student, then normal, then expert: a mixed invocation is student.
         assert_eq!(
             diagnostics_mode(&args(&["--expert", "--student"])),
             Verbosity::Student
@@ -239,7 +222,6 @@ mod args_coverage {
             diagnostics_mode(&args(&["--expert", "--normal"])),
             Verbosity::Normal
         );
-        // Unknown flags fall through to the (absent) project setting, then student.
         if !Path::new("Lagom.toml").exists() {
             assert_eq!(diagnostics_mode(&args(&["--unknown"])), Verbosity::Student);
             assert_eq!(diagnostics_mode(&[]), Verbosity::Student);
