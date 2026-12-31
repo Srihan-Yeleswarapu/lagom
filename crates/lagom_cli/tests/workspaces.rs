@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! Workspaces (20.2): a root `[workspace] members = [...]` owns one `Lagom.lock` and one `.lagom/`; each member keeps its own manifest and sources, resolves path dependencies from its own directory, and builds as the same package it would be outside a workspace.
+//! Workspaces (20.2): a root `[workspace]` owns one lock and vendor dir; members build as usual.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -61,7 +61,6 @@ fn write_workspace(root: &Path, members: &[&str]) {
         .map(|m| format!("\"{m}\""))
         .collect::<Vec<_>>()
         .join(", ");
-    // The trailing comment on the header is ordinary TOML; a workspace parser must still see the table.
     fs::write(
         root.join("Lagom.toml"),
         format!("[workspace] # shared\nmembers = [{list}]\n"),
@@ -69,7 +68,6 @@ fn write_workspace(root: &Path, members: &[&str]) {
     .expect("workspace manifest");
 }
 
-/// The shared lock and the member-relative path dependency: add from the member writes the member's manifest and the root's lock; run merges both members' sources.
 #[test]
 fn members_share_one_lock_and_path_dependencies_resolve_from_the_member() {
     let root = base("shared");
@@ -103,8 +101,6 @@ fn members_share_one_lock_and_path_dependencies_resolve_from_the_member() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// A virtual root is not a package: run/build/test name the members instead of reporting a missing `main.lagom`.
-/// An explicit file still compiles.
 #[test]
 fn a_virtual_root_points_at_the_members() {
     let root = base("virtual");
@@ -134,7 +130,6 @@ fn a_virtual_root_points_at_the_members() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// `lagom test` merges the member's dependencies, exactly like run/build: a test may call the dependency it declares.
 #[test]
 fn tests_see_the_members_dependencies() {
     let root = base("testmerge");
@@ -166,7 +161,6 @@ fn tests_see_the_members_dependencies() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// Removing a dependency from one member keeps the pin while another member still declares it; a shared lock is the union of the members' manifests.
 #[test]
 fn removing_from_one_member_keeps_another_members_pin() {
     let root = base("union");
@@ -204,7 +198,6 @@ fn removing_from_one_member_keeps_another_members_pin() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// TOML comments are not part of a table header or a dependency value: they must neither hide the table nor become part of the source.
 #[test]
 fn comments_in_the_dependency_table_are_ignored() {
     let root = base("comments");
@@ -226,7 +219,6 @@ fn comments_in_the_dependency_table_are_ignored() {
     assert_eq!(code, 0, "{out}");
     assert!(out.trim().ends_with("42"), "{out}");
 
-    // Rewriting the commented table must recognize it, not append a second `[dependencies]` header (which would be invalid TOML).
     let (code, out) = run_in(&app, &["add", "lib", "../lib"]);
     assert_eq!(code, 0, "{out}");
     let manifest = fs::read_to_string(app.join("Lagom.toml")).unwrap();
@@ -240,7 +232,6 @@ fn comments_in_the_dependency_table_are_ignored() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// Removing a shared git dependency from one member keeps the clone another member still needs; the last declaration removes it.
 #[test]
 fn removing_a_shared_git_dependency_keeps_the_clone() {
     let root = base("sharedclone");
@@ -285,7 +276,6 @@ fn removing_a_shared_git_dependency_keeps_the_clone() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// Audit reads pins from the workspace lock, not from a member-local one.
 #[test]
 fn audit_reads_the_shared_lock() {
     let root = base("audit");

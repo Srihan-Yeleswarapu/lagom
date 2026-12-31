@@ -1,8 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! 9.6's ownership tier through the real CLI: `within owning` is the region where `owned`/`borrowed` transfer modes are in force.
-//! The runtime is unchanged (9.1: tiers change annotations and cost, never results), so the checks here are the checker's: an `owned` argument moves, a borrowed parameter cannot be returned, and an owning-tier call needs the region.
+//! 9.6 ownership tier through the CLI: `owned` moves, `borrowed` cannot escape, modes are region-scoped.
 
 use std::fs;
 use std::path::PathBuf;
@@ -38,7 +37,6 @@ fn write(src: &str) -> PathBuf {
 
 const MEASURE: &str = "function measure\n    takes an owned text called s\n    returns a number\n    within owning\n        gives back size of s\n";
 
-/// The documented shape runs: the region is transparent, the owned parameter receives the value, and the function answers normally.
 #[test]
 fn owning_region_and_owned_parameter_run() {
     let path = write(&format!(
@@ -50,7 +48,6 @@ fn owning_region_and_owned_parameter_run() {
     assert!(text.contains('5'), "size of hello is 5:\n{text}");
 }
 
-/// The move is destructive: using the caller's binding after handing it to an `owned` parameter is a compile error, not a silently shared value.
 #[test]
 fn an_owned_argument_is_moved() {
     let path = write(&format!(
@@ -62,7 +59,6 @@ fn an_owned_argument_is_moved() {
     assert!(text.contains("given away"), "{text}");
 }
 
-/// A borrow cannot escape: returning the borrowed parameter directly is refused (R-7's core rule, checked without lifetime syntax).
 #[test]
 fn a_borrowed_parameter_cannot_be_returned() {
     let src = "function steal\n    takes a borrowed text called s\n    returns text\n    gives back s\n";
@@ -73,7 +69,6 @@ fn a_borrowed_parameter_cannot_be_returned() {
     assert!(text.contains("borrowed value cannot be given back"), "{text}");
 }
 
-/// The modes are region-scoped: calling the function from the student tier is refused rather than silently applying ownership rules out of context.
 #[test]
 fn an_owning_tier_call_needs_the_region() {
     let path = write(&format!(
@@ -85,7 +80,6 @@ fn an_owning_tier_call_needs_the_region() {
     assert!(text.contains("within owning"), "{text}");
 }
 
-/// The formatter is part of the contract: a dropped `owned`/`borrowed` mark would change who owns what, so both the mode and the region survive.
 #[test]
 fn the_formatter_keeps_modes_and_the_region() {
     let path = write(MEASURE);

@@ -1,8 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom bind` (17.2): clang's AST becomes Lagom C declarations for the signatures the FFI can carry, and the emitted file checks cleanly.
-//! Tests skip when clang is unavailable; the tool itself reports that case.
+//! `lagom bind` (17.2): clang's AST becomes Lagom C declarations; emitted files must check.
 
 use std::fs;
 use std::path::PathBuf;
@@ -51,7 +50,6 @@ fn clang_available() -> bool {
     Command::new("clang").arg("--version").output().is_ok()
 }
 
-/// A representative header: supported scalars and strings emit; `float`, other pointers, and void returns are skipped with reasons.
 #[test]
 fn bind_emits_supported_signatures_and_checks_clean() {
     if !clang_available() {
@@ -90,14 +88,12 @@ float half(float x);
     assert!(!generated.contains("function takes_ptr"), "{generated}");
     assert!(!generated.contains("function half"), "{generated}");
 
-    // The emitted declarations are ordinary Lagom: they must check.
     let path = write_lagom(&generated);
     let (check_code, check_text) = lagom(&["check", path.to_str().unwrap()]);
     let _ = fs::remove_file(&path);
     assert_eq!(check_code, 0, "generated file must check:\n{check_text}");
 }
 
-/// Typedefs are resolved (clang's desugared types), so a header using them still emits useful declarations.
 #[test]
 fn bind_resolves_typedefs() {
     if !clang_available() {
@@ -116,7 +112,6 @@ fn bind_resolves_typedefs() {
     assert!(text.contains("returns a C string"), "{text}");
 }
 
-/// `--allow` narrows a large header to the symbols a program needs.
 #[test]
 fn allow_filters_the_symbols() {
     if !clang_available() {
@@ -136,7 +131,6 @@ fn allow_filters_the_symbols() {
     assert!(!text.contains("function beta_two"), "{text}");
 }
 
-/// `-o` writes the declarations and reports the count.
 #[test]
 fn output_file_is_written() {
     if !clang_available() {
@@ -159,7 +153,6 @@ fn output_file_is_written() {
     assert!(generated.contains("function one"), "{generated}");
 }
 
-/// A header with nothing the FFI can carry fails with an explanation.
 #[test]
 fn a_header_without_supported_functions_fails() {
     if !clang_available() {
@@ -173,7 +166,6 @@ fn a_header_without_supported_functions_fails() {
     assert!(text.contains("no C functions"), "{text}");
 }
 
-/// A missing header is a usage error, not a clang error.
 #[test]
 fn a_missing_header_is_reported() {
     let (code, text) = lagom(&["bind", "/tmp/lagom_bind_missing_header.h"]);

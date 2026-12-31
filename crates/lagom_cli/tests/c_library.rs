@@ -1,8 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! 17.3, the "being called from C" half of the M3 FFI ship: `export function` declarations become C symbols, `lagom build --library` packages the program and runtime as a shared library with a generated header, and a real C program links and calls it.
-//! The build is skipped loudly only where the machine has no C compiler.
+//! 17.3: `export function` library builds, generated header, and a real C harness calling them.
 
 use std::fs;
 use std::path::PathBuf;
@@ -61,10 +60,7 @@ fn validation(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// The whole ship: build the shared library, read the generated header, link a real C harness against it, and check the values it hands back.
-///
-/// POSIX-only: the harness reaches the library the POSIX way: `-ldemo` (which resolves `libdemo.so`/`.dylib`), `-Wl,-rpath` for the relocated copy, and an extensionless executable.
-/// Windows resolves a DLL by the executable's directory and links against an import library, which is a separate story; the library build itself is covered above on Windows.
+/// Build the shared library, link a C harness, and check the returned values (POSIX-only).
 #[cfg(unix)]
 #[test]
 fn a_c_program_calls_exported_lagom_functions() {
@@ -116,7 +112,7 @@ fn a_c_program_calls_exported_lagom_functions() {
     assert!(h.contains("int64_t lagom_add_one(int64_t p0);"), "{h}");
     assert!(h.contains("void lagom_free_string(char *s);"), "{h}");
 
-    // The header must parse as C++ too: it is a public interface, and its `extern "C"` guard is the point of the declaration set.
+    // header must also parse as C++ (the `extern "C"` guard)
     if let Ok(probe) = Command::new("c++").arg("--version").output() {
         if probe.status.success() {
             let parse = Command::new("c++")
@@ -132,8 +128,7 @@ fn a_c_program_calls_exported_lagom_functions() {
         }
     }
 
-    // Relocation: copy the artifact to a fresh directory, link there, and delete the build directory's copy before running.
-    // Without an install name/soname the loader would follow the baked absolute path and fail.
+    // relocate: copy the artifact, link, delete the build copy, then run
     let relocated = dir.join("relocated");
     fs::create_dir_all(&relocated).expect("relocated dir");
     let relocated_lib = relocated.join(format!("libdemo.{}", library_ext()));
@@ -176,7 +171,6 @@ fn a_c_program_calls_exported_lagom_functions() {
         "the C harness must link against the library:\n{}",
         String::from_utf8_lossy(&link.stderr)
     );
-    // Prove the run loads the relocated copy, not the build directory's.
     fs::remove_file(&lib).expect("hide the build-directory library");
     let run = Command::new(&exe).output().expect("run C harness");
     assert!(
@@ -192,8 +186,7 @@ fn a_c_program_calls_exported_lagom_functions() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// `export` is a declaration, not a separate world: the interpreter runs the same function, and the formatter preserves the keyword.
-/// A library-only file still builds an executable with nothing to run.
+/// `export` works in the interpreter and the formatter preserves the keyword.
 #[test]
 fn exported_functions_are_ordinary_lagom_functions() {
     let dir = scratch("run");
@@ -220,8 +213,7 @@ fn exported_functions_are_ordinary_lagom_functions() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Can this machine link `-lsqlite3`?
-/// A probe tells a missing system library apart from a real build failure.
+/// Whether this machine can link `-lsqlite3`.
 #[cfg(unix)]
 fn has_sqlite(cc: &str, dir: &Path) -> bool {
     let probe = dir.join("sqlite_probe.c");
@@ -244,9 +236,7 @@ fn has_sqlite(cc: &str, dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// The two halves of the M3 FFI ship compose: an exported function calls out to a declared C library, so the shared library's link line must carry the program's `-l` inputs.
-/// Without that, the symbol is undefined at build time.
-/// POSIX-only, for the same harness-linking reason as the test above.
+/// Exported function calling a C library needs its `-l` inputs on the link line (POSIX-only).
 #[cfg(unix)]
 #[test]
 fn an_export_can_call_a_declared_c_library() {
@@ -313,7 +303,7 @@ fn an_export_can_call_a_declared_c_library() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// A failed rebuild must not damage the last good artifact, and a failed first build must not leave a header or hidden staging files behind.
+/// A failed rebuild keeps the last good artifact; a failed first build leaves nothing behind.
 #[test]
 fn a_failed_rebuild_keeps_the_previous_library() {
     let dir = scratch("rebuild");
@@ -336,7 +326,6 @@ fn a_failed_rebuild_keeps_the_previous_library() {
     let header = dir.join("libkeep.h");
     let header_before = fs::read(&header).expect("read header");
 
-    // The link, not sema, must be what fails: the declared C library does not exist, so the shared library cannot resolve its symbol.
     let bad = dir.join("bad.lagom");
     fs::write(
         &bad,
@@ -369,7 +358,6 @@ fn a_failed_rebuild_keeps_the_previous_library() {
         .collect();
     assert!(leftovers.is_empty(), "staged files were left: {leftovers:?}");
 
-    // A first failed build has nothing to preserve: it must publish no header and no library at all.
     let fresh = dir.join(format!("libfresh.{}", library_ext()));
     let (fresh_code, fresh_text) = lagom(&[
         "build",
@@ -387,7 +375,7 @@ fn a_failed_rebuild_keeps_the_previous_library() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// The export boundary is checked, not guessed: each refusal names a stable code and a fix, and a library build with no exports refuses instead of writing an empty artifact.
+/// Export boundary errors are coded, and a library build with no exports refuses.
 #[test]
 fn the_export_boundary_is_checked() {
     let dir = scratch("diagnostics");
@@ -402,12 +390,35 @@ fn the_export_boundary_is_checked() {
     for expected in ["E0415", "E0416", "E0417", "E0418", "E0419", "E0420"] {
         assert!(text.contains(expected), "missing {expected}:\n{text}");
     }
-    // The generated surface is not available as an export name: each of these used to collide with (or override) compiler/runtime code.
+    // export names cannot collide with compiler or runtime symbols
     for reserved in ["rt_init_once", "lagom_main", "lagom_library_init", "lagom_c_export_0"] {
         assert!(
             text.contains(reserved),
             "reserved symbol {reserved} must be refused:\n{text}"
         );
+    }
+
+    // exported structures share C's namespace with exported functions, their
+    // fields must map to distinct C members, and u64 has no exact Lagom value.
+    let collide = dir.join("collide.lagom");
+    fs::write(
+        &collide,
+        "export structure point\n    has x of type signed 32 bit number\n\nexport function lagom point\n    takes a C number called n\n    returns a C number\n    gives back n\n\nexport structure bad fields\n    has foo bar of type signed 32 bit number\n    has foo_bar of type signed 32 bit number\n\nexport structure foo bar\n    has x of type signed 32 bit number\n\nexport structure foo_bar\n    has x of type signed 32 bit number\n\nexport structure wide\n    has value of type unsigned 64 bit number\n\nexport structure free string\n    has x of type signed 32 bit number\n",
+    )
+    .expect("write colliding exports");
+    let (code, text) = lagom(&["check", "--json", collide.to_str().unwrap()]);
+    assert_eq!(code, 1, "colliding C names must not check:\n{text}");
+    for expected in ["\"E0416\"", "\"E0418\"", "\"E0419\""] {
+        assert!(text.contains(expected), "missing {expected}:\n{text}");
+    }
+    for needle in [
+        "unsigned 64 bit number",
+        "lagom_point",
+        "lagom_foo_bar",
+        "lagom_free_string",
+        "C member `foo_bar`",
+    ] {
+        assert!(text.contains(needle), "missing `{needle}`:\n{text}");
     }
 
     let none = dir.join("none.lagom");
@@ -425,5 +436,102 @@ fn the_export_boundary_is_checked() {
     ]);
     assert_eq!(build_code, 1, "a library with no exports is refused");
     assert!(build_text.contains("no `export function`"), "{build_text}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// M4: an exported C structure crosses the boundary by value through the generated header.
+#[cfg(unix)]
+#[test]
+fn a_c_program_passes_an_exported_structure_by_value() {
+    let Some(cc) = cc() else {
+        eprintln!("skipping: no `cc` on PATH, so the C harness cannot be linked");
+        return;
+    };
+    let dir = scratch("export_struct");
+    let src = dir.join("program.lagom");
+    fs::write(
+        &src,
+        "export structure point\n    has x of type signed 32 bit number\n    has y of type signed 32 bit number\n\nexport structure packed pair\n    has tag of type unsigned 8 bit number\n    has count of type unsigned 32 bit number\n    is packed to 1 byte\n\nexport structure aligned record\n    has small of type unsigned 8 bit number\n    has value of type signed 64 bit number\n    has ratio of type a 32 bit decimal\n    has money of type a C decimal\n    is aligned to 16 bytes\n\nexport function lagom move point\n    takes point called p\n    returns point\n    unsafe because reading point fields\n        make q equal to a point with x (x of p) plus 1 and y (y of p) plus 2\n        gives back q\n\nexport function lagom point sum\n    takes point called p\n    returns a C number\n    unsafe because reading point fields\n        gives back (x of p) plus (y of p)\n\nexport function lagom packed total\n    takes packed pair called p\n    returns a C number\n    unsafe because reading packed fields\n        gives back (tag of p) plus (count of p)\n\nexport function lagom record score\n    takes aligned record called r\n    returns a C number\n    unsafe because reading aligned fields\n        gives back (value of r) plus (small of r)\n",
+    )
+    .expect("write program");
+    let lib = dir.join(format!("libstructs.{}", library_ext()));
+    let (code, text) = lagom(&[
+        "build",
+        src.to_str().unwrap(),
+        "--library",
+        "-o",
+        lib.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "the library must build:\n{text}");
+    let header = dir.join("libstructs.h");
+    let h = fs::read_to_string(&header).expect("read header");
+    assert!(h.contains("typedef struct lagom_point {"), "{h}");
+    assert!(h.contains("int32_t x;"), "{h}");
+    assert!(h.contains("int32_t y;"), "{h}");
+    assert!(h.contains("lagom_point lagom_move_point(lagom_point p0);"), "{h}");
+    assert!(h.contains("int64_t lagom_point_sum(lagom_point p0);"), "{h}");
+    assert!(h.contains("#pragma pack(push, 1)"), "{h}");
+    assert!(h.contains("typedef struct LAGOM_ALIGNED(16) lagom_aligned_record {"), "{h}");
+    assert!(!h.contains("__lagom_pad"), "the header relies on C layout, not synthetic pad members:\n{h}");
+    assert!(h.contains("double money;"), "{h}");
+    assert!(h.contains("int64_t lagom_packed_total(lagom_packed_pair p0);"), "{h}");
+    assert!(h.contains("int64_t lagom_record_score(lagom_aligned_record p0);"), "{h}");
+
+    // the generated header must parse as C and C++ for padding, packing, and alignment
+    let parse_c = Command::new(cc)
+        .args(["-std=c11", "-fsyntax-only", "-x", "c"])
+        .arg(&header)
+        .output()
+        .expect("run cc on generated header");
+    assert!(
+        parse_c.status.success(),
+        "the generated header must parse as C:\n{}",
+        String::from_utf8_lossy(&parse_c.stderr)
+    );
+    if let Ok(probe) = Command::new("c++").arg("--version").output() {
+        if probe.status.success() {
+            let parse_cpp = Command::new("c++")
+                .args(["-std=c++20", "-fsyntax-only", "-x", "c++"])
+                .arg(&header)
+                .output()
+                .expect("run c++ on generated header");
+            assert!(
+                parse_cpp.status.success(),
+                "the generated header must parse as C++:\n{}",
+                String::from_utf8_lossy(&parse_cpp.stderr)
+            );
+        }
+    }
+
+    let c = dir.join("harness.c");
+    fs::write(
+        &c,
+        "#include <stdio.h>\n#include <stddef.h>\n#include \"libstructs.h\"\n\nint main(void) {\n    lagom_point p = { 10, 20 };\n    lagom_point q = lagom_move_point(p);\n    printf(\"%d %d %lld\\n\", q.x, q.y, (long long)lagom_point_sum(q));\n    printf(\"%zu %zu %zu %zu\\n\", sizeof(lagom_packed_pair), sizeof(lagom_aligned_record), offsetof(lagom_aligned_record, value), offsetof(lagom_aligned_record, money));\n    lagom_packed_pair pp = { 7, 100 };\n    printf(\"%lld\\n\", (long long)lagom_packed_total(pp));\n    lagom_aligned_record r = { 3, 40, 1.5f, 2.5 };\n    printf(\"%lld\\n\", (long long)lagom_record_score(r));\n    return 0;\n}\n",
+    )
+    .expect("write harness");
+    let exe = dir.join("harness");
+    let link = Command::new(cc)
+        .arg(&c)
+        .arg(format!("-I{}", dir.display()))
+        .arg(format!("-L{}", dir.display()))
+        .arg("-lstructs")
+        .arg(format!("-Wl,-rpath,{}", dir.display()))
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .expect("link C harness");
+    assert!(
+        link.status.success(),
+        "the C harness must link against the library:\n{}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+    let run = Command::new(&exe).output().expect("run C harness");
+    assert!(run.status.success(), "the C harness must run");
+    let stdout = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
+    assert_eq!(
+        stdout.trim(),
+        "11 22 33\n5 32 8 24\n107\n43",
+        "C sees the structure round-trips and layout"
+    );
     let _ = fs::remove_dir_all(&dir);
 }

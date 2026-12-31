@@ -21,8 +21,7 @@ fn debug(args: &[&str], input: &str) -> (i32, String) {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn lagom debug");
-    // A program that never stops finishes before the whole script is read, and the debugger closes stdin when it exits: EPIPE here is the run ending, not a broken test.
-    // The assertions are about what it printed.
+    // EPIPE here is the run ending, not a broken test
     if let Err(e) = child
         .stdin
         .take()
@@ -58,7 +57,6 @@ fn write(src: &str) -> PathBuf {
     path
 }
 
-/// A breakpoint stops before the line, and `locals` shows the values bound so far; continuing runs the rest of the program.
 #[test]
 fn a_breakpoint_stops_and_locals_are_visible() {
     let path = write("make score equal to 7\nsay score plus 1\n");
@@ -73,7 +71,6 @@ fn a_breakpoint_stops_and_locals_are_visible() {
     assert!(text.trim_end().ends_with('8'), "{text}");
 }
 
-/// `quit` stops immediately: the rest of the program does not run.
 #[test]
 fn quit_stops_the_program() {
     let path = write("make score equal to 7\nsay score plus 1\n");
@@ -85,7 +82,6 @@ fn quit_stops_the_program() {
     assert!(!text.trim_end().ends_with('8'), "{text}");
 }
 
-/// Without a breakpoint the first instruction stops, and `step` pauses again before the next instruction.
 #[test]
 fn step_pauses_instruction_by_instruction() {
     let path = write("make score equal to 7\nsay score plus 1\n");
@@ -96,7 +92,6 @@ fn step_pauses_instruction_by_instruction() {
     assert!(text.trim_end().ends_with('8'), "{text}");
 }
 
-/// A breakpoint on a line the program never reaches does not stop.
 #[test]
 fn an_unreached_breakpoint_does_not_stop() {
     let path = write("say 8\n");
@@ -110,7 +105,6 @@ fn an_unreached_breakpoint_does_not_stop() {
     assert!(text.trim_end().ends_with('8'), "{text}");
 }
 
-/// Breakpoints work inside function frames, with that frame's locals.
 #[test]
 fn a_function_frame_pauses_with_its_parameters() {
     let path = write(
@@ -127,7 +121,6 @@ fn a_function_frame_pauses_with_its_parameters() {
     assert!(text.trim_end().ends_with("42"), "{text}");
 }
 
-/// A breakpoint inside a task body stops in the task's synthetic frame, not at the spawn in the enclosing frame; a channel send is reachable there.
 #[test]
 fn a_task_body_breakpoint_pauses_in_the_task_frame() {
     let path = write(concat!(
@@ -158,7 +151,6 @@ fn a_task_body_breakpoint_pauses_in_the_task_frame() {
     assert!(text.trim_end().ends_with("from task"), "{text}");
 }
 
-/// A task spawned inside a function names that function, not `main` and not the synthetic closure.
 #[test]
 fn a_task_body_breakpoint_names_the_spawning_function() {
     let path = write(concat!(
@@ -183,7 +175,6 @@ fn a_task_body_breakpoint_names_the_spawning_function() {
     assert!(text.trim_end().ends_with("from task"), "{text}");
 }
 
-/// A helper called by a task body is still its own frame; the task label belongs only to the synthetic body.
 #[test]
 fn a_helper_called_by_a_task_keeps_its_own_frame() {
     let path = write(concat!(
@@ -210,7 +201,6 @@ fn a_helper_called_by_a_task_keeps_its_own_frame() {
     assert!(text.trim_end().ends_with("help"), "{text}");
 }
 
-/// The teaching pane reports the values that changed between two stops: the first sighting is new, the second is a change with both values.
 #[test]
 fn the_teaching_pane_reports_what_changed() {
     let path = write("make changing score equal to 1\nincrease score by 1\nsay score\n");
@@ -226,7 +216,6 @@ fn the_teaching_pane_reports_what_changed() {
     assert!(text.trim_end().ends_with('2'), "{text}");
 }
 
-/// A file with only tests has no program body to debug.
 #[test]
 fn a_test_only_file_is_refused() {
     let path = write("test \"one\"\n    check that 1 is equal to 1\n");
@@ -236,7 +225,6 @@ fn a_test_only_file_is_refused() {
     assert!(text.contains("no program body"), "{text}");
 }
 
-/// A bad line number is a usage error, not a silent no-op.
 #[test]
 fn a_bad_break_line_is_refused() {
     let path = write("say 8\n");

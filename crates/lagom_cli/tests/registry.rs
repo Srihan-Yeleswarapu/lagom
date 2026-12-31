@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The local registry (20.1, 28.4): `lagom publish` writes a content-addressed pack and an index entry; `lagom add`/`lagom build` fetch the pack, verify its SHA-256, and never record a dependency whose pack is missing or tampered with.
+//! Local registry (20.1, 28.4): publish writes a content-addressed pack; add/build verify the hash.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -51,7 +51,6 @@ fn library(root: &Path, name: &str, version: &str, body: &str) -> PathBuf {
 
 const CARDS_V1: &str = "function suit name\n    takes number called index\n    returns text\n    make suits equal to a list of \"hearts\", \"diamonds\"\n    gives back suits at index\n";
 
-/// Publish → add (verified copy) → run, including a fresh checkout that refetches the pack from the registry.
 #[test]
 fn published_pack_installs_verifies_and_builds() {
     let root = base("e2e");
@@ -86,7 +85,6 @@ fn published_pack_installs_verifies_and_builds() {
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("diamonds"), "{out}");
 
-    // A fresh checkout (the machine-local vendor dir gone) refetches and verifies the same pack.
     fs::remove_dir_all(consumer.join(".lagom")).unwrap();
     let (code, out) = run_in(&consumer, &["run"], Some(&registry));
     assert_eq!(code, 0, "{out}");
@@ -96,7 +94,6 @@ fn published_pack_installs_verifies_and_builds() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// A pack edited after publishing is refused: nothing is copied and nothing is recorded.
 #[test]
 fn a_tampered_pack_is_refused_and_not_recorded() {
     let root = base("tamper");
@@ -131,7 +128,6 @@ fn a_tampered_pack_is_refused_and_not_recorded() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// A version is immutable: the same content republishes idempotently, different content under the same version is refused.
 #[test]
 fn a_version_is_immutable_once_published() {
     let root = base("immutable");
@@ -161,7 +157,6 @@ fn a_version_is_immutable_once_published() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// Asking for a version the registry does not have fails before recording, and names the versions it does have.
 #[test]
 fn an_unknown_version_fails_without_recording() {
     let root = base("unknown");
@@ -190,7 +185,6 @@ fn an_unknown_version_fails_without_recording() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// Publishing needs a declared version: a pack without one cannot be addressed by a lock.
 #[test]
 fn publishing_requires_a_version() {
     let root = base("noversion");
@@ -210,7 +204,6 @@ fn publishing_requires_a_version() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// `lagom publish` refuses a bare file argument and unknown flags instead of guessing which package was meant.
 #[test]
 fn publish_rejects_stray_arguments() {
     let root = base("args");

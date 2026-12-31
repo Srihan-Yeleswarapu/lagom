@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! 14.4's `shared` fields through the real CLI: the method-only access rule is a compile error a student meets with `lagom check`, and the formatter restores the `shared … guarded by a lock` declaration exactly (a lossy formatter would silently drop the protection the type system promises).
+//! 14.4 `shared` fields through the CLI: method-only access is a compile error and the formatter restores the guard.
 
 use std::fs;
 use std::path::PathBuf;

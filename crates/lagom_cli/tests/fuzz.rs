@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom fuzz` (26.3): deterministic stdin cases, a failing or hanging case reported with its input and a replay command, and a clean exit otherwise.
+//! `lagom fuzz` (26.3): deterministic stdin cases, findings with input and replay command, clean exit otherwise.
 
 use std::fs;
 use std::path::PathBuf;
@@ -35,7 +35,6 @@ fn write(src: &str) -> PathBuf {
     path
 }
 
-/// A program that never fails: the fuzzer reports no findings and exits 0.
 #[test]
 fn a_clean_program_reports_no_failures() {
     let path = write("say \"hello\"\n");
@@ -45,7 +44,6 @@ fn a_clean_program_reports_no_failures() {
     assert!(text.contains("no failures in 2 cases"), "{text}");
 }
 
-/// A panic is a finding: the report names the case, quotes the input, and gives a replay command for the same seed.
 #[test]
 fn a_panicking_case_is_reported_with_its_input() {
     let path = write("say 1 divided by 0\n");
@@ -60,7 +58,6 @@ fn a_panicking_case_is_reported_with_its_input() {
     assert!(text.contains("--only 0"), "{text}");
 }
 
-/// The replay command carries the generation flags that affect the input, so a case generated with a non-default line budget is reproducible.
 #[test]
 fn a_replay_command_includes_the_generation_flags() {
     let path = write("say 1 divided by 0\n");
@@ -80,7 +77,6 @@ fn a_replay_command_includes_the_generation_flags() {
     assert!(text.contains("--timeout-ms 250"), "{text}");
 }
 
-/// A path with spaces is quoted in the replay command; copying the command must not split it into extra arguments.
 #[test]
 fn a_replay_quotes_a_path_with_spaces() {
     let n = SEQ.fetch_add(1, Ordering::SeqCst);
@@ -101,7 +97,6 @@ fn a_replay_quotes_a_path_with_spaces() {
     );
 }
 
-/// A failure report larger than the pipe buffer is still read while the child runs; it must report as a finding, not as a timeout.
 #[test]
 fn a_large_failure_report_is_not_a_timeout() {
     let huge = "x".repeat(100_000);
@@ -120,7 +115,6 @@ fn a_large_failure_report_is_not_a_timeout() {
     assert!(!text.contains("timed out"), "large report blocked the child: {text}");
 }
 
-/// A hang is reported as a timeout instead of blocking the fuzzer.
 #[test]
 fn a_hanging_case_times_out() {
     let path = write("repeat while true\n    say \"spin\"\n");
@@ -138,7 +132,6 @@ fn a_hanging_case_times_out() {
     assert!(text.contains("--only 0"), "{text}");
 }
 
-/// `--only` replays exactly the chosen case, not a prefix.
 #[test]
 fn only_selects_the_named_case() {
     let path = write("say \"hello\"\n");
@@ -155,7 +148,6 @@ fn only_selects_the_named_case() {
     assert!(text.contains("1 case"), "{text}");
 }
 
-/// Zero runs would prove nothing; `--only` is still one selected case.
 #[test]
 fn zero_runs_is_refused() {
     let path = write("say \"hello\"\n");
@@ -168,7 +160,6 @@ fn zero_runs_is_refused() {
     );
 }
 
-/// Compile errors surface before any fuzz case runs.
 #[test]
 fn a_broken_program_fails_before_fuzzing() {
     let path = write("say\n");

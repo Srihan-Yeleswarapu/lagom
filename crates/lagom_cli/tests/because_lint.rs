@@ -1,10 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The `unsafe because` lint (00 §18.1, the M3 gate's third clause): an `unsafe` region is accountable.
-//! The checker refuses one with no justification.
-//! It is a lint error, so every compile path rejects it, not only a CI job, and accepts one that carries a quoted reason.
-//! The region has no runtime representation in this slice; the raw-operation surface lands with FFI, and the contract it will be gated by is proven here.
+//! `unsafe because` lint (00 §18.1): an `unsafe` region must carry a justification.
 
 use std::fs;
 use std::path::PathBuf;
@@ -38,7 +35,6 @@ fn write(src: &str) -> PathBuf {
     path
 }
 
-/// The gate's shape: `unsafe` with no `because` does not compile, through the ordinary `lagom check` path a student or an editor uses.
 #[test]
 fn unsafe_without_a_reason_is_refused() {
     let path = write("unsafe\n    say \"raw\"\n");
@@ -48,8 +44,6 @@ fn unsafe_without_a_reason_is_refused() {
     assert!(text.contains("does not say why"), "{text}");
 }
 
-/// The refusal is a compiler diagnostic with a stable code and a teaching page.
-/// The explain ledger (`every_emitted_code_has_a_page`) sweeps the source for the literal, and this proves the user-facing half.
 #[test]
 fn the_refusal_is_a_coded_compiler_error_with_a_page() {
     let path = write("unsafe\n    say \"raw\"\n");
@@ -65,7 +59,6 @@ fn the_refusal_is_a_coded_compiler_error_with_a_page() {
     assert!(page.contains("unsafe"), "{page}");
 }
 
-/// A reasoned region checks, runs on the native backend, and the formatter preserves the justification (a lossy formatter would eat the contract).
 #[test]
 fn a_reasoned_region_checks_runs_and_keeps_its_reason() {
     let src = "unsafe because calling a C function that needs a raw buffer\n    say \"raw\"\n";

@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The `lagom lsp` end-to-end contract, spoken over real stdio: the framing (`Content-Length`) matters as much as the JSON, so the test drives the binary with raw bytes exactly like the editor client does: initialize, open a document, hover the multi-word name run, jump to its definition, publish an error document, shut down.
+//! `lagom lsp` end-to-end over stdio: initialize, hover, definition, diagnostics, and shutdown.
 
 use std::io::{BufRead, BufReader, Read as _, Write as _};
 use std::process::{Child, Command, Stdio};
@@ -75,7 +75,6 @@ impl Session {
         serde_json::from_slice(&body).expect("the server speaks JSON")
     }
 
-    /// Read notifications (keeping the publishDiagnostics params) until the response to the request just sent arrives.
     fn response_with_publishes(
         &mut self,
         publishes: &mut Vec<serde_json::Value>,
@@ -108,7 +107,6 @@ impl Session {
 fn incremental_changes_drive_reanalysis_and_the_publish_stops_erroring() {
     let mut session = Session::start();
     session.initialize();
-    // The document opens broken: `says nothing` (no such callable).
     session.notify(
         "textDocument/didOpen",
         &serde_json::json!({
@@ -132,15 +130,11 @@ fn incremental_changes_drive_reanalysis_and_the_publish_stops_erroring() {
         "the broken document publishes errors: {erroring_publishes:?}"
     );
 
-    // One ranged edit fixes the call: `says` → `say`.
-    // The editor sends only the range; the server reanalyses and publishes an empty list.
     session.notify(
         "textDocument/didChange",
         &serde_json::json!({
             "textDocument": {"uri": "file:///incr.lagom", "version": 2},
             "contentChanges": [{
-                // Replace the whole word `says` (chars 0..4) with `say`.
-                // This exercises the replacement path.
                 "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}},
                 "text": "say"
             }]
@@ -156,7 +150,6 @@ fn incremental_changes_drive_reanalysis_and_the_publish_stops_erroring() {
     assert_eq!(
         last["diagnostics"].as_array().expect("items").len(),
         0,
-        // The empty list is the proof the edit landed: only a splice into exactly `says` → `say` makes the document check clean.
         "the fixed document publishes an empty list: {last}"
     );
     shutdown(&mut session);
@@ -188,7 +181,6 @@ fn rename_rewrites_the_function_and_every_call() {
             }
         }),
     );
-    // The leading blank line puts the header on line 1 and the call `double i` on line 7; character 19 sits inside `double`.
     session.request(
         "textDocument/rename",
         &serde_json::json!({
@@ -212,7 +204,6 @@ fn rename_rewrites_the_function_and_every_call() {
         .map(|edit| edit["range"]["start"]["line"].as_i64().expect("line") as usize)
         .collect();
     assert_eq!(edits.len(), 2, "the declaration + the call: {edits:?}");
-    // `say tally` is a different name; no edit there.
     assert!(lines.contains(&1), "the header line: {lines:?}");
     assert!(lines.contains(&7), "the call line: {lines:?}");
     for edit in edits {
@@ -222,7 +213,6 @@ fn rename_rewrites_the_function_and_every_call() {
             "the replacement carries the new name"
         );
     }
-    // A bad name is refused with a message.
     session.request(
         "textDocument/rename",
         &serde_json::json!({
@@ -261,7 +251,6 @@ fn references_collect_uses_without_confusing_the_say() {
         "textDocument/references",
         &serde_json::json!({
             "textDocument": {"uri": "file:///refs.lagom"},
-            // Inside the multi-word name `top score` on the make line.
             "position": {"line": 0, "character": 15},
             "context": {"includeDeclaration": true}
         }),
@@ -281,7 +270,6 @@ fn references_collect_uses_without_confusing_the_say() {
 
 #[test]
 fn hover_types_the_multi_word_run_and_definition_lands_on_the_binding() {
-    // Cursor inside `top score` in the `if` line (line 2, character 9).
     let mut session = Session::start();
     session.initialize();
     session.notify(
@@ -351,7 +339,6 @@ fn an_erroring_document_publishes_the_teaching_diagnostics() {
     }));
     let mut publishes = Vec::new();
     let response = session.response_with_publishes(&mut publishes);
-    // Hover on a broken program answers null (no types to stand behind).
     assert!(response["result"] == serde_json::Value::Null, "{response}");
     assert!(
         !publishes.is_empty(),

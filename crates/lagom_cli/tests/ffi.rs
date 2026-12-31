@@ -1,9 +1,8 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The C boundary (17.2, the M3 FFI gate's front half): declarations parse and check, a call runs through the interpreter's dlopen/dlsym bridge, the `unsafe because` gate is enforced, and the formatter preserves the block.
-//! Native builds link C calls directly and marshal C strings.
-//! The SQLite case is the gate's real library; it is skipped only where the machine has no libsqlite3, and says so.
+//! C boundary tests (17.2): declarations, interpreter bridge, `unsafe because` gate, native linking, and SQLite.
+//! POSIX-only where native linking needs `-l<name>`; a missing library reports a skip.
 
 use std::fs;
 use std::path::PathBuf;
@@ -48,7 +47,6 @@ unsafe because calling libc for the absolute value
   say labs n
 "#;
 
-/// The gate's front half, on a C function every supported platform links: a real `labs(-42)` through the interpreter.
 #[test]
 fn a_c_call_returns_a_real_value() {
     let path = write(ABS);
@@ -58,7 +56,6 @@ fn a_c_call_returns_a_real_value() {
     assert!(text.contains("42"), "labs(-42) is 42:\n{text}");
 }
 
-/// The `unsafe because` gate applies to C calls: the same call outside a region is a coded error with a teaching page (E0408).
 #[test]
 fn a_c_call_outside_unsafe_is_refused() {
     let src = r#"from the C library "libc"
@@ -78,7 +75,6 @@ say labs 42
     assert!(page.contains("C function"), "{page}");
 }
 
-/// The formatter preserves the 17.2 surface losslessly: header, optional C symbol, C-typed signature, and the output still checks.
 #[test]
 fn fmt_preserves_the_c_declaration() {
     let path = write(ABS);
@@ -97,10 +93,7 @@ fn fmt_preserves_the_c_declaration() {
     assert_eq!(check_code, 0, "formatted output must check:\n{text}");
 }
 
-/// Native scalar FFI: the build links the declared library and the external call runs in the produced binary (no interpreter involved).
-///
-/// POSIX-only: a declaration names its library the linker way (`libm`, `libsqlite3`) and the native link line passes `-l<name>`, neither of which Windows' link.exe understands (DLLs are reached through import libraries).
-/// The interpreter bridge is cross-platform and covered above.
+/// Native scalar FFI: build links the declared library and runs external calls (POSIX-only).
 #[cfg(unix)]
 #[test]
 fn native_build_runs_scalar_c_calls() {
@@ -125,8 +118,6 @@ fn native_build_runs_scalar_c_calls() {
     assert!(printed.contains("42"), "labs(-42) natively:\n{printed}");
 }
 
-/// Native decimals cross the C ABI in the right register: `cos 0.0` is 1.
-/// POSIX-only for the same linker-naming reason as the scalar test.
 #[cfg(unix)]
 #[test]
 fn native_build_calls_a_decimal_c_function() {
@@ -160,9 +151,7 @@ unsafe because calling libm for cosine
     assert!(printed.trim().starts_with('1'), "cos 0.0 natively:\n{printed}");
 }
 
-/// C strings cross the native ABI too: a text argument becomes a temporary NUL-terminated copy, and a returned `char *` is copied back into Lagom text.
-/// SQLite's source id is the real library's string.
-/// POSIX-only for the same linker-naming reason as the scalar test.
+/// C strings cross the native ABI: text in, `char *` copied back; SQLite's source id is real (POSIX-only).
 #[cfg(unix)]
 #[test]
 fn native_build_runs_c_string_calls() {
@@ -198,9 +187,7 @@ unsafe because reading the SQLite source id
     );
 }
 
-/// The gate's project: `validation/ffi_sqlite.lagom` runs against the real libsqlite3, exercising C strings in both directions (a returned source id and two statement texts) plus SQLite's own completeness verdict.
-/// Not every machine installs the library; the test reports the skip by name.
-/// POSIX-only: `run` links natively, and a declared `libsqlite3` reaches Windows' linker as `-lsqlite3`, which it does not understand.
+/// `validation/ffi_sqlite.lagom` against libsqlite3: C strings both ways plus SQLite's completeness check (POSIX-only).
 #[cfg(unix)]
 #[test]
 fn sqlite_string_calls_validate_against_libsqlite3() {
@@ -226,9 +213,6 @@ fn sqlite_string_calls_validate_against_libsqlite3() {
     assert_eq!(lines.get(3).map(|l| l.trim()), Some("0"), "incomplete SQL:\n{text}");
 }
 
-/// The gate's real library: SQLite's version number through libsqlite3.
-/// Not every machine installs it; the test reports the skip by name.
-/// POSIX-only, for the same linker-naming reason as the scalar test.
 #[cfg(unix)]
 #[test]
 fn sqlite_reports_its_version_through_libsqlite3() {

@@ -1,8 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! End-to-end CLI contract coverage: command output, exit codes, file effects, and
-//! cross-command flows that the existing per-feature suites do not pin directly.
+//! End-to-end CLI contract coverage: output, exit codes, file effects, and cross-command flows.
 
 use std::fs;
 use std::io::Write;
@@ -474,7 +473,6 @@ fn new_creates_a_working_project_and_refuses_overwrites() {
     assert!(source.contains("function greet"), "{source}");
     assert!(source.contains("ask \"Who is it? \""), "{source}");
 
-    // The generated project checks cleanly and runs from its own directory.
     let check = assert_ok(&project, &["check"]);
     assert!(check.contains("checks out"), "{check}");
     let (code, stdout, stderr) = lagom_in(&project, &["run", "--trace"], "Ada\n");

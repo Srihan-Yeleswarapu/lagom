@@ -1,10 +1,8 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The M4 database feasibility spike: `validation/database.lagom` loads a tab-separated store, applies a script, and writes the store back.
-//! The test runs it through both backends and checks the persisted bytes.
-//!
-//! This also pins map iteration: before the `MapEntryAt` instruction, `for each` over a map read the loop counter as a key and produced `nothing`, so the list command crashed on its pair destructure.
+//! M4 database spike: `validation/database.lagom` round-trips a tab-separated store on both backends.
+//! Regression: `for each` over a map read the loop counter as a key before `MapEntryAt`.
 
 use std::fs;
 use std::path::PathBuf;
@@ -138,7 +136,6 @@ fn database_rejects_an_empty_key() {
             "loaded 2 rows\nempty keys are not allowed\nrolled back",
             "trace={trace}"
         );
-        // A broken run never writes, so the fixture's trailing newline stays.
         assert_eq!(saved, "ana\t11\nbo\t12\n", "trace={trace}");
     }
 }
@@ -250,7 +247,6 @@ fn database_transactions_roll_back_and_commit() {
 fn database_interpreter_matches_native() {
     let (code, text, saved) = run(true);
     assert_eq!(code, 0, "{text}");
-    // `--trace` appends the LOM timeline after the program's own output.
     let visible = text.split("---- trace ----").next().unwrap().trim_end();
     assert_eq!(visible, OUTPUT.trim_end());
     assert_eq!(saved, "ana\t99\ncy\t30\nana maria\tlikes tea");

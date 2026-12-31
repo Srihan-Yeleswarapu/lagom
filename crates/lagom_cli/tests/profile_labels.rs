@@ -1,15 +1,13 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom profile` must render user-facing labels that map to the user's code: a student's functions print as themselves, a compiler-synthesized lambda names its owner: the internal name is kept after it for cross-reference against `--trace`.
-//! (Before this, the whole row was `%lambda mains128 1 (100.0%)`.)
+//! `lagom profile` labels map to user code: user functions print as themselves, synthetic lambdas name their owner.
 
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Unique temp file per invocation: the tests run in parallel.
 static SEQ: AtomicUsize = AtomicUsize::new(0);
 
 fn profile(src: &str) -> String {
@@ -29,7 +27,6 @@ fn profile(src: &str) -> String {
     text
 }
 
-/// A task body lowers to a synthetic lambda; the profile row must name the construct and its owner, not bare compiler internals.
 #[test]
 fn synthetic_lambda_row_names_the_owner_and_keeps_the_internal_name() {
     let src = "\
@@ -50,11 +47,9 @@ say count of b
         .find(|l| l.contains("100.0%"))
         .unwrap_or_else(|| panic!("no profile row in:\n{text}"));
     assert!(row.contains("a lambda in `main`"), "row must name the owner: {row}");
-    // The internal name stays for cross-reference with `--trace`.
     assert!(row.contains("[%lambda mains"), "row must keep the internal name: {row}");
 }
 
-/// Completed task bodies get their own per-task wall-clock view, with the same friendly owner label and the internal name kept for `--trace`.
 #[test]
 fn task_runs_report_the_per_task_view() {
     let src = "\
@@ -69,7 +64,6 @@ wait for all tasks
     assert!(text.contains("from task"), "{text}");
 }
 
-/// A task failure consumed by `keep going` is still visible in the per-task view; the region completes normally.
 #[test]
 fn task_runs_mark_a_kept_going_failure() {
     let src = "\
@@ -88,7 +82,6 @@ say \"done\"
     );
 }
 
-/// Call counts are exact even after the bounded 256-event LOM ring has evicted the oldest function-entry events: the profiled interpreter keeps its own counters.
 #[test]
 fn call_counts_are_exact_past_the_event_ring_capacity() {
     let src = "\
@@ -114,7 +107,6 @@ say total
     assert!(row.contains("300"), "{row}");
 }
 
-/// The profiler also reports inclusive wall-clock time beside the exact call counts, with the same friendly labels.
 #[test]
 fn function_time_reports_inclusive_time() {
     let src = "\
@@ -138,7 +130,6 @@ say double 21
     assert!(row.contains("runs"), "{row}");
 }
 
-/// A student's own function is never relabeled.
 #[test]
 fn student_function_prints_as_itself() {
     let src = "\

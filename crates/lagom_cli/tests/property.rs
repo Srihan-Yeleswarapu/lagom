@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! Property-based testing (26.3): `try many random … check that …` runs on `lagom test`, samples every binding per trial, and reports the sampled counterexample on failure.
+//! Property tests (26.3): `try many random ... check that ...` runs under `lagom test`.
 
 use std::fs;
 use std::path::PathBuf;
@@ -35,7 +35,6 @@ fn write(src: &str) -> PathBuf {
     path
 }
 
-/// A property that holds over every sampled pair passes.
 #[test]
 fn a_holding_property_passes() {
     let src = r#"test "addition is commutative"
@@ -50,7 +49,6 @@ fn a_holding_property_passes() {
     assert!(text.contains("1 passed, 0 failed"), "{text}");
 }
 
-/// A failing property names the sampled inputs that broke it.
 #[test]
 fn a_failing_property_reports_the_counterexample() {
     let src = r#"test "small numbers only"
@@ -66,7 +64,6 @@ fn a_failing_property_reports_the_counterexample() {
     assert!(text.contains("1 failed"), "{text}");
 }
 
-/// The trial count can be chosen; `many` means the default.
 #[test]
 fn a_chosen_trial_count_runs() {
     let src = r#"test "three trials"
@@ -80,7 +77,6 @@ fn a_chosen_trial_count_runs() {
     assert!(text.contains("PASS  three trials"), "{text}");
 }
 
-/// Properties are test-only: the released program never carries the sampler.
 #[test]
 fn a_property_outside_a_test_is_refused() {
     let src = r#"function f
@@ -94,7 +90,6 @@ fn a_property_outside_a_test_is_refused() {
     assert!(text.contains("\"E0414\""), "{text}");
 }
 
-/// Zero trials would prove nothing.
 #[test]
 fn a_zero_trial_property_is_refused() {
     let src = r#"test "nothing"
@@ -108,7 +103,6 @@ fn a_zero_trial_property_is_refused() {
     assert!(text.contains("\"E0412\""), "{text}");
 }
 
-/// The formatter keeps the property header and body intact.
 #[test]
 fn fmt_preserves_a_property() {
     let src = r#"test "addition is commutative"

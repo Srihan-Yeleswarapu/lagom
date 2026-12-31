@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom audit` (20.1/28.4): advisory matching over project dependencies and the pin check for git sources.
+//! `lagom audit` (20.1/28.4): advisory matching and git pin checks.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -44,7 +44,6 @@ fn project(name: &str) -> PathBuf {
 const MANIFEST: &str = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\ncards = \"0.1.0\"\n";
 const LOCK: &str = "cards = \"0.1.0\"\n";
 
-/// A matching advisory is a finding and a failed audit.
 #[test]
 fn a_matching_advisory_fails_the_audit() {
     let dir = project("advisory");
@@ -63,7 +62,6 @@ fn a_matching_advisory_fails_the_audit() {
     assert!(text.contains("1 finding"), "{text}");
 }
 
-/// A range that does not include the pinned version is clean.
 #[test]
 fn a_non_matching_advisory_passes() {
     let dir = project("safe");
@@ -80,7 +78,6 @@ fn a_non_matching_advisory_passes() {
     assert!(text.contains("no advisories"), "{text}");
 }
 
-/// A git dependency without a lock pin is a finding even without a feed.
 #[test]
 fn an_unpinned_git_dependency_fails() {
     let dir = project("unpinned");
@@ -96,7 +93,6 @@ fn an_unpinned_git_dependency_fails() {
     assert!(text.contains("checking pins only"), "{text}");
 }
 
-/// A pinned git dependency passes the pin check, and `*` advisories match it.
 #[test]
 fn a_pinned_git_dependency_passes_and_wildcard_matches() {
     let dir = project("pinned");
@@ -122,7 +118,6 @@ fn a_pinned_git_dependency_passes_and_wildcard_matches() {
     assert!(!text.contains("not pinned"), "{text}");
 }
 
-/// Path dependencies take their version from the dependency's own manifest.
 #[test]
 fn a_path_dependency_uses_its_package_version() {
     let dir = project("path");
@@ -149,7 +144,6 @@ fn a_path_dependency_uses_its_package_version() {
     assert!(text.contains("helpers 0.3.0"), "{text}");
 }
 
-/// 28.3: a dependency that uses `unsafe` must declare it.
 #[test]
 fn undeclared_unsafe_in_a_dependency_fails() {
     let dir = project("unsafe");
@@ -173,7 +167,6 @@ fn undeclared_unsafe_in_a_dependency_fails() {
     assert!(text.contains("contains unsafe = true"), "{text}");
 }
 
-/// A registry pack is a real dependency too: its sources are scanned for undeclared `unsafe`, not skipped because it is not a path dependency.
 #[test]
 fn undeclared_unsafe_in_a_registry_pack_fails() {
     let dir = project("registryunsafe");
@@ -198,7 +191,6 @@ fn undeclared_unsafe_in_a_registry_pack_fails() {
     assert!(text.contains("uses `unsafe`"), "{text}");
 }
 
-/// A declared dependency passes the visibility check.
 #[test]
 fn declared_unsafe_passes() {
     let dir = project("declared");
@@ -221,7 +213,6 @@ fn declared_unsafe_passes() {
     assert!(text.contains("no advisories"), "{text}");
 }
 
-/// `lagom add` warns when the dependency uses unsafe without declaring it.
 #[test]
 fn add_warns_about_undeclared_unsafe() {
     let dir = project("addunsafe");
@@ -247,7 +238,6 @@ fn add_warns_about_undeclared_unsafe() {
     assert!(text.contains("lagom audit"), "{text}");
 }
 
-/// Outside a project there is nothing to audit, and the error says so.
 #[test]
 fn audit_needs_a_manifest() {
     let dir = project("empty");

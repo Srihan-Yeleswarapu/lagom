@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! `lagom debug --dap` end to end, over real stdio: the initialize → launch → setBreakpoints → configurationDone conversation, stopped events, stack/scopes/variables, instruction stepping, streamed output, and a compile failure arriving as a DAP `output` event plus a non-zero exit.
+//! `lagom debug --dap` end to end over stdio: launch, breakpoints, stepping, variables, output, and compile errors.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read as _, Write as _};
@@ -86,7 +86,6 @@ impl Session {
         serde_json::from_slice(&body).expect("the adapter speaks JSON")
     }
 
-    /// The response to `seq`, skipping any events that arrive first.
     fn response(&mut self, seq: i64) -> Value {
         loop {
             let message = self.read_message();
@@ -98,7 +97,6 @@ impl Session {
         }
     }
 
-    /// The next event named `event`, skipping anything else.
     fn event(&mut self, event: &str) -> Value {
         loop {
             let message = self.read_message();

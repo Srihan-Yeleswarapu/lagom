@@ -1,8 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! Cross-target codegen matrix (M3): `lagom build --target <triple> --emit-object` emits an object for the requested architecture and object format.
-//! Linking a runnable executable still requires a runtime built for that target, which this test does not cover.
+//! Cross-target codegen matrix: `lagom build --target <triple> --emit-object` covers ELF, Mach-O, and COFF.
 
 use std::fs;
 use std::path::PathBuf;
@@ -50,12 +49,13 @@ fn build_object(target: &str, out: &PathBuf) -> (i32, String) {
     (code, text)
 }
 
-/// ELF targets: the magic and the machine field match the requested ISA.
 #[test]
 fn linux_objects_have_the_requested_elf_machine() {
     for (target, machine) in [
         ("x86_64-unknown-linux-gnu", 62u16),
         ("aarch64-unknown-linux-gnu", 183u16),
+        // RISC-V 64 (M4): EM_RISCV = 243
+        ("riscv64gc-unknown-linux-gnu", 243u16),
     ] {
         let out = temp("o");
         let (code, text) = build_object(target, &out);
@@ -69,7 +69,6 @@ fn linux_objects_have_the_requested_elf_machine() {
     }
 }
 
-/// Mach-O targets: the magic and cputype match the requested ISA.
 #[test]
 fn darwin_objects_have_the_requested_macho_cputype() {
     for (target, cputype) in [
@@ -91,7 +90,6 @@ fn darwin_objects_have_the_requested_macho_cputype() {
     }
 }
 
-/// Windows COFF objects carry the requested machine field.
 #[test]
 fn windows_objects_use_coff() {
     let out = temp("obj");
@@ -104,7 +102,6 @@ fn windows_objects_use_coff() {
     assert_eq!(machine, 0x8664, "wrong COFF machine");
 }
 
-/// AArch64 Windows is an upstream Cranelift gap: a clean error, not a panic.
 #[test]
 fn aarch64_windows_is_refused_cleanly() {
     let out = temp("obj");
@@ -115,8 +112,7 @@ fn aarch64_windows_is_refused_cleanly() {
     assert!(!text.contains("panicked"), "{text}");
 }
 
-/// A target's standard library decides whether a cross executable can be linked; skip when it is not installed.
-/// `rustc --print target-libdir` succeeds and prints a path even for a target whose std was never installed, so the directory's `libstd` rlib is the real check.
+// `rustc --print target-libdir` lies; check for the target's libstd rlib instead
 fn target_std_installed(triple: &str) -> bool {
     let Ok(out) = Command::new("rustc")
         .args(["--print", "target-libdir", "--target", triple])
@@ -138,11 +134,10 @@ fn target_std_installed(triple: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// A cross macOS executable links through the target's runtime and carries the requested architecture in its Mach-O header.
-/// It is not executed: this machine has no Rosetta.
+/// Cross macOS executable links and carries the requested arch; not run here.
 #[test]
 fn darwin_cross_executable_links() {
-    // Linking a Mach-O needs Apple's linker, which only a macOS host has; having the target's std installed (for `cargo check`) is not enough.
+    // Mach-O linking needs Apple's linker on a macOS host
     if !cfg!(target_os = "macos") {
         eprintln!("skipping: cross-linking Darwin needs a macOS host");
         return;
@@ -173,10 +168,7 @@ fn darwin_cross_executable_links() {
     assert_eq!(filetype, 2, "not an executable");
 }
 
-/// Whether this host can execute an x86_64 macOS binary without asking macOS to install anything.
-/// On Apple Silicon that means Rosetta's package receipt exists; asking `pkgutil` is inert, whereas probing with `arch -x86_64` makes macOS show the Rosetta installation prompt.
-/// The `oah` directory is not a reliable signal: it can exist with only the Linux translation files.
-/// An Intel Mac runs x86_64 natively.
+/// Whether this host can run x86_64 macOS binaries; check Rosetta's receipt, not `oah`.
 fn can_run_x86_64_macos() -> bool {
     if !cfg!(target_os = "macos") {
         return false;
@@ -194,8 +186,7 @@ fn can_run_x86_64_macos() -> bool {
     false
 }
 
-/// The full cross-compilation proof: build for x86_64 and execute it.
-/// Skips on machines without the target std or a way to run an Intel binary (this arm64 Mac has no Rosetta installed).
+/// Build for x86_64 and run it (skips without target std or Rosetta).
 #[test]
 fn darwin_cross_executable_runs_on_a_foreign_runner() {
     if !target_std_installed("x86_64-apple-darwin") || !can_run_x86_64_macos() {
@@ -224,7 +215,6 @@ fn darwin_cross_executable_runs_on_a_foreign_runner() {
     );
 }
 
-/// `lagom run` cannot execute a binary it cannot link.
 #[test]
 fn run_refuses_a_cross_target() {
     let src = temp("lagom");
