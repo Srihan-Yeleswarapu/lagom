@@ -1,11 +1,4 @@
-# Iterator: an M2 validation project (00 §33.2, 11.3).
-#
-# A walk over a class that `does iterable`: its `give next` method is the
-# protocol the checker proves and both backends poll through the 12.3
-# vtable. The program prints the walked values and sums them, then walks a
-# plain list through the same `repeat for each` shape, with a `next round`
-# inside (the continue statement works in every loop form).
-# Deterministic: no stdin, no seed, no files, nothing asked.
+# Iterator: a class that does iterable, then the same walk over a plain list (M2).
 
 class count down does iterable
   has left of type number
@@ -16,16 +9,12 @@ class count down does iterable
     set left of myself to (left of myself) - 1
     gives back (left of myself) + 1
 
-# The walk: one poll per turn, total gathered.
-
 make walk equal to a new count down with left 3
 make changing gathered equal to 0
 repeat for each turn in walk
   say turn
   increase gathered by turn
 say gathered
-
-# The same shape over a list, with a `next round` inside.
 
 make parts equal to a list of 1, 2, 3, 4
 make changing seen equal to 0

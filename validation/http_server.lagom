@@ -1,12 +1,4 @@
-# HTTP server: an M2 validation project (docs/10-roadmap.md, M2 gate: "a
-# small HTTP client+server project passes validation").
-#
-# Serves two connections on the fixed port 8093: a real HTTP/1.1 response,
-# one request each, then closes. The paired client is http_client.lagom.
-# Networking fails as errors (13.1/S-10), so every operation uses `attempt`.
-# These two files are skipped by the differential corpus sweep (they need a
-# coordinated peer process); crates/lagom_driver/tests/net_validation.rs
-# runs them on both backends and across backends.
+# HTTP server: serves two connections on port 8093, one HTTP/1.1 response each.
 
 attempt open listener at 8093 if it fails then
     say problem

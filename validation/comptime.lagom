@@ -1,5 +1,4 @@
-## Value-level comptime (16.2): the region's function computes a constant
-## while the program is being built; the runtime reads the embedded value.
+## Value-level comptime (16.2): the function computes a constant at build time.
 
 at compile time
     function triple

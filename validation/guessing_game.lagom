@@ -1,8 +1,4 @@
-# Guessing game: an M0 validation program.
-#
-# The computer picks a secret number; you guess until you find it. Too low or
-# too high tells you which way to move. `random from 1 to 100` seeds the game;
-# `number from` parses the guess and `attempt` keeps a typo from crashing it.
+# Guessing game: pick a secret number, guess until you find it.
 
 function read guess
     takes number called turn

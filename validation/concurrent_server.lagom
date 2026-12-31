@@ -1,14 +1,4 @@
-# Concurrent server: an M3 validation project (docs/10-roadmap.md, M3 gate:
-# "a concurrent web server passes validation").
-#
-# Two simultaneous clients are accepted one task per connection, and every
-# completed exchange is counted through a shared field: the tally is touched
-# only by its own methods, which is where the guard is held for the whole
-# method body (14.4). Networking fails as errors (13.1/S-10), so every
-# operation uses `attempt`.
-#
-# This file is skipped by the differential corpus sweep (it needs coordinated
-# peer clients); crates/lagom_driver/tests/concurrent_server.rs runs it.
+# Concurrent server: two clients, one task per connection, exchanges counted in a shared field (M3).
 
 class tally
     has shared count of type number guarded by a lock
@@ -22,8 +12,7 @@ attempt open listener at 8096 if it fails then
     say problem
 otherwise
     make listener equal to result
-    # The harness waits for this line before starting both clients, so the
-    # two connections are simultaneous rather than a readiness race.
+    # Harness waits for this line so both clients connect at once.
     say "listening"
     make requests equal to a new tally with count 0
     repeat 2 times

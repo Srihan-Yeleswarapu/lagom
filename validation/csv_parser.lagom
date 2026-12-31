@@ -1,24 +1,10 @@
-# CSV parser: an M1 validation project (00 §33.1).
-#
-# A genuine M1 program over the frozen M1 surface only. It parses real CSV
-# rows with a quote-parity state machine: splitting a row on commas gives
-# pieces, and splitting a piece on `"` gives one fragment more than the
-# quotes it holds, so an even fragment count means the piece straddles a
-# quote boundary. Inside quotes a comma belongs to the field; outside, it
-# ends a field. Fields are re-marked with tab separators (a character CSV
-# data never contains) so the render pass can split them apart again, which
-# keeps empty fields intact. Rows are then validated against the header's
-# width, so ragged rows are reported as refusals and never rendered silently.
-# The same program must produce the same output through the interpreter and
-# the native backend.
+# CSV parser: a quote-parity state machine over the M1 surface.
 
 use files
 
 kind field outcome
   is a good with cells of type a list of text and tally of type number
   is a bad with reason of type text
-
-# Split one CSV row into its fields.
 
 function csv fields
   takes text called row
@@ -65,8 +51,6 @@ function csv fields
   make picked equal to split out and "\t"
   gives back a good with cells picked and tally (n)
 
-# Validate one row against the header's width.
-
 function validate row
   takes text called raw
   takes number called want
@@ -82,13 +66,10 @@ function validate row
     when a bad with reason r
       gives back a bad with reason r
 
-# Render one row.
-
 function render cells
   takes a list of text called cells
   returns a text
-  # `join` concatenates (the frozen text module's one join), so the table
-  # renderer walks the cells and interposes the separator itself.
+  # join concatenates, so the renderer inserts the separator itself.
   make changing n equal to 0
   make changing line equal to ""
   repeat while n is less than size of cells
@@ -100,8 +81,6 @@ function render cells
     set line to line2
     increase n by 1
   gives back line
-
-# The main pipeline: read, parse, validate, render.
 
 attempt open file "csv_input.csv" if it fails then
   say "cannot read the input: {problem}"

@@ -1,8 +1,4 @@
-# Text adventure: an M0 validation program (00 §33.1).
-#
-# Three rooms; you walk until you reach the treasure. Rooms are structures in
-# a map keyed by name; the lamp-oil meter bounds the game. `use math for
-# floor` brings in the module form the student layer owns.
+# Text adventure: three rooms, walk to the treasure before the lamp oil runs out.
 
 use math for floor
 

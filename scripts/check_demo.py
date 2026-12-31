@@ -17,12 +17,12 @@ Cargo's own fingerprinting makes the no-op rebuild cheap. A failed build is
 fatal (exit 2) and never passes silently.
 
 Milestones: a section's label (after the em-dash, last `/` token) says which
-milestone the syntax belongs to; sections labeled M0/M1+/M2+ (or unlabeled,
+milestone the syntax belongs to; sections labeled M0/M1+/M2+/M3+/M4+ (or unlabeled,
 which means M0) are implemented and must execute. There are no silent
 skips. Sections whose title carries `` (planned)`` document syntax the
 compiler does not implement yet (the marker is part of the catalog, see the
 status legend in demo.md); they are skipped loudly, counted, and listed.
-Sections labeled for future milestones (M3+ and later) are skipped the same
+Sections labeled for future milestones (M5+ and later) are skipped the same
 way. When a transcript mismatches real behavior, that is a finding: fix the
 transcript, or the code if the transcript matches the architecture and the
 code drifted.
@@ -34,9 +34,8 @@ MD = os.path.join(ROOT, "demo.md")
 L = os.path.join(ROOT, "target", "release",
                  "lagom.exe" if os.name == "nt" else "lagom")
 
-# Milestones whose language the compiler implements (doc 10's roadmap: M0, M1 done; M2 done).
-# A section labeled for a later milestone is future syntax: skipped, but loudly (counted and listed, never silent).
-IMPLEMENTED_LABELS = {"M0", "M1+", "M2+"}
+# Milestones the compiler implements; later milestones are skipped loudly (counted and listed).
+IMPLEMENTED_LABELS = {"M0", "M1+", "M2+", "M3+", "M4+"}
 
 def ensure_fresh_binary():
     """Rebuild the release binary; a stale binary must never certify docs."""
@@ -62,15 +61,14 @@ def section_label(title):
     return miles[-1] if miles else None
 
 def is_implemented(title):
-    # `(planned)` is the catalog's own marker (status legend in demo.md) for documented syntax the compiler does not implement yet.
+    # `(planned)` marks syntax not implemented yet (legend in demo.md).
     if "(planned)" in title:
         return False
     lab = section_label(title)
     return lab is None or lab in IMPLEMENTED_LABELS
 
 text = open(MD, encoding="utf8").read()
-# Split only on real section headings: `## <number>.`.
-# Bare `##` Lagom doc-comments inside code fences also start at column 0.
+# Split on real headings only (`## <number>.`), not `##` doc comments inside fences.
 sections = re.split(r"\n(?=## \d+\.)", text)[1:]
 
 def extract(section):
@@ -96,7 +94,7 @@ def extract(section):
                     cmd = "test"
                 m_in = re.search(r"<\s*(\S+\.txt)", invocation)
                 if m_in:
-                    # stdin file: content given in a ``` block named after it
+                    # stdin comes from a ``` block named after the file
                     fname = m_in.group(1)
                     m_file = re.search(r"```" + re.escape(fname) + r"\n(.*?)```", c, re.S)
                     stdin = (m_file.group(1) if m_file else "").encode("utf8")
@@ -107,9 +105,7 @@ def extract(section):
     return pairs
 
 ensure_fresh_binary()
-# Warm-up, untimed on purpose: the first execution of a freshly linked binary pays OS-level costs (Defender/SmartScan on Windows, page-in) that can run tens of seconds.
-# One CI run of this gate timed out on its very first demo command because of it.
-# Every timed command below then sees a warm process, so the per-command timeout measures the program, not the OS.
+# Untimed warm-up: first run pays OS costs (Defender, page-in) and once timed out CI on its first demo command.
 subprocess.run([L, "version"], capture_output=True, timeout=600)
 
 ok = fail = err = 0
@@ -149,8 +145,7 @@ for sec in sections:
     for i, (src, expected, cmd, stdin) in enumerate(pairs, 1):
         path = os.path.join(tmp, f"s{i}.lagom")
         open(path, "w", encoding="utf8").write(src)
-        # File redirection, not pipes: on Windows a timed-out subprocess's grandchildren (rustc, the built program) survive the kill and hold the pipes open forever, wedging communicate() past the timeout.
-        # Files close with the writer's handle table and never wedge.
+        # Redirect to files, not pipes: on Windows a timed-out child's grandchildren keep pipes open forever.
         in_path = os.path.join(tmp, "stdin.txt")
         open(in_path, "wb").write(stdin)
         out_path = os.path.join(tmp, "out.txt")
@@ -162,7 +157,7 @@ for sec in sections:
                 raw = f.read()
             r = subprocess.CompletedProcess([L, cmd], rc, raw, b"")
         except subprocess.TimeoutExpired:
-            # The direct child died late; collect whatever was produced so a slow environment shows as an error, not a wedge.
+            # Collect partial output on timeout so it reports an error, not a wedge.
             with open(out_path, "rb") as f:
                 raw = f.read()
             r = subprocess.CompletedProcess([L, cmd], 124, raw, b"")

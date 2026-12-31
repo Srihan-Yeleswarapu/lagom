@@ -1,5 +1,4 @@
-# Property testing (26.3): sample inputs, assert once per trial, and name the
-# counterexample when a trial fails. `lagom test` runs this block.
+# Property testing (26.3): sample inputs and assert once per trial.
 
 test "addition is commutative"
     try many random n from 1 to 100, m from 1 to 100

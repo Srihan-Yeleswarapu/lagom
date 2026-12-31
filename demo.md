@@ -6928,50 +6928,55 @@ $ lagom run box5.lagom
 ### Command 1
 
 ```lagom
-function consume buffer
-    takes an owned buffer called input
-    returns an owned buffer
-    gives back input
+function consume input
+    takes an owned text called input
+    returns number
+    gives back size of input
 
-make b equal to a buffer with size 10
-make result equal to consume buffer b
-say size of result
+within owning
+    make b equal to "hello"
+    make result equal to consume input b
+    say result
 ```
 
 Terminal transcript:
 
 ```sh
 $ lagom run owned1.lagom
-10
+5
 ```
 
 ### Command 2
 
 ```lagom
-function inspect buffer
-    takes a borrowed buffer called input
+function inspect input
+    takes a borrowed text called input
+    returns number
     gives back size of input
 
-make b equal to a buffer with size 10
-say inspect buffer b
+within owning
+    make b equal to "hello"
+    say inspect input b
 ```
 
 Terminal transcript:
 
 ```sh
 $ lagom run owned2.lagom
-10
+5
 ```
 
 ### Command 3
 
 ```lagom
-function compare text
+function compare values
     takes a borrowed text called left
     takes a borrowed text called right
+    returns boolean
     gives back left is equal to right
 
-say compare text "a" and "a"
+within owning
+    say compare values "a" and "a"
 ```
 
 Terminal transcript:
@@ -6984,14 +6989,15 @@ true
 ### Command 4
 
 ```lagom
-function move file
-    takes an owned file called source
-    returns an owned file
+function move value
+    takes an owned text called source
+    returns text
     gives back source
 
-make f equal to a file with name "x"
-make result equal to move file f
-say name of result
+within owning
+    make value equal to "x"
+    make result equal to move value value
+    say result
 ```
 
 Terminal transcript:
@@ -7006,9 +7012,11 @@ x
 ```lagom
 function print view
     takes a borrowed text called value
-    say value
+    within owning
+        say value
 
-print view "hello"
+within owning
+    print view "hello"
 ```
 
 Terminal transcript:
@@ -7026,7 +7034,7 @@ hello
 
 ```lagom
 within owning
-    make buffer equal to allocate buffer of size 1024
+    make buffer equal to a list of 1, 2, 3
     say size of buffer
 ```
 
@@ -7034,26 +7042,28 @@ Terminal transcript:
 
 ```sh
 $ lagom run owning1.lagom
-1024
+3
 ```
 
 ### Command 2
 
 ```lagom
 function process
-    takes an owned buffer called input
+    takes an owned text called input
+    returns number
     within owning
-        say size of input
+        gives back size of input
 
-make b equal to a buffer with size 10
-process b
+within owning
+    make b equal to "hello"
+    say process b
 ```
 
 Terminal transcript:
 
 ```sh
 $ lagom run owning2.lagom
-10
+5
 ```
 
 ### Command 3
@@ -7076,20 +7086,22 @@ $ lagom run owning3.lagom
 
 ```lagom
 function move values
-    takes an owned list of number called values
+    takes an owned text called values
+    returns text
     within owning
         gives back values
 
-make v equal to a list of 1, 2
-make result equal to move values v
-say first of result
+within owning
+    make v equal to "a"
+    make result equal to move values v
+    say result
 ```
 
 Terminal transcript:
 
 ```sh
 $ lagom run owning4.lagom
-1
+a
 ```
 
 ### Command 5
@@ -7145,11 +7157,13 @@ $ lagom run arena2.lagom
 
 ```lagom
 function parse packet
-    takes borrowed text called input
+    takes a borrowed text called input
+    returns number
     within arena packet arena
-        gives back 1
+        gives back size of input
 
-say parse packet "x"
+within owning
+    say parse packet "x"
 ```
 
 Terminal transcript:
@@ -7180,8 +7194,8 @@ $ lagom run arena4.lagom
 ```lagom
 within arena frame
     repeat 10 times using i
-        make point equal to i
-    say point
+        if i is equal to 9
+            say i
 ```
 
 Terminal transcript:
@@ -7840,6 +7854,8 @@ atomic
 
 ```lagom
 unsafe because reading a shared statistic
+    make count equal to an atomic number
+    store 7 at count with release ordering
     make current equal to load count with relaxed ordering
     say "read"
 ```
@@ -7855,7 +7871,9 @@ read
 
 ```lagom
 unsafe because publishing a state transition
-    compare and exchange state from waiting to running with acquire release ordering
+    make state equal to an atomic number
+    store 1 at state with relaxed ordering
+    compare and exchange state from 1 to 2 with acquire release ordering
     say "exchanged"
 ```
 
@@ -7870,6 +7888,7 @@ exchanged
 
 ```lagom
 unsafe because incrementing a reference counter
+    make references equal to an atomic number
     increase atomic references by 1 with relaxed ordering
     say "inc"
 ```
@@ -7884,7 +7903,8 @@ inc
 ### Command 5
 
 ```lagom
-unsafe because coordinating worker shutdown
+unsafe because coordinating worker state
+    make shutdown equal to an atomic boolean
     store true at shutdown with release ordering
     say "stored"
 ```
@@ -7952,7 +7972,8 @@ $ lagom run comptime3.lagom
 
 ```lagom
 at compile time
-    check that size of a list of 1 is greater than 0
+    make xs equal to a list of 1
+    check that size of xs is greater than 0
 say "ok"
 ```
 
@@ -7990,7 +8011,8 @@ from the C library "libc"
         takes a C string called value
         returns a C number
 
-say strlen "hello"
+unsafe because calling libc for the length
+    say strlen "hello"
 ```
 
 Terminal transcript:
@@ -8008,7 +8030,8 @@ from the C library "libm"
         takes a C decimal called value
         returns a C decimal
 
-say cos 0.0
+unsafe because calling libm for cosine
+    say cos 0.0
 ```
 
 Terminal transcript:
@@ -8022,18 +8045,20 @@ $ lagom run cffi2.lagom
 
 ```lagom
 from the C library "libc"
-    function malloc
-        takes a C number called size
-        returns a C pointer
+    function absolute
+        is called "labs"
+        takes a C number called n
+        returns a C number
 
-say "allocated"
+unsafe because calling libc for an absolute value
+    say absolute 0 - 7
 ```
 
 Terminal transcript:
 
 ```sh
 $ lagom run cffi3.lagom
-allocated
+7
 ```
 
 ### Command 4
@@ -8056,18 +8081,21 @@ sqlite3 version
 ### Command 5
 
 ```lagom
-from the C library "libsystem"
-    function system version
-        returns a C string
+from the C library "libc"
+    function absolute
+        is called "labs"
+        takes a C number called n
+        returns a C number
 
-say system version
+unsafe because calling libc for an absolute value
+    say absolute 0 - 9
 ```
 
 Terminal transcript:
 
 ```sh
 $ lagom run cffi5.lagom
-1.0
+9
 ```
 
 ---
@@ -8083,7 +8111,7 @@ export function lagom add
     returns a C number
     gives back left plus right
 
-say add 2 and 3
+say lagom add 2 and 3
 ```
 
 Terminal transcript:
@@ -8101,7 +8129,7 @@ export function lagom greet
     returns a C string
     gives back name
 
-say greet "Ada"
+say lagom greet "Ada"
 ```
 
 Terminal transcript:
@@ -8118,7 +8146,7 @@ export function lagom version
     returns a C string
     gives back "1.0"
 
-say version
+say lagom version
 ```
 
 Terminal transcript:
@@ -8137,7 +8165,7 @@ export function lagom multiply
     returns a C decimal
     gives back left times right
 
-say multiply 2.0 and 3.0
+say lagom multiply 2.0 and 3.0
 ```
 
 Terminal transcript:
@@ -8151,10 +8179,11 @@ $ lagom run export4.lagom
 
 ```lagom
 export structure packet
-    has size of type a C number
+    has count of type a C number
 
-make p equal to a packet with size 5
-say size of p
+unsafe because building an exported packet
+    make p equal to a packet with count 5
+    say count of p
 ```
 
 Terminal transcript:
@@ -8217,8 +8246,9 @@ allocated
 ### Command 4
 
 ```lagom
-unsafe because converting a C pointer to a Lagom pointer
-    make value equal to reinterpret pointer as a raw pointer to number
+unsafe because converting a raw number buffer to bytes
+    make buffer equal to a raw pointer to number with size 8
+    make value equal to reinterpret buffer as a raw pointer to byte
     say "reinterpreted"
 ```
 
@@ -8232,7 +8262,8 @@ reinterpreted
 ### Command 5
 
 ```lagom
-unsafe because writing a memory-mapped value
+unsafe because writing a raw memory value
+    make address equal to allocate 8 bytes
     store 65 at address
     say "stored"
 ```
@@ -8267,6 +8298,7 @@ allocated
 
 ```lagom
 unsafe because releasing a manually allocated buffer
+    make buffer equal to allocate 128 bytes
     deallocate buffer
     say "deallocated"
 ```
@@ -8282,6 +8314,7 @@ deallocated
 
 ```lagom
 unsafe because storing a byte
+    make pointer equal to allocate 1 bytes
     store 65 at pointer
     say "stored"
 ```
@@ -8297,6 +8330,8 @@ stored
 
 ```lagom
 unsafe because loading a byte
+    make pointer equal to a raw pointer to byte with size 1
+    store 65 at pointer
     make value equal to load byte from pointer
     say "loaded"
 ```
@@ -8311,9 +8346,10 @@ loaded
 ### Command 5
 
 ```lagom
-unsafe because freeing an arena
-    free all at arena
-    say "freed"
+within arena scratch
+    unsafe because freeing an arena region
+        free all at scratch
+        say "freed"
 ```
 
 Terminal transcript:
@@ -8334,8 +8370,9 @@ C structure packet header
     has magic of type unsigned 16 bit number
     has length of type unsigned 16 bit number
 
-make h equal to a packet header with magic 1 and length 2
-say magic of h
+unsafe because testing C structure layout
+    make h equal to a packet header with magic 1 and length 2
+    say magic of h
 ```
 
 Terminal transcript:
@@ -8352,8 +8389,9 @@ C structure point
     has x of type signed 32 bit number
     has y of type signed 32 bit number
 
-make p equal to a point with x 3 and y 4
-say x of p
+unsafe because testing C structure layout
+    make p equal to a point with x 3 and y 4
+    say x of p
 ```
 
 Terminal transcript:
@@ -8371,8 +8409,9 @@ C structure color
     has green of type unsigned 8 bit number
     has blue of type unsigned 8 bit number
 
-make c equal to a color with red 1 and green 2 and blue 3
-say red of c
+unsafe because testing C structure layout
+    make c equal to a color with red 1 and green 2 and blue 3
+    say red of c
 ```
 
 Terminal transcript:
@@ -8389,15 +8428,16 @@ C structure measurement
     has value of type a 32 bit decimal
     is packed to 1 byte
 
-make m equal to a measurement with value 1.0
-say value of m
+unsafe because testing C structure layout
+    make m equal to a measurement with value 1.0
+    say value of m
 ```
 
 Terminal transcript:
 
 ```sh
 $ lagom run cs4.lagom
-1.0
+1
 ```
 
 ### Command 5
@@ -8407,8 +8447,9 @@ C structure aligned record
     has value of type unsigned 64 bit number
     is aligned to 8 bytes
 
-make r equal to an aligned record with value 1
-say value of r
+unsafe because testing C structure layout
+    make r equal to an aligned record with value 1
+    say value of r
 ```
 
 Terminal transcript:
@@ -8426,12 +8467,13 @@ $ lagom run cs5.lagom
 
 ```lagom
 C structure header
-    has kind of type unsigned 8 bit number
+    has tag of type unsigned 8 bit number
     has length of type unsigned 32 bit number
     is packed to 1 byte
 
-make h equal to a header with kind 1 and length 2
-say kind of h
+unsafe because testing packed C layout
+    make h equal to a header with tag 1 and length 2
+    say tag of h
 ```
 
 Terminal transcript:
@@ -8449,15 +8491,16 @@ C structure vector
     has y of type a 32 bit decimal
     is aligned to 16 bytes
 
-make v equal to a vector with x 1.0 and y 2.0
-say x of v
+unsafe because testing packed C layout
+    make v equal to a vector with x 1.0 and y 2.0
+    say x of v
 ```
 
 Terminal transcript:
 
 ```sh
 $ lagom run pack2.lagom
-1.0
+1
 ```
 
 ### Command 3
@@ -8467,8 +8510,9 @@ C structure disk record
     has id of type unsigned 64 bit number
     is packed to 1 byte
 
-make d equal to a disk record with id 1
-say id of d
+unsafe because testing packed C layout
+    make d equal to a disk record with id 1
+    say id of d
 ```
 
 Terminal transcript:
@@ -8485,8 +8529,9 @@ C structure cache line
     has value of type unsigned 64 bit number
     is aligned to 64 bytes
 
-make c equal to a cache line with value 1
-say value of c
+unsafe because testing packed C layout
+    make c equal to a cache line with value 1
+    say value of c
 ```
 
 Terminal transcript:
@@ -8500,11 +8545,12 @@ $ lagom run pack4.lagom
 
 ```lagom
 C structure network address
-    has port of type unsigned 16 bit number
+    has count of type unsigned 16 bit number
     is packed to 1 byte
 
-make n equal to a network address with port 80
-say port of n
+unsafe because testing packed C layout
+    make n equal to a network address with count 80
+    say count of n
 ```
 
 Terminal transcript:
@@ -8516,7 +8562,7 @@ $ lagom run pack5.lagom
 
 ---
 
-## 94. SIMD vectors and intrinsics — Expert / M4+
+## 94. SIMD vectors and intrinsics — Expert / M4+ (planned)
 
 ### Command 1
 

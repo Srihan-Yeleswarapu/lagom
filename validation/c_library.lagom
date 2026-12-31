@@ -1,8 +1,4 @@
-## 17.3: a Lagom library C can call.
-##
-## Build it with `lagom build validation/c_library.lagom --library`.
-## The output is a shared library plus a generated header; each exported
-## function's words become its C symbol (`lagom add` -> `lagom_add`).
+## 17.3: a Lagom library C can call. Build with `lagom build validation/c_library.lagom --library`.
 
 export function lagom add
     takes a C number called a
@@ -25,9 +21,7 @@ export function lagom shout
     returns a C string
     gives back uppercase name
 
-## A C host never calls `lagom_main`, so the first exported call must still
-## run the one-time registration body: field lookup on a structure would
-## panic otherwise.
+## C never calls `lagom_main`, so the first exported call runs the one-time init.
 structure point
     has x of type number
     has y of type number
@@ -41,8 +35,7 @@ export function lagom point sum
     make py equal to y of p
     gives back px plus py plus x plus y
 
-## The two halves of the M3 FFI ship compose: a function C calls can itself
-## call out to a declared C library.
+## An exported function can itself call a declared C library.
 from the C library "libc"
     function c absolute
         is called "labs"
@@ -77,8 +70,7 @@ export function lagom add one
     make step equal to taking x giving back x plus 1
     gives back step of n
 
-## An exported function is an ordinary Lagom function too: it can call
-## internal helpers, and Lagom code can call it directly.
+## Exported functions can call internal helpers too.
 export function lagom twice
     takes a C number called n
     returns a C number

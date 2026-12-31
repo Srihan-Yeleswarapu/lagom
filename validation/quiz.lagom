@@ -1,7 +1,4 @@
-# Quiz: an M0 validation program (00 §33.1).
-#
-# Three questions; the score counts correct answers. Questions live in a list
-# and answers in a map; those are the collection shapes the student layer owns (7.6).
+# Quiz: three questions; the score counts correct answers.
 
 structure question
     has prompt of type text

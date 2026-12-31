@@ -1,21 +1,8 @@
-# Database: the M4 "GUI-free database-in-Lagom" feasibility spike.
-#
-# A small persistent key-value store written in the frozen student surface:
-# a map holds the rows, a text file holds them between runs, and a script
-# file supplies commands. It loads `database_store.txt`, applies
-# `database_script.txt`, prints each result, and writes the store back.
-#
-# The store is line-oriented: `key<TAB>value`. Keys and values may contain
-# spaces, tabs, newlines, and backslashes; those characters are escaped on
-# save and decoded on load. Missing keys and malformed rows are reported,
-# never crashed on.
+# Database spike: a key-value store in a map, saved to a tab-separated text file.
 
 use files
 
-# Split a command into tokens, honouring double quotes so keys and values
-# may contain spaces: `set "ana maria" "likes tea"`. Quotes are removed.
-# Backslash escapes are not interpreted; a token cannot contain a tab or a
-# newline, which the store's line format could not represent anyway.
+# Split a command on whitespace, honouring double quotes; no backslash escapes.
 function balanced quotes
   takes text called line
   returns a boolean
@@ -90,8 +77,7 @@ function command parts
     set tokens to tail
   gives back split tokens and "\r"
 
-# Persist arbitrary field text by escaping backslash, tab, and newline. The
-# store stays one row per line and one field per tab.
+# Escape backslash, tab, and newline so each field stays on one line.
 function escaped field
   takes text called raw
   returns a text
@@ -110,7 +96,7 @@ function escaped field
     increase index by 1
   gives back out
 
-# Reverse `escaped field`; an unknown escape keeps the escaped character.
+# Unknown escapes keep the escaped character.
 function unescaped field
   takes text called raw
   returns a text
@@ -136,9 +122,7 @@ function unescaped field
     increase index by 1
   gives back out
 
-# A store or script written on Windows ends lines with CRLF. Drop exactly one
-# trailing carriage return so the line format stays platform-neutral; internal
-# carriage returns are preserved.
+# Drop one trailing CR so Windows CRLF files read the same; internal CRs stay.
 function without carriage return
   takes text called line
   returns a text
@@ -158,8 +142,7 @@ attempt open file "database_store.txt" if it fails then
   say "cannot open the database: {problem}"
 otherwise
   make stored equal to result
-  # The frozen surface has no empty-map literal; a sentinel row gives the
-  # loader something to start from, and every real key is non-empty.
+  # No empty-map literal: start from a sentinel row (real keys are non-empty).
   make changing data equal to a map from "" to ""
   make raw rows equal to split stored and "\n"
   repeat for each row in raw rows
@@ -245,8 +228,7 @@ otherwise
             if size of key is equal to 0
               say "empty keys are not allowed"
             otherwise
-              # Rebuild without the key: the frozen map surface has no remove,
-              # and an O(n) rebuild is fine for this spike.
+              # No remove on maps: rebuild without the key (O(n) is fine here).
               make changing fresh equal to a map from "" to ""
               make changing found equal to false
               repeat for each entry in data
@@ -278,9 +260,7 @@ otherwise
           say "unterminated quote"
           set broken to true
 
-    # The script is all-or-nothing: an unknown command rolls the run back,
-    # leaving the store file exactly as it was. An unclosed transaction is
-    # rolled back before that decision.
+    # All-or-nothing: an unknown command rolls the store back, and so does an open transaction.
     if transacting
       set data to snapshot
       set transacting to false
