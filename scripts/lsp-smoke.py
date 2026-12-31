@@ -12,7 +12,6 @@ import sys
 
 BINARY = sys.argv[1] if len(sys.argv) > 1 else "target/release/lagom"
 
-# The block form of `if` takes no `then` (then is the one-line form), and the body indents under the `if`.
 PROGRAM = '''make top score equal to 10
 
 if top score is greater than 5
@@ -65,7 +64,7 @@ def main():
             "textDocument": {"uri": uri, "languageId": "lagom", "version": 1,
                              "text": PROGRAM},
         })),
-        # Point inside the multi-word name `top score` in the `if` line.
+        # inside `top score` on line 2
         frame(request(3, "textDocument/hover", {
             "textDocument": {"uri": uri},
             "position": {"line": 2, "character": 9},

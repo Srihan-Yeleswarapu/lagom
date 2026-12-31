@@ -21,9 +21,6 @@ function readJson(file) {
 
 const completions = require(path.join(extension, "completions.js"));
 
-// ---------------------------------------------------------------------------
-// Static contracts: manifest, language configuration, grammar, snippets
-// ---------------------------------------------------------------------------
 
 test("the manifest configuration and debugger defaults are complete", () => {
   const manifest = readJson("package.json");
@@ -201,9 +198,6 @@ test("snippets have unique prefixes, valid bodies, and descriptions", () => {
   assert.match(snippets.say.body.join("\n"), /say "/);
 });
 
-// ---------------------------------------------------------------------------
-// Extension host simulation
-// ---------------------------------------------------------------------------
 
 class FakeChild extends EventEmitter {
   constructor() {
@@ -608,7 +602,7 @@ function respondError(child, request, message) {
   );
 }
 
-// Compare the range's fields without depending on the fake class prototype.
+// compare fields directly, not the fake class prototype
 function plainRange(range) {
   return {
     start: { line: range.start.line, character: range.start.character },
@@ -616,9 +610,6 @@ function plainRange(range) {
   };
 }
 
-// ---------------------------------------------------------------------------
-// Dynamic extension tests
-// ---------------------------------------------------------------------------
 
 test("activate wires providers, debug factories, the output channel, and spawns the server", async () => {
   await withExtension({ config: { "check.path": "/custom/lagom" } }, async ({ ext, state, cp }) => {
@@ -690,7 +681,6 @@ test("server framing handles split chunks, invalid JSON, and unknown ids before 
     const initialize = parseFrames(child).find((msg) => msg.method === "initialize");
     assert.ok(initialize, "activate must send an initialize request");
 
-    // Deliver the initialize reply across three chunks: headers, blank line, body.
     const full = frame({ jsonrpc: "2.0", id: initialize.id, result: { capabilities: {} } });
     const headerEnd = full.indexOf("\r\n\r\n") + 4;
     const half = Math.floor((headerEnd + full.length) / 2);
@@ -707,7 +697,6 @@ test("server framing handles split chunks, invalid JSON, and unknown ids before 
     const hoverPromise = state.providers.hover.provider.provideHover(doc, { line: 0, character: 0 });
     const request = lastRequest(child, "textDocument/hover");
 
-    // A malformed frame and a response for another id must not settle the request.
     child.stdout.emit("data", frame("not json"));
     child.stdout.emit("data", frame({ jsonrpc: "2.0", id: 999, result: { contents: { value: "wrong" } } }));
     await flush();
@@ -785,11 +774,9 @@ test("publishDiagnostics maps severities, ranges, codes, and ignores malformed p
     assert.equal(entry.diagnostics[3].severity, vscode.DiagnosticSeverity.Error);
     assert.equal(entry.diagnostics[3].code, undefined);
 
-    // Malformed params are ignored.
     child.stdout.emit("data", frame({ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: null }));
     child.stdout.emit("data", frame({ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: {} }));
     assert.equal(state.diagnosticsSet.length, 1);
-    // A document with no diagnostic list publishes an empty collection.
     child.stdout.emit(
       "data",
       frame({ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: { uri: "file:///b.lagom" } }),
@@ -820,12 +807,10 @@ test("hover uses the server result and falls back to the word preview on error o
     assert.equal(hover.contents.value, "`score`: number");
     assert.deepEqual(plainRange(hover.range), { start: { line: 2, character: 0 }, end: { line: 2, character: 5 } });
 
-    // Null result means no hover.
     const second = state.providers.hover.provider.provideHover(doc, { line: 0, character: 0 });
     respond(child, lastRequest(child, "textDocument/hover"), null);
     assert.equal(await second, null);
 
-    // An error falls back to the word preview.
     const third = state.providers.hover.provider.provideHover(doc, { line: 0, character: 0 });
     respondError(child, lastRequest(child, "textDocument/hover"), "hover failed");
     const fallback = await third;
@@ -835,13 +820,11 @@ test("hover uses the server result and falls back to the word preview on error o
       "`score` — build the compiler for full types (`cargo install --path crates/lagom_cli`).",
     );
 
-    // No word under the cursor means no fallback hover.
     const noWordDoc = makeDoc({ word: null });
     const fourth = state.providers.hover.provider.provideHover(noWordDoc, { line: 0, character: 0 });
     respondError(child, lastRequest(child, "textDocument/hover"), "still failing");
     assert.equal(await fourth, null);
 
-    // After the server stops, hover answers synchronously from the fallback.
     child.emit("exit", { code: 1 });
     await flush();
     const offline = state.providers.hover.provider.provideHover(doc, { line: 0, character: 0 });
@@ -921,7 +904,6 @@ test("definition and references convert server ranges and degrade on null or err
     respondError(child, lastRequest(child, "textDocument/references"), "refs failed");
     assert.equal(await badRefs, null);
 
-    // Offline providers return null rather than throwing.
     child.emit("exit", { code: 1 });
     await flush();
     assert.equal(state.providers.definition.provider.provideDefinition(doc, position), null);
@@ -1101,7 +1083,6 @@ test("didChange ignores other languages and untitled documents, and tracks didCl
     assert.equal(closes.length, 1);
     assert.deepEqual(closes[0].params, { textDocument: { uri: "file:///w/track.lagom" } });
 
-    // After closing, a change is no longer synchronized; it schedules a fallback check instead.
     state.onDidClose(initial);
     assert.equal(requestsOf(child, "textDocument/didClose").length, 2);
   });
@@ -1140,11 +1121,9 @@ test("a server failure stops the client, logs once, and deactivate disposes the 
     assert.match(state.outputLines[0], /the language server stopped: spawn failed/);
     assert.match(state.outputLines[0], /falling back to `lagom check --json` diagnostics/);
 
-    // The exit event after the error must not log a second time.
     child.emit("exit", { code: 1 });
     assert.equal(state.outputLines.length, 1);
 
-    // Publishing creates the collection; deactivate disposes it exactly once.
     child.stdout.emit(
       "data",
       frame({
@@ -1159,7 +1138,6 @@ test("a server failure stops the client, logs once, and deactivate disposes the 
     assert.equal(state.collectionDisposed, true);
     assert.doesNotThrow(() => ext.deactivate());
 
-    // Disposing the subscriptions stops the client and the output channel.
     for (const subscription of context.subscriptions) subscription.dispose();
     assert.equal(state.outputDisposed, true);
     assert.equal(child.killed, true);
@@ -1282,7 +1260,6 @@ test("the fallback check runs the configured binary, maps diagnostics, and respe
         start: { line: 0, character: 0 },
         end: { line: 0, character: 0 },
       });
-      // With no workspace folder, the cwd is the file's directory.
       assert.ok(child);
     },
   );
@@ -1325,7 +1302,6 @@ test("the fallback check logs ENOENT, JSON parse errors with stderr, and still p
       const doc = makeDoc({ uri: "file:///tmp/a.lagom", fsPath: "/tmp/a.lagom" });
       const trigger = () => state.onDidChange({ document: doc });
 
-      // ENOENT: logs the missing binary and shows the output channel.
       cp.state.execHandler = (command, args, options, callback) => {
         callback({ code: "ENOENT" }, "", "");
       };
@@ -1338,7 +1314,6 @@ test("the fallback check logs ENOENT, JSON parse errors with stderr, and still p
         JSON.stringify(state.outputLines),
       );
 
-      // Invalid JSON: logs the parse error and stderr, publishes nothing.
       const before = state.diagnosticsSet.length;
       cp.state.execHandler = (command, args, options, callback) => {
         callback(null, "{not json", "stderr detail");
@@ -1353,7 +1328,6 @@ test("the fallback check logs ENOENT, JSON parse errors with stderr, and still p
         JSON.stringify(state.outputLines),
       );
 
-      // Invalid JSON without stderr omits the trailing stderr section.
       cp.state.execHandler = (command, args, options, callback) => {
         callback(null, "still bad", "");
       };
@@ -1363,7 +1337,6 @@ test("the fallback check logs ENOENT, JSON parse errors with stderr, and still p
       assert.equal(parseLine.length, 2);
       assert.ok(!parseLine[parseLine.length - 1].includes("stderr detail"));
 
-      // A non-ENOENT process error with JSON on stdout still publishes.
       cp.state.execHandler = (command, args, options, callback) => {
         callback(
           { code: "EACCES" },
@@ -1408,7 +1381,6 @@ test("rapid fallback changes coalesce into one check and untitled documents are 
       await sleep(40);
       assert.equal(cp.state.execCalls.length, 1, "the latest change wins");
 
-      // An untitled document schedules nothing because the legacy check only runs on files.
       state.onDidChange({
         document: makeDoc({ uri: "untitled:Untitled-3", scheme: "untitled", fsPath: "Untitled-3" }),
       });

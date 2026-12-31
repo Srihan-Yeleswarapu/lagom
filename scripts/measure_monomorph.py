@@ -132,9 +132,7 @@ def main():
         per_call = wall / (args.loop * args.depth) * 1e9
         print(f"   {shape:<10} {wall:8.3f}   {per_call:8.1f} ns/call")
 
-    # The churn sweep stops at 240 on purpose.
-    # On the M2 dev machine, linking a Lagom object with >= 254 top-level functions crashes Apple's ld (Trace/BPT trap; reproduced in dev and release; Apple clang 21, darwin27.2), while the Lagom objects themselves grow linearly and cleanly through the boundary (verified at N = 250..258 by object size and symbol counts).
-    # See doc 08 §"The M2 decision" for the record.
+    # Stops at 240: linking >= 254 top-level functions crashes Apple's ld on the M2 dev machine (doc 08).
     print(f"\nB: instantiation churn, best of {args.runs} builds")
     print("   N    shape     compile s   binary KiB")
     for n in (16, 64, 240):

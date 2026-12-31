@@ -33,7 +33,6 @@ VERSION=""
 DIR="$DEFAULT_DIR"
 UNINSTALL=0
 
-# Arguments
 while [ $# -gt 0 ]; do
     case "$1" in
         --version)  [ $# -ge 2 ] || { echo "error: --version needs a value (e.g. v0.3.0)" >&2; exit 2; }
@@ -42,8 +41,7 @@ while [ $# -gt 0 ]; do
                     DIR="$2"; shift 2 ;;
         --uninstall) UNINSTALL=1; shift ;;
         -h|--help)
-                    # Read the help block from this file.
-                    # Piped in (`curl … | sh -s -- --help`) $0 is the shell, not a file, so print the flags instead of failing in awk.
+                    # Piped, $0 is the shell, so print the flags instead of failing in awk.
                     if [ -r "$0" ]; then
                         awk '/install\.sh-help-start/{f=1;next} /install\.sh-help-end/{f=0} f' "$0" | sed 's/^# \{0,1\}//'
                     else
@@ -55,7 +53,6 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# Uninstall path
 if [ "$UNINSTALL" = 1 ]; then
     if [ ! -d "$DIR" ]; then
         echo "nothing to uninstall — $DIR does not exist."
@@ -79,13 +76,11 @@ if [ "$UNINSTALL" = 1 ]; then
     exit 0
 fi
 
-# Detect platform
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 case "$OS" in
     Darwin)
-        # A terminal running under Rosetta reports x86_64.
-        # Prefer this Mac's native arm64 package instead of installing a translated copy.
+        # Under Rosetta, uname reports x86_64; prefer the native arm64 package.
         if [ "$ARCH" = "x86_64" ] \
            && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = "1" ]; then
             ARCH="arm64"
@@ -97,8 +92,7 @@ case "$OS" in
         esac
         ;;
     Linux)
-        # A static musl binary per chip: x64 servers and desktops, and ARM64 (Raspberry Pi 4/5, Graviton, Ampere).
-        # The latter is a real package, not a silent x64 install that dies with "Exec format error".
+        # Static musl binaries for x64 and ARM64 (Raspberry Pi 4/5, Graviton, Ampere).
         case "$ARCH" in
             x86_64|amd64)  PKG="lagom-Linux.tar.gz" ;;
             aarch64|arm64) PKG="lagom-Linux-arm64.tar.gz" ;;
@@ -124,7 +118,7 @@ case "$ARCH" in
     *)             PKG_ARCH="$ARCH" ;;
 esac
 
-# Get a release Resolve "latest" once, up front: gh takes a tag, not the word "latest" (which would fail with "release not found"), and the API works authed even on a private repo. curl-only users resolve inside fetch instead.
+# Resolve "latest" once up front: gh takes a tag, and curl-only users resolve inside fetch.
 if [ -z "$VERSION" ] && command -v gh >/dev/null 2>&1; then
     VERSION="$(gh api "repos/$REPO/releases/latest" --jq .tag_name 2>/dev/null)" || VERSION=""
 fi
@@ -151,13 +145,11 @@ echo "==> downloading ${VERSION:-latest} $PKG" >&2
 fetch "$PKG"            "$TMP/$PKG"
 fetch "sha256sums.txt"  "$TMP/sha256sums.txt"
 
-# Verify the download
 # Run in $TMP so the checksum line's filename matches the saved file.
 ( cd "$TMP" && grep -F "$PKG" sha256sums.txt | sha256sum -c - >/dev/null 2>&1 ) \
     || { echo "error: sha256 verification failed for $PKG — do not install a corrupted download." >&2; exit 1; }
 echo "==> sha256 OK" >&2
 
-# Sanity-check the binary
 mkdir -p "$TMP/inspect"
 tar xzf "$TMP/$PKG" -C "$TMP/inspect" ./lagom 2>/dev/null || tar xzf "$TMP/$PKG" -C "$TMP/inspect"
 MAGIC="$(head -c 4 "$TMP/inspect/lagom" | od -A n -t x1 | tr -d ' \n')"
@@ -185,8 +177,7 @@ case "$OS" in
             7f454c46) : ;;  # ELF
             *) echo "error: the downloaded file is not a Linux binary (header: $MAGIC)" >&2; exit 1 ;;
         esac
-        # e_machine (offset 18, 2 bytes little-endian) proves the package is this machine's instruction set.
-        # Without it an ARM64 server installs the x64 package cleanly and only fails at the first run, with the OS's bare "Exec format error".
+        # e_machine (offset 18) proves the instruction set; without it an ARM64 box installs x64 and fails at first run.
         MACHINE="$(dd if="$TMP/inspect/lagom" bs=1 skip=18 count=2 2>/dev/null | od -A n -t x1 | tr -d ' \n')"
         if [ "$PKG_ARCH" = "arm64" ] && [ "$MACHINE" != "b700" ]; then
             echo "error: the downloaded package is not an ARM64 Linux binary (ELF e_machine: $MACHINE).
@@ -201,7 +192,6 @@ case "$OS" in
         ;;
 esac
 
-# Install
 mkdir -p "$DIR"
 tar xzf "$TMP/$PKG" -C "$DIR"
 if ! "$DIR/lagom" version >/dev/null 2>&1; then
@@ -211,10 +201,9 @@ if ! "$DIR/lagom" version >/dev/null 2>&1; then
     fi
     "$DIR/lagom" version >/dev/null 2>&1 || { echo "error: installed but '$DIR/lagom version' would not run — see the release page's Troubleshooting." >&2; exit 1; }
 fi
-# head -n 1: the version output now carries the copyright line; the summary stays one line.
+# version prints two lines (version + copyright); keep the first.
 echo "==> installed to $DIR ($("$DIR/lagom" version | head -n 1))" >&2
 
-# PATH setup
 PATH_LINE="export PATH=\"\$PATH:$DIR\""
 did_rc=""
 for rc in $RC_FILES; do
