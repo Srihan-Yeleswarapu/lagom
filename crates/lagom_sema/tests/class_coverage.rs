@@ -1,8 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! Integration coverage for classes, interfaces, iterables, generics, shared
-//! fields, ownership, mutability, and scoping in `lagom_sema`.
+//! Coverage for classes, interfaces, iterables, generics, shared fields, ownership, and scoping.
 
 use lagom_diagnostics::{Diagnostic, Severity, Span};
 use lagom_parser::parse;
@@ -93,7 +92,7 @@ fn find_make_in<'a>(stmts: &'a [CheckedStmt], name: &str) -> Option<&'a Type> {
             | CheckedStmtKind::RepeatWhile { body, .. }
             | CheckedStmtKind::RepeatForEach { body, .. }
             | CheckedStmtKind::Unsafe { body }
-            | CheckedStmtKind::Within { body } => {
+            | CheckedStmtKind::Within { body, .. } => {
                 if let Some(t) = find_make_in(body, name) {
                     return Some(t);
                 }
@@ -344,7 +343,6 @@ speak of d
         "the parser names the finalizer after its class"
     );
 
-    // A subclass with no method of its own inherits the base method.
     check_ok(
         r#"class animal
     can speak
@@ -358,7 +356,6 @@ speak of c
 "#,
     );
 
-    // Calling a method with a non-object receiver is diagnosed.
     check_err(
         r#"class counter
     has count of type number
@@ -371,7 +368,6 @@ bump c
         "E0374",
     );
 
-    // Unknown base class.
     check_err(
         r#"class sled extends vehicle
     can slide
@@ -383,7 +379,6 @@ say s
         "E0380",
     );
 
-    // Inheritance cycle.
     check_err(
         r#"class first extends second
     has x of type number
@@ -424,12 +419,10 @@ show of b
 
 #[test]
 fn cov_interface_conformance_diagnostics() {
-    // A missing required method (E0378).
     check_err(
         "interface printable\n    can print\n\nclass badge does printable\n    has id of type number\n",
         "E0378",
     );
-    // Claiming an undeclared interface (E0379).
     check_err(
         r#"class sled does vehicle
     can slide
@@ -440,7 +433,6 @@ say s
 "#,
         "E0379",
     );
-    // Claiming the same interface twice (E0381).
     check_err(
         r#"interface printable
     can print
@@ -455,7 +447,6 @@ say b
 "#,
         "E0381",
     );
-    // Two conflicting interface defaults (E0382).
     check_err(
         r#"interface walker
     can go
@@ -475,7 +466,6 @@ say b
 "#,
         "E0382",
     );
-    // The class's own method resolves the conflict.
     check_ok(
         r#"interface walker
     can go
@@ -496,7 +486,6 @@ make b equal to a new bot with label "x"
 go of b
 "#,
     );
-    // Calling a method the interface does not promise (E0384).
     check_err(
         r#"interface printable
     can print
@@ -553,7 +542,6 @@ make t equal to total p
         scored.1
     );
 
-    // A class that does not claim the interface is refused (E0383).
     check_err(
         r#"interface scored
     can score
@@ -575,7 +563,6 @@ say total p
 "#,
         "E0383",
     );
-    // A list element violating the constraint is refused (E0383).
     check_err(
         r#"interface comparable
     can compare to
@@ -592,7 +579,6 @@ say biggest item words
 "#,
         "E0383",
     );
-    // Numbers satisfy the built-in comparable constraint.
     check_ok(
         r#"interface comparable
     can compare to
@@ -656,19 +642,16 @@ fn cov_iterable_protocol_accepts_and_dispatches() {
 
 #[test]
 fn cov_iterable_protocol_diagnostics() {
-    // Index form is refused on an iterable (E0398).
     check_err(
         &format!(
             "{ITERATOR_CLASS}\nmake walk equal to a new count down with left 3\nrepeat for each turn, position in walk\n    say turn\n"
         ),
         "E0398",
     );
-    // Missing give next satisfies neither interface nor protocol (E0378).
     check_err(
         "class box does iterable\n    has n of type number\n",
         "E0378",
     );
-    // A can-fail give next is polled outside attempt (E0396).
     check_err(
         r#"class box does iterable
     has n of type number
@@ -679,7 +662,6 @@ fn cov_iterable_protocol_diagnostics() {
 "#,
         "E0396",
     );
-    // A give next that does not return an option cannot end the walk (E0397).
     check_err(
         r#"class box does iterable
     has n of type number
@@ -689,7 +671,6 @@ fn cov_iterable_protocol_diagnostics() {
 "#,
         "E0397",
     );
-    // Redeclaring the built-in interface is refused (E0395).
     check_err(
         "interface iterable\n    can give next\n",
         "E0395",
@@ -711,7 +692,6 @@ make n equal to add one of t
     let out = check_ok(valid);
     assert_eq!(make_ty(&out, "n"), num());
 
-    // Reading a shared field outside its class methods (E0402).
     check_err(
         r#"class tally
     has shared count of type number guarded by a lock
@@ -723,7 +703,6 @@ say count of t
 "#,
         "E0402",
     );
-    // Writing a shared field outside its class methods (E0402).
     check_err(
         r#"class tally
     has shared count of type number guarded by a lock
@@ -735,7 +714,6 @@ set count of t to 3
 "#,
         "E0402",
     );
-    // Missing or misspelled guard clause (parser E0403).
     check_err("class t\n    has shared count of type number\n", "E0403");
     check_err(
         "class t\n    has shared count of type number guarded by a mutex\n",
@@ -745,7 +723,6 @@ set count of t to 3
         "class t\n    has count of type number guarded by a lock\n",
         "E0403",
     );
-    // A subclass method may touch an inherited shared field.
     check_ok(
         r#"class base tally
     has shared count of type number guarded by a lock
@@ -773,26 +750,22 @@ fn cov_ownership_modes_moves_and_borrows() {
     check_ok(&format!(
         "{measure}\nwithin owning\n    make greeting equal to \"hello\"\n    make n equal to measure greeting\n    say n\n"
     ));
-    // The moved value cannot be used again (E0404).
     check_err(
         &format!(
             "{measure}\nwithin owning\n    make greeting equal to \"hello\"\n    make n equal to measure greeting\n    say greeting\n"
         ),
         "E0404",
     );
-    // Calling an owning-tier function outside the region is refused (E0406).
     check_err(
         &format!(
             "{measure}\nmake greeting equal to \"hello\"\nmake n equal to measure greeting\n"
         ),
         "E0406",
     );
-    // A borrowed parameter cannot be returned (E0405).
     check_err(
         "function steal\n    takes a borrowed text called s\n    returns text\n    gives back s\n",
         "E0405",
     );
-    // A borrowed value may be read inside the call and the owning region.
     let borrowed = r#"function gauge
     takes a borrowed text called s
     returns number
@@ -826,11 +799,9 @@ fn cov_mutability_and_change_rules() {
     check_ok(
         "make changing d equal to 1.5\nincrease d by 2\nmake total equal to d plus 1\n",
     );
-    // Mutation of immutable bindings.
     check_err("make score equal to 10\nset score to 5\n", "E0339");
     check_err("make score equal to 10\nincrease score by 1\n", "E0339");
     check_err("make score equal to 10\ndecrease score by 1\n", "E0339");
-    // Increase/decrease require numbers on both sides.
     check_err(
         "make changing label equal to \"count\"\nincrease label by 1\n",
         "E0334",
@@ -839,12 +810,10 @@ fn cov_mutability_and_change_rules() {
         "make changing count equal to 1\nincrease count by \"two\"\n",
         "E0334",
     );
-    // set checks the new value against the target type.
     check_err(
         "make changing count equal to 1\nset count to \"two\"\n",
         "E0360",
     );
-    // Object fields are mutable through an immutable binding, but the binding cannot be repointed.
     check_ok(
         r#"class counter
     has count of type number
@@ -863,7 +832,6 @@ set c to a new counter with count 1
 "#,
         "E0339",
     );
-    // Loop variables are immutable.
     check_err(
         "make boxes equal to a list of 1\nrepeat for each box in boxes\n    increase box by 1\n",
         "E0339",
@@ -872,7 +840,6 @@ set c to a new counter with count 1
 
 #[test]
 fn cov_nested_scopes_and_visibility() {
-    // Inner declarations do not escape their block.
     check_err(
         "if true\n    make inner equal to 1\n    say inner\nsay inner\n",
         "E0344",
@@ -889,11 +856,9 @@ fn cov_nested_scopes_and_visibility() {
         "unsafe because making a local\n    make secret equal to 1\nsay secret\n",
         "E0344",
     );
-    // Shadowing in a nested scope is allowed.
     check_ok(
         "make x equal to 1\nif true\n    make x equal to 2\n    say x\nsay x\n",
     );
-    // A declared local keeps its type for the block's rest.
     let out = check_ok(
         "function total\n    takes number called n\n    returns number\n    if n is greater than 0\n        make doubled equal to n times 2\n        gives back doubled\n    gives back 0\n",
     );

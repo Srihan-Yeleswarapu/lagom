@@ -1,8 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! Behavioral integration coverage for `lagom_sema` through its public surface.
-//! These tests pin type inference, checked shapes, side tables, and diagnostic codes.
+//! Behavioral coverage for `lagom_sema` through its public surface.
 
 use lagom_diagnostics::{Diagnostic, Severity, Span};
 use lagom_parser::parse;
@@ -125,7 +124,7 @@ fn find_make_in<'a>(stmts: &'a [CheckedStmt], name: &str) -> Option<&'a TypedExp
             | CheckedStmtKind::RepeatWhile { body, .. }
             | CheckedStmtKind::RepeatForEach { body, .. }
             | CheckedStmtKind::Unsafe { body }
-            | CheckedStmtKind::Within { body } => {
+            | CheckedStmtKind::Within { body, .. } => {
                 if let Some(v) = find_make_in(body, name) {
                     return Some(v);
                 }
@@ -249,9 +248,6 @@ fn pair(a: Type, b: Type) -> Type {
     Type::Pair(Box::new(a), Box::new(b))
 }
 
-// ---------------------------------------------------------------------------
-// Type rendering and literals
-// ---------------------------------------------------------------------------
 
 #[test]
 fn cov_type_display_covers_every_variant() {
@@ -481,7 +477,6 @@ make letter equal to greeting at 0
     );
     assert_eq!(make_ty(&out, "first item"), num());
     assert_eq!(make_ty(&out, "v"), num());
-    // Text indexing yields a text code point.
     assert_eq!(make_ty(&out, "letter"), txt());
 }
 
@@ -513,7 +508,6 @@ set x of p to 9
     );
     assert_eq!(make_ty(&out, "cx"), num());
     assert_eq!(make_ty(&out, "cl"), txt());
-    // The write's target type is the field's declared type, and the accessor is recorded.
     let set_stmt = out
         .items
         .iter()
@@ -601,9 +595,6 @@ fn cov_equality_type_mismatch() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Side tables
-// ---------------------------------------------------------------------------
 
 #[test]
 fn cov_node_types_records_binary_and_children() {
@@ -826,9 +817,6 @@ show of c
     );
 }
 
-// ---------------------------------------------------------------------------
-// Control flow and functions
-// ---------------------------------------------------------------------------
 
 #[test]
 fn cov_function_signature_and_call_type() {
@@ -914,14 +902,11 @@ fn cov_can_fail_and_attempt_handling() {
     check_ok(&format!(
         "{divide}\nfunction wrapper\n    returns decimal\n    can fail\n    make value equal to attempt divide 10 and 2\n    gives back value\n"
     ));
-    // `fail with` requires `can fail`.
     check_err("function f\n    fail with \"no\"\n", "E0337");
-    // Non-text failure message is rejected.
     check_err(
         "function f\n    can fail\n    fail with 5\n",
         "E0359",
     );
-    // Propagation requires the enclosing function to be `can fail`.
     check_err(
         &format!("{divide}\nfunction inner\n    attempt divide 1 and 2 and pass the problem on\n"),
         "E0332",
@@ -943,7 +928,6 @@ otherwise
     say value
 "#;
     let out = check_ok(src);
-    // Walk the checked attempt tail directly.
     let mut saw_message = false;
     let mut saw_value = false;
     for item in &out.items {
@@ -968,7 +952,6 @@ otherwise
         }
     }
     assert!(saw_message && saw_value, "attempt tail was checked");
-    // `as` binds the failure under the chosen name.
     let out = check_ok(
         r#"function risky
     returns number
@@ -1080,7 +1063,6 @@ repeat for each value, position in boxes
 
 #[test]
 fn cov_for_each_types_and_errors() {
-    // The loop variable is the element type, and the index is a number.
     check_ok(
         r#"make labels equal to a list of "a", "b"
 repeat for each label, position in labels
@@ -1092,7 +1074,6 @@ repeat for each label, position in labels
     );
     check_err("repeat for each item in 5\n    say item\n", "E0338");
     check_err("repeat for each item in \"text\"\n    say item\n", "E0338");
-    // Map iteration yields pairs.
     check_ok(
         r#"make tbl equal to a map from "a" to 1
 repeat for each entry in tbl
@@ -1110,7 +1091,6 @@ fn cov_stop_and_next_only_inside_loops() {
     check_ok(
         "repeat 2 times\n    if true\n        stop\n    otherwise\n        next\n",
     );
-    // A function body resets the loop depth.
     check_err(
         "repeat 2 times\n    say 1\n\nfunction f\n    stop\n",
         "E0335",
@@ -1150,12 +1130,10 @@ fn cov_try_many_property_rules() {
         }
         _ => unreachable!(),
     }
-    // A property outside a test is refused.
     check_err(
         "try many random n from 1 to 10\n    check that n is at least 1\n",
         "E0414",
     );
-    // Bounds must be numbers.
     check_err(
         "test \"bad\"\n    try many random n from \"a\" to 10\n        check that n is at least 1\n",
         "E0413",
@@ -1166,9 +1144,6 @@ fn cov_try_many_property_rules() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Kinds, match, options, structures, classes
-// ---------------------------------------------------------------------------
 
 #[test]
 fn cov_kind_construction_and_exhaustive_match() {
@@ -1239,12 +1214,10 @@ function describe
         "the missing variant is named: {}",
         run.message
     );
-    // Option matches must cover both halves.
     check_err(
         "make m equal to first of a list of \"x\"\nmatch m\n    when nothing\n        say \"empty\"\n",
         "E0360",
     );
-    // An `otherwise` closes a literal match.
     check_ok(
         "match \"go\"\n    when \"stop\"\n        say \"halted\"\n    otherwise\n        say \"rolling\"\n",
     );
@@ -1252,32 +1225,26 @@ function describe
 
 #[test]
 fn cov_match_pattern_diagnostics() {
-    // Literal type mismatch (E0362).
     check_err(
         "match 5\n    when \"five\"\n        say \"five\"\n    otherwise\n        say \"other\"\n",
         "E0362",
     );
-    // Fieldless variant pattern against a variant with fields (E0363).
     check_err(
         "kind shape\n    is a circle with radius of type number\nmake s equal to a circle with radius 1\nmatch s\n    when circle\n        say \"round\"\n",
         "E0363",
     );
-    // Unknown pattern field (E0364).
     check_err(
         "kind shape\n    is a circle with radius of type number\nmake s equal to a circle with radius 1\nmatch s\n    when a circle with diameter d\n        say d\n",
         "E0364",
     );
-    // Unknown variant (E0367).
     check_err(
         "kind shape\n    is a circle with radius of type number\nmake s equal to a circle with radius 1\nmatch s\n    when a triangle with side t\n        say t\n",
         "E0367",
     );
-    // Missing variant field in construction (E0368).
     check_err(
         "kind shape\n    is a circle with radius of type number\nmake s equal to a circle\n",
         "E0368",
     );
-    // `something with value` against a non-option (E0365).
     check_err(
         "match 5\n    when something with value v\n        say v\n    otherwise\n        say \"other\"\n",
         "E0365",

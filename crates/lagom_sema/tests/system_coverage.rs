@@ -1,8 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! Integration coverage for tasks/channels, unsafe, FFI, exports, comptime,
-//! function values, warnings, and miscellaneous diagnostics in `lagom_sema`.
+//! Coverage for tasks, channels, unsafe, FFI, exports, comptime, function values, and warnings.
 
 use lagom_diagnostics::{Diagnostic, Severity};
 use lagom_parser::parse;
@@ -106,7 +105,7 @@ fn find_make_in<'a>(stmts: &'a [CheckedStmt], name: &str) -> Option<&'a Type> {
                     }
                 }
             }
-            CheckedStmtKind::Unsafe { body } | CheckedStmtKind::Within { body } => {
+            CheckedStmtKind::Unsafe { body } | CheckedStmtKind::Within { body, .. } => {
                 if let Some(t) = find_make_in(body, name) {
                     return Some(t);
                 }
@@ -165,7 +164,6 @@ say got
     assert!(saw_task, "the task statement is recorded");
     assert!(saw_wait, "the join statement is recorded");
 
-    // A function parameter typed `a channel of number` gives receive its element type.
     let drain = r#"function drain
     takes a channel of number called nums
     returns number
@@ -184,7 +182,6 @@ say got
     assert_eq!(f.params[0].ty, Type::Channel(Box::new(num())));
     assert_eq!(find_make_in(&f.body, "got"), Some(&num()));
 
-    // `keep going` rides on the task statement and permits a failing task body.
     let out = check_ok("start a task keep going\n    fail with \"quiet\"\nwait for all tasks\n");
     assert!(
         out.items.iter().any(|item| matches!(
@@ -200,20 +197,14 @@ say got
 
 #[test]
 fn cov_channel_errors() {
-    // A join with no spawn (E0390).
     check_err("wait for all tasks\nsay \"done\"\n", "E0390");
-    // `send`/`receive` without their channel prep (E0391).
     check_err(
         "make m equal to a channel of text\nsend \"x\", m\n",
         "E0391",
     );
-    // Sending into a non-channel (E0393).
     check_err("make m equal to 5\nsend \"x\" to m\n", "E0393");
-    // Receiving from a non-channel (E0394).
     check_err("make m equal to 5\nreceive from m\n", "E0394");
-    // `send` with the wrong number of arguments (E0354).
     check_err("make m equal to a channel of text\nsend \"x\"\n", "E0354");
-    // `receive` with too many arguments (E0354).
     check_err(
         "make m equal to a channel of text\nreceive from m and m\n",
         "E0354",
@@ -241,7 +232,6 @@ fn cov_unsafe_requires_reason() {
     } else {
         unreachable!();
     }
-    // A blank because string is not a reason (E0401).
     check_err("unsafe because \"   \"\n    say 1\n", "E0401");
 }
 
@@ -278,7 +268,6 @@ unsafe because calling libc for the absolute value
     assert_eq!(f.params, vec![Type::CNumber]);
     assert_eq!(f.ret, Type::CNumber);
 
-    // A C symbol override is carried separately from the Lagom callable name.
     let overridden = r#"from the C library "libsqlite3"
     function sqlite version
         is called "sqlite3_libversion_number"
@@ -313,7 +302,6 @@ unsafe because reading the SQLite library version
         unreachable!();
     }
 
-    // Calling a C function outside an unsafe region is refused (E0408).
     check_err(
         r#"from the C library "libc"
     function labs
@@ -325,7 +313,6 @@ say labs n
 "#,
         "E0408",
     );
-    // A C declaration cannot shadow a Lagom function (E0341).
     check_err(
         r#"function labs
     takes a C number called n
@@ -362,14 +349,11 @@ fn cov_export_function_rules() {
     assert_eq!(f.params[0].ty, Type::CNumber);
     assert_eq!(f.returns, Some(Type::CNumber));
 
-    // An exported function cannot fail (E0415).
     check_err(
         "export function bad\n    returns a C number\n    can fail\n    gives back 0\n",
         "E0415",
     );
-    // An exported function must declare its return type (E0417).
     check_err("export function bad\n    gives back 1\n", "E0417");
-    // Only C bridge types may cross the boundary (E0416).
     check_err(
         "export function bad\n    takes number called n\n    returns a C number\n    gives back 0\n",
         "E0416",
@@ -382,7 +366,6 @@ fn cov_export_function_rules() {
         "export function bad\n    takes an owned C string called s\n    returns a C number\n    gives back 0\n",
         "E0416",
     );
-    // Reserved generated symbols (E0418).
     check_err(
         "export function lagom main\n    returns a C number\n    gives back 0\n",
         "E0418",
@@ -391,7 +374,6 @@ fn cov_export_function_rules() {
         "export function rt init once\n    returns a C number\n    gives back 0\n",
         "E0418",
     );
-    // Two exported names mapping to one C symbol (E0419).
     check_err(
         r#"export function same name
     takes a C number called n
@@ -405,7 +387,6 @@ export function same_name
 "#,
         "E0419",
     );
-    // A C keyword or reserved-leading symbol cannot be exported (E0420).
     check_err(
         "export function int\n    takes a C number called n\n    returns a C number\n    gives back n\n",
         "E0420",
@@ -461,7 +442,6 @@ say limit
         "every embeddable binding is exported with its concrete type"
     );
 
-    // Non-embeddable types (E0409).
     check_err(
         r#"structure point
     has x of type number
@@ -471,7 +451,6 @@ at compile time
 "#,
         "E0409",
     );
-    // A binding whose type could not be inferred (E0411).
     check_err(
         r#"at compile time
     function helper
@@ -538,29 +517,23 @@ make block mapped equal to map a list of 1, 2 using f
 
 #[test]
 fn cov_misc_semantic_errors() {
-    // Negating a non-number (E0345).
     check_err(
         "make label equal to \"count\"\nmake flipped equal to -label\n",
         "E0345",
     );
-    // Applying a non-function value (E0351).
     check_err("make v equal to 5\nmake w equal to v 3\n", "E0351");
-    // Duplicate field in a structure construction (E0350).
     check_err(
         "structure player\n    has name of type text\n\nmake p equal to a player with name \"a\" and name \"b\"\nsay p\n",
         "E0350",
     );
-    // Duplicate variant in a kind (E0361).
     check_err(
         "kind shape\n    is a circle with radius of type number\n    is a circle with side of type number\n",
         "E0361",
     );
-    // Duplicate finalizer clause (E0376).
     check_err(
         "class thing\n    before last reference disappears\n        say 1\n    before last reference disappears\n        say 2\nsay 1\n",
         "E0376",
     );
-    // A finalizer cannot call a can-fail function unhandled (E0377).
     check_err(
         r#"use files
 

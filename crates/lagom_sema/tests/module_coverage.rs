@@ -1,8 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! Integration coverage for builtins, modules (math, files, json, network),
-//! conversions, aliases, and declaration/uniqueness rules in `lagom_sema`.
+//! Coverage for builtins, modules, conversions, aliases, and declaration/uniqueness rules.
 
 use lagom_diagnostics::{Diagnostic, Severity};
 use lagom_parser::parse;
@@ -90,7 +89,7 @@ fn find_make_in<'a>(stmts: &'a [CheckedStmt], name: &str) -> Option<&'a Type> {
             | CheckedStmtKind::RepeatWhile { body, .. }
             | CheckedStmtKind::RepeatForEach { body, .. }
             | CheckedStmtKind::Unsafe { body }
-            | CheckedStmtKind::Within { body } => {
+            | CheckedStmtKind::Within { body, .. } => {
                 if let Some(t) = find_make_in(body, name) {
                     return Some(t);
                 }
@@ -216,20 +215,16 @@ make found equal to contains "hello" and "ell"
     assert_eq!(make_ty(&out, "joined"), txt());
     assert_eq!(make_ty(&out, "found"), boolean());
 
-    // Wrong lambda arity for combine (E0369).
     check_err(
         "make bad equal to combine a list of 1 with start 0 using taking x giving back x\n",
         "E0369",
     );
-    // Non-function using argument (E0366).
     check_err(
         "make broken thing equal to 5\nmake out equal to map a list of 1 using broken thing\n",
         "E0366",
     );
-    // Combinators need a list (E0370).
     check_err("make broken equal to map 5 using it plus 1\n", "E0370");
     check_err("make broken equal to keep 5 where it is greater than 1\n", "E0370");
-    // Builtin argument type and arity errors.
     check_err("make parts equal to split 5 and \",\"\n", "E0359");
     check_err("make found equal to contains 5 and \"x\"\n", "E0359");
     check_err("make joined equal to join a list of 1\n", "E0359");
@@ -474,33 +469,27 @@ make v equal to doubled 7
     assert_eq!(make_ty(&out, "xs"), list(num()));
     assert_eq!(make_ty(&out, "v"), num());
 
-    // Aliases resolve regardless of declaration order.
     let out = check_ok("make early equal to 15 of type score\na type called score is a number\n");
     assert_eq!(make_ty(&out, "early"), num());
 
-    // An alias of an alias resolves to the final underlying type.
     let out = check_ok(
         "a type called score is a number\na type called points is a score\nmake p equal to 5 of type points\n",
     );
     assert_eq!(make_ty(&out, "p"), num());
 
-    // Duplicate alias name (E0371).
     check_err(
         "a type called score is a number\na type called score is a text\n",
         "E0371",
     );
-    // Self-referential and cyclic aliases (E0372).
     check_err("a type called score is a score\n", "E0372");
     check_err(
         "a type called alpha is a beta\na type called beta is a alpha\n",
         "E0372",
     );
-    // Alias shadowing an existing user type (E0371).
     check_err(
         "structure score\n    has value of type number\na type called score is a number\n",
         "E0371",
     );
-    // Unknown alias target (E0373).
     check_err("a type called gem is a jewel\n", "E0373");
 }
 
@@ -527,7 +516,6 @@ fn cov_duplicate_and_prefix_declarations() {
         "class counter\n    has x of type number\n\nclass counter\n    has y of type number\n",
         "E0341",
     );
-    // Nested scopes may shadow an outer binding.
     check_ok(
         "make score equal to 1\nif true\n    make score equal to 2\n    say score\nsay score\n",
     );

@@ -1,21 +1,8 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The Lagom semantic analyzer (M0 subset).
-//!
-//! Spec anchors: 00 §7.0.3 (greedy multi-word names), §7.9 (R-4 call grammar), §8.1–8.5 (D-10/D-11 inference-first, R-15 literal typing, D-30 equality, 8.5 options), §13.1 (fail-capability model), docs/13 §3 (S-1…S-13), docs/14 G-9/G-10/G-11.
-//!
-//! Division of labor (frozen): the parser builds the syntax tree but does not resolve multi-word names.
-//! §7.0.3's greedy longest-match needs the bound names in scope, which only sema knows.
-//! Names arrive as word runs and are resolved here:
-//!
-//! - Name resolution (§7.0.3): word runs resolve greedily against bindings and signatures in scope. Ambiguity between two bound names where one is a prefix of the other is rejected at declaration time, never at use time.
-//! - Type checking (§8, S-1/S-3/S-4): D-10 numbers are i64, decimals f64. `divided by` promotes, and mixed arithmetic promotes to decimal (the only implicit conversion). Literals are polymorphic at inference (R-15); they unify with the expected type and default to `number`.
-//! - Mutability (§7.2): `set`/`increase`/`decrease` and element/field writes require a `changing` binding.
-//! - Options (§8.5, S-13): `first of list` is `T?`; `is nothing` and `is something` compare against options; `nothing` never compares against a plain value (there is no null to compare with, per D-30).
-//! - The capability check (§13.1, S-6): every `can fail` call site must be `attempt`-wrapped; an unhandled one is a compile error (Rust/Swift rule).
-//!
-//! Every diagnostic carries a code and a source span.
+//! The Lagom semantic analyzer: name resolution, type checking, diagnostics.
+//! Spec: 00 §7.0.3, §7.9, §8, §13.1; docs/13 §3.
 
 use std::collections::{HashMap, HashSet};
 
@@ -23,36 +10,29 @@ use lagom_ast as ast;
 use lagom_ast::{Accessor, BinOp, CallExpr, Expr, Name, Prep, Program, Repeat, Stmt, TypeExpr};
 use lagom_diagnostics::{Diagnostic, Diagnostics, Span};
 
-// 11.3's built-in iteration protocol
+// iterable protocol (11.3)
 
-/// The protocol name a class claims: `class countdown does iterable`.
 const ITERABLE_IFACE: &str = "iterable";
 
-/// The one requirement: a method that hands out the next value (as an option, where `nothing` is the done marker) or says the walk is over.
+/// Requirement: returns the next value as an option; nothing ends the walk.
 const ITERABLE_METHOD: &str = "give next";
 
-// Public surface: what HIR/MIR/codegen consume
+// public surface
 
 pub struct CheckedProgram {
     pub items: Vec<CheckedItem>,
-    /// All diagnostics produced while checking (empty when clean).
     pub diags: Diagnostics,
-    /// Per-node types keyed by source span.
-    /// This is the side table HIR reads to type every desugared node (spans are unique per checked node except the parser-synthesized `is nothing` pieces, which HIR self-types).
+    /// Per-node types keyed by span; HIR reads this for desugared nodes.
     pub node_types: HashMap<Span, Type>,
-    /// Call span → callee-name span (LOM provenance anchors, 26.5).
+    /// Call span -> callee span (26.5).
     pub callee_spans: HashMap<Span, Span>,
-    /// Call spans that are flowing reads (HIR classifies them Field/Index).
+    /// Call spans for flowing reads; HIR turns these into field/index nodes.
     pub read_spans: HashSet<Span>,
-    /// Checked block-lambda bodies keyed by the lambda's span (11.1).
+    /// Checked block-lambda bodies keyed by lambda span (11.1).
     pub lambda_bodies: HashMap<Span, Vec<CheckedStmt>>,
-    /// 12.3: interface → `(class, method callee)` dispatch tables.
-    /// This is the single source both backends register for body-side method calls on constrained parameters (the 10.6 vtable).
-    /// Entries are per class that claims the interface, in sorted class order.
+    /// Interface dispatch: interface name -> [(class, method callee)] in class order (12.3).
     pub iface_dispatch: Vec<(String, Vec<(String, String)>)>,
-    /// Use span → declaration span, for the name uses the checker resolved to a whole-run binding (7.0.3's common case).
-    /// The editor story's goto-def reads this: hover/goto on a multi-word name jumps to its `make`/`takes`/loop binding.
-    /// Declared at `make`, `takes`, and the loop clause; the LSP server adds the call/callee fallback from `callee_spans` and the item-table index itself.
+    /// Use span -> declaration span for goto-def (7.0.3).
     pub resolved_uses: HashMap<Span, Span>,
 }
 
@@ -64,37 +44,34 @@ pub enum CheckedItem {
     },
     Function(CheckedFunction),
     Structure(CheckedStructure),
-    /// A class (10.2): the field table rides to HIR as a Structure (the backends' field indexing is positional) and each method rides as the receiver-first function it was parsed into (R-2).
-    /// The 10.3 named constructions ride as their own functions (`construction <class>`).
+    // class: fields plus receiver-first methods (10.2)
     Class {
         name: String,
         fields: Vec<(String, Type, Span)>,
         methods: Vec<(String, CheckedFunction)>,
         constructions: Vec<CheckedFunction>,
-        /// 10.4: the `deinit <class>` receiver-first function, present when the class declares `before last reference disappears`.
+        // deinit <class> when the class has a finalizer (10.4)
         deinit: Option<CheckedFunction>,
     },
-    /// 17.2: a `from the C library` block.
-    /// The functions are signatures, not bodies; both backends need the library + symbol mapping.
+    // C library block: signatures plus library and symbol mapping (17.2)
     Foreign {
         library: String,
         functions: Vec<CheckedForeign>,
     },
-    /// 16.2: an `at compile time` region.
-    /// Its functions are ordinary functions; its body runs during compilation, and the `exports` become embedded constants (M3 value-level scope: scalar/text/boolean).
+    // at compile time: functions run at build time; exports become constants (16.2)
     Comptime {
         functions: Vec<CheckedFunction>,
         body: Vec<CheckedStmt>,
         exports: Vec<(String, Type)>,
         span: Span,
     },
-    /// `kind` (7.12): carried to HIR as the variant table.
+    // kind variant table (7.12)
     Kind(CheckedKind),
     Test(CheckedFunction),
     Stmt(CheckedStmt),
 }
 
-/// Overrides applied when checking a borrowed function: a re-targeted name (10.6's default-body copy is emitted under the conforming class's method name) and/or a re-typed receiver (`myself` becomes that class).
+/// Re-targeted name and/or re-typed receiver for a borrowed function (10.6).
 pub struct FnOverride {
     pub name: Option<String>,
     pub recv_ty: Option<Type>,
@@ -107,8 +84,7 @@ pub struct CheckedFunction {
     pub params: Vec<CheckedParam>,
     pub returns: Option<Type>,
     pub can_fail: bool,
-    /// 17.3: an `export function`, emitted with a C ABI and a public C symbol.
-    /// Its signature is restricted to the C bridge's types.
+    /// `export function`: C ABI, signature restricted to bridge types (17.3).
     pub exported: bool,
     pub body: Vec<CheckedStmt>,
     pub span: Span,
@@ -121,7 +97,6 @@ pub struct CheckedParam {
     pub span: Span,
 }
 
-/// One checked C function (17.2): its Lagom display name, the C symbol the runtime resolves, the library it came from, and its C-typed signature.
 #[derive(Debug, Clone)]
 pub struct CheckedForeign {
     pub name: String,
@@ -132,21 +107,47 @@ pub struct CheckedForeign {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CFieldKind {
+    Unsigned(u32),
+    Signed(u32),
+    Decimal(u32),
+}
+
+#[derive(Debug, Clone)]
+pub struct CFieldLayout {
+    pub name: String,
+    pub offset: i64,
+    pub size: i64,
+    pub kind: CFieldKind,
+}
+
+/// Byte layout of a `C structure`: size, alignment, field offsets (17.3).
+#[derive(Debug, Clone)]
+pub struct CLayout {
+    pub size: i64,
+    pub align: i64,
+    pub packed: Option<i64>,
+    pub fields: Vec<CFieldLayout>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CheckedStructure {
     pub name: String,
     /// Fields in declaration order: (name, type, decl span).
     pub fields: Vec<(String, Type, Span)>,
-    /// 14.4: the `shared` field names.
-    /// The field table itself is positional and shared with structures; this list rides only in the checker (the backends need no new field slot) and decides the method-only access rule.
-    /// Empty for every structure.
+    /// `shared` field names (14.4); empty for structures.
     pub shared: Vec<String>,
+    /// Present only for `C structure` and `export structure` declarations (17.3).
+    pub c_layout: Option<CLayout>,
+    /// 17.3/M4: `export structure` — this layout may cross the C ABI boundary.
+    pub exported: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct CheckedKind {
     pub name: String,
-    /// Variants in declaration order: (variant name, fields (name, type, span), span).
+    /// Variants in declaration order: (name, fields, span).
     pub variants: Vec<(String, Vec<(String, Type, Span)>, Span)>,
 }
 
@@ -189,8 +190,7 @@ pub enum CheckedStmtKind {
         item: String,
         index: Option<String>,
         iter: TypedExpr,
-        /// 11.3: `Some(elem)` when the walk is a class-iterable poll.
-        /// The source yields one value per `give next` call and `nothing` ends it; `None` walks a list/map by position as at M0.
+        // element type for class-iterable polls (11.3)
         poll_elem: Option<Type>,
         body: Vec<CheckedStmt>,
     },
@@ -209,13 +209,12 @@ pub enum CheckedStmtKind {
     CheckThat {
         expr: TypedExpr,
     },
-    /// `try many random …` (property testing): sampled number bindings and the body checked once, in their scope.
+    // try many random (property testing)
     TryMany {
         times: i64,
         bindings: Vec<(String, Span, TypedExpr, TypedExpr)>,
         body: Vec<CheckedStmt>,
     },
-    /// `match` (7.12): scrutinee + checked arms.
     Match {
         scrutinee: TypedExpr,
         arms: Vec<(CheckedPattern, Vec<CheckedStmt>)>,
@@ -224,53 +223,43 @@ pub enum CheckedStmtKind {
     ExprStmt {
         expr: TypedExpr,
     },
-    /// `start a task` block (14.2): the body is checked as a zero-param block-lambda; `keep_going` rides along for the supervision rule.
+    // start a task: body checked as a zero-param block-lambda (14.2)
     StartTask {
-        /// The synthetic closure's name (`%task <n>`), the body statements, and the body's span for LOM.
-        /// The lambda_bodies side table keyed by the ORIGINAL body block span carries the checked statements.
+        // synthetic closure span; statements live under the body span in lambda_bodies
         lambda_span: Span,
         keep_going: bool,
     },
-    /// `wait for all tasks`: the explicit region join (14.2).
     WaitForAllTasks,
-    /// `unsafe [because …]` block (18.1): the accountability region.
-    /// The body is checked in the enclosing context; the node survives so a later raw-operation slice can gate operations at this boundary.
     Unsafe {
         body: Vec<CheckedStmt>,
     },
-    /// `within owning` (9.6): the region where `owned`/`borrowed` calls are legal.
-    /// Its body is checked in a nested scope.
+    /// `within owning` or `within arena <name>` (9.6/9.8); arena names the region for `free all at`.
     Within {
+        arena: Option<String>,
         body: Vec<CheckedStmt>,
     },
 }
 
-/// The checked form of one `when` pattern: types resolved against the scrutinee, bindings ready to declare.
 #[derive(Debug, Clone)]
 pub enum CheckedPattern {
-    /// A literal comparison (`when 0`, `when "quit"`).
     Literal {
         value: ast::PatternLiteral,
         span: Span,
     },
-    /// A tag test with destructured fields (`when a circle with radius r`).
     Variant {
         kind: String,
         variant: String,
         fields: Vec<(String, CheckedPattern)>,
     },
-    /// `something with value <pattern>` (8.5).
     Something {
         inner: Box<CheckedPattern>,
         span: Span,
     },
-    /// `a pair of <pattern> and <pattern>`.
     Pair {
         first: Box<CheckedPattern>,
         second: Box<CheckedPattern>,
         span: Span,
     },
-    /// A catch-all binding name.
     Binding {
         name: String,
         span: Span,
@@ -297,7 +286,6 @@ pub enum CheckedAttemptTail {
 pub struct TypedTarget {
     pub base: String,
     pub accessors: Vec<TypedAccessor>,
-    /// The type after all accessors, which is the assignment's target type.
     pub ty: Type,
     pub span: Span,
 }
@@ -309,7 +297,6 @@ pub enum TypedAccessor {
 }
 
 /// An expression with its checked type.
-/// The AST `Expr` is carried as-is (M0's HIR desugars it; sema annotates rather than rewrites, except that greedy §7.0.3 splits are applied to the stored `Expr` itself, so downstream stages see resolved calls).
 #[derive(Debug, Clone)]
 pub struct TypedExpr {
     pub expr: Expr,
@@ -322,7 +309,7 @@ impl TypedExpr {
     }
 }
 
-// Types (D-10, S-1/S-3; docs/13 §3)
+// types
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Type {
@@ -331,47 +318,37 @@ pub enum Type {
     Text,
     Boolean,
     List(Box<Type>),
-    /// `a channel of T` (14.3): a typed FIFO channel.
-    /// Values cross the task boundary through it; the type parameter is the message type.
     Channel(Box<Type>),
     Map(Box<Type>, Box<Type>),
     Pair(Box<Type>, Box<Type>),
-    /// `T?` (§8.5): `first of list` returns `T?` (S-13).
     Option(Box<Type>),
-    /// A user structure.
     Struct(String),
-    /// A kind type (7.12): the name of the `kind` declaration.
-    /// Variant constructions (`a circle with radius 5`) have their kind's type.
     Kind(String),
-    /// A function value (11.1): parameter types in order, then the return.
-    /// Closures carry this type; `using` arguments must have it.
     Function(Vec<Type>, Box<Type>),
-    /// The failure value's type at student level (S-10: a text message).
+    /// Failure value (always text at student level, S-10).
     Failure,
-    /// A numeric literal before unification (R-15): compatible with Number and Decimal, defaults to Number.
+    /// Numeric literal before unification (R-15); defaults to number.
     NumericLit,
-    /// The type of a bare `nothing` (§8.5); only comparable against options.
+    /// Bare `nothing` (8.5); comparable only against options.
     NothingLit,
-    /// The type parameter (12.1/12.2): `takes anything called x` or `takes some type called x`.
-    /// It is the top type: every value assigns into it, and every occurrence in one function body is the same type (12.1's per-call-site unification).
+    /// Top type: any value assigns in; per-call-site unification (12.1).
     Anything,
-    /// C `long long` (17.2): the FFI integer.
-    /// Distinct from `number` so the safe language cannot silently mix a C value into arithmetic; it is created and consumed at the `unsafe` C boundary.
+    /// C `long long` (17.2); distinct from number so safe code cannot mix them.
     CNumber,
-    /// C `double` (17.2).
     CDecimal,
-    /// C `const char *` (17.2): text the C call may read, never retain.
+    /// C `const char *` (17.2): readable during the call.
     CString,
-    /// A value whose type satisfies an interface: the constrained type parameter (12.3: `some type that does comparable`) or the existential reading (`anything that does drawable`).
-    /// The name is the interface.
-    /// Call sites check arguments against it (does-claims, built-in operator table, or a wider Iface); method calls on the value dispatch through the interface (10.6's vtable case), both backends via one shared class→method table.
+    Byte,
+    RawPointer(Box<Type>),
+    AtomicNumber,
+    AtomicBoolean,
+    /// Value satisfying an interface (12.3); dispatch goes through the 10.6 vtable.
     Iface(String),
-    /// Recovered/unknown after a diagnostic.
+    /// Unknown after an error.
     Error,
 }
 
 impl Type {
-    /// Word-style rendering for diagnostics (7.10).
     pub fn display(&self) -> String {
         match self {
             Type::Number => "number".into(),
@@ -396,13 +373,17 @@ impl Type {
             Type::CNumber => "C number".into(),
             Type::CDecimal => "C decimal".into(),
             Type::CString => "C string".into(),
+            Type::Byte => "byte".into(),
+            Type::RawPointer(t) => format!("a raw pointer to {}", t.display()),
+            Type::AtomicNumber => "an atomic number".into(),
+            Type::AtomicBoolean => "an atomic boolean".into(),
             Type::Iface(i) => format!("anything that does {i}"),
             Type::Error => "an unknown type (because of an earlier error)".into(),
         }
     }
 
     fn is_numeric(&self) -> bool {
-        // 17.2: a C scalar is the number/decimal it carries, so it orders and compares like one; `unify_numeric` maps it to the safe type.
+        // 17.2: a C scalar compares as the type it carries.
         matches!(
             self,
             Type::Number | Type::Decimal | Type::NumericLit | Type::CNumber | Type::CDecimal
@@ -428,18 +409,22 @@ impl From<&TypeExpr> for Type {
             TypeExpr::Pair(a, b) => {
                 Type::Pair(Box::new(a.as_ref().into()), Box::new(b.as_ref().into()))
             }
+            TypeExpr::Byte => Type::Byte,
+            TypeExpr::RawPointer(t) => Type::RawPointer(Box::new(t.as_ref().into())),
+            // fixed-width C field types run as plain number/decimal
+            TypeExpr::FixedNumber { .. } => Type::Number,
+            TypeExpr::FixedDecimal { .. } => Type::Decimal,
             TypeExpr::User(n) => {
                 let name = n.display();
                 if false {
                     Type::Struct(name)
                 } else {
-                    // A user name may denote a structure OR a kind (7.12); the Checker's tables decide at check time (see `user_type`), so `From` defaults to struct and the checker rewrites kind references where it sees them.
+                    // a user name may be a structure or kind; user_type decides
                     Type::Struct(name)
                 }
             }
             TypeExpr::OptionT(t) => Type::Option(Box::new(t.as_ref().into())),
-            // The constrained parameter (12.3): the body's static type stays the type parameter, carrying the interface it names.
-            // Call sites check arguments against it, and body calls dispatch through it (the documented §12.3 resolutions).
+            // constrained parameter (12.3): static type stays the type parameter
             TypeExpr::TypeParam {
                 iface: Some((iname, _)),
             } => Type::Iface(iname.clone()),
@@ -449,7 +434,7 @@ impl From<&TypeExpr> for Type {
     }
 }
 
-// Environment
+// checker state
 
 #[derive(Clone)]
 struct Callable {
@@ -471,7 +456,7 @@ struct Binding {
     ty: Type,
     mutable: bool,
     span: Span,
-    /// 9.6: has this binding been given away to an `owned` parameter?
+    /// Set when an `owned` call moved the binding (9.6).
     moved: bool,
 }
 
@@ -480,7 +465,7 @@ struct Scope {
     order: Vec<String>,
 }
 
-/// What kind of body is being checked (governs `gives back` rules).
+/// Body kind for `gives back` rules.
 #[derive(Clone, Copy, PartialEq)]
 enum Body {
     Function,
@@ -492,99 +477,75 @@ pub struct Checker<'a> {
     src: &'a str,
     functions: HashMap<String, Callable>,
     structs: HashMap<String, CheckedStructure>,
-    /// Classes (10.2): class name → its field table.
-    /// The type of a class value is `Struct(name)` so the runtime field mechanics are shared, but identity, reference semantics, and method dispatch key off this table, so a class is never interchangeable with a structure.
+    /// Class field tables (10.2); class values use `Type::Struct(name)` too.
     classes: HashMap<String, CheckedStructure>,
-    /// Type aliases (8.4): alias name → the fully-resolved real type.
-    /// Transparent by design: `score` used anywhere a type is expected behaves exactly as the type it names.
+    /// Resolved type aliases (8.4).
     aliases: HashMap<String, Type>,
-    /// Raw alias target spans, kept from pass 1 so cycle diagnostics can point at the alias line (drained by `resolve_alias_table`).
+    // raw alias target spans, drained by resolve_alias_table
     pending_alias_spans: HashMap<String, Span>,
-    /// `kind` name → its variant table (7.12).
-    /// Variant payloads are keyed `(variant name, field name)`; a fieldless variant has no entries.
+    /// Kind variant tables (7.12).
     kinds: HashMap<String, CheckedKind>,
     used_modules: Vec<String>,
     scopes: Vec<Scope>,
-    /// Current function's declared return type (None outside functions).
     current_returns: Option<Type>,
-    /// Current function declared `can fail`?
-    /// (propagation rule, 13.1)
+    // current function declared can fail (13.1)
     current_can_fail: bool,
-    /// Inside a `start a task` body (14.2): the body is its own capability boundary, so a `fail with` there is the supervision signal and is legal without a function-level `can fail`.
+    // inside a `start a task` body: failures need no outer can fail (14.2)
     in_task_body: bool,
-    /// 10.3 construction clauses: `(class, function name, param names)` for the dispatch table used by D-14's name-keyed clause lookup.
+    // construction clauses: (class, function name, param names) (10.3)
     ctor_clauses: Vec<(String, String, Vec<String>)>,
-    /// 10.3's Swift rule, per clause: `(function name, field, set count)`, counting how many times each clause body sets each field.
+    // per clause: how many times each field is set (10.3)
     ctor_sets: Vec<(String, String, usize)>,
-    /// Depth of enclosing `attempt` handlers (E0302 context).
+    // enclosing attempt handler depth (E0302)
     attempt_depth: usize,
-    /// 10.4: inside a `before last reference disappears` body?
-    /// R-20.3 says finalizers cannot fail, so can-fail sites are rejected outright.
+    // inside a finalizer body; can-fail sites are E0377 (10.4)
     in_deinit: bool,
-    /// Inside a construction-dispatch rebuild (depth > 0): marks the synthesized all-`nothing` receiver sites so they are not mistaken for real bare `a new C` construction sites.
+    // guard against re-dispatching synthesized `a new C` receivers
     construction_depth: usize,
-    /// 10.2: the class whose method is being checked, if any.
-    /// A bare field name in a method body reads the receiver's field (`side times side`).
-    /// The architecture's own examples spell field reads without `of myself` inside `can` bodies, so the checker resolves them against this class's field table.
+    /// Class whose method is being checked; bare fields read its fields (10.2).
     current_method_class: Option<String>,
-    /// 9.6: depth of enclosing `within owning` regions.
-    /// An owning-tier function may only be called from inside one; 0 is the student tier.
+    // enclosing `within owning` region depth (9.6)
     in_owning: usize,
-    /// 9.6: callable name → its parameters' transfer modes.
-    /// Kept beside the signature (rather than in `Callable`) so the builtin table needs no new field; only user functions and methods have entries.
+    // callable name -> parameter transfer modes (9.6)
     param_modes: HashMap<String, Vec<ast::ParamMode>>,
-    /// 17.2: foreign display name → (library, C symbol).
-    /// Calls are legal only inside `unsafe` (the C boundary is exactly what the region is for).
+    // foreign name -> (library, C symbol) (17.2)
     foreign_sites: HashMap<String, (String, String)>,
-    /// 18.1: depth of enclosing `unsafe` regions; foreign calls gate on it.
+    // enclosing `unsafe` region depth (18.1)
     in_unsafe: usize,
-    /// 10.5 calling-up: while checking `method <class> <name>`, a call whose receiver is `myself` and whose resolution lands on THIS method must skip to the base chain's declaration.
-    /// `speak of myself` inside an override means the inherited method, not the override itself.
+    // enclosing arena names, innermost last (9.8)
+    arena_stack: Vec<String>,
+    // method being checked: `myself` calls skip it (calling up, 10.5)
     current_checked_name: Option<String>,
-    /// 10.6 interface tables: name → its requirement names.
-    /// Registered in pass 1 (order-free conformance); default bodies stay in the AST and are copied at class check time (pass 2) so no AST cloning is needed.
+    // interface name -> requirement names (10.6)
     interfaces: HashMap<String, Vec<String>>,
-    /// 10.6: each interface's default-bodied methods (name → decl) plus the decl spans.
-    /// Borrowed from the AST, so the copies a claiming class gets are checked straight from here (no AST cloning).
+    // interface default-bodied methods plus declaration spans (10.6)
     interface_defaults: HashMap<String, Vec<ast::FunctionDecl>>,
-    /// 10.5 inheritance chains: class → (its base class, the base name's span).
-    /// Method dispatch copy-redirects through the chain; inherited bodies still resolve to the class that declared them (no cloning).
+    // class -> (base class, base name span) (10.5)
     class_base: HashMap<String, (String, Span)>,
-    /// 10.6 conformance claims per class: `does`-names with their spans, so the order-free validation walk can point at the claiming line.
+    // class -> `does` claims with spans (10.6)
     class_ifaces: HashMap<String, Vec<(String, Span)>>,
-    /// Loop nesting depth (stop/next legality).
     loop_depth: usize,
-    /// §8.5 flow-sensitive narrowing: `(name, inner type)` pairs currently narrowed to a definite value by an enclosing `is nothing` branch.
-    /// Shadowed (pushed on branch entry, popped on exit) so nesting reads correctly.
-    /// HIR/MIR need no instruction: the underlying binding still holds the option at runtime, and every use here types as the inner T.
+    // names narrowed to the inner type by an `is nothing` branch (8.5)
     narrowed: Vec<(String, Type)>,
-    /// The kind of body currently being checked (give-back rules).
     current_body: Body,
-    /// Per-node types recorded while checking (keyed by node span).
     node_types: HashMap<Span, Type>,
-    /// Call span → callee-name span (LOM provenance anchors, 26.5).
     callee_spans: HashMap<Span, Span>,
-    /// Call spans that are flowing reads (`name of p`, `things at 2`), rebuilt as ordinary calls, but classified precisely for HIR.
     read_spans: HashSet<Span>,
-    /// Use span → declaration span (the editor's goto-def edge), recorded where the checker resolves a whole-run name to its binding.
     resolved_uses: HashMap<Span, Span>,
-    /// Displayed name → declaration span for callables.
-    /// The checker maps a function-value use to its declaration through this, so `make f equal to area` jumps to `area` and rename finds its uses.
+    // callable display name -> declaration span (goto-def, rename)
     function_spans: HashMap<String, Span>,
-    /// 17.3: exported C symbol -> the declaration that claimed it.
-    /// Two distinct Lagom names can mangle alike (`a b` and `a_b`), and a C symbol must name exactly one function.
+    // C symbol -> declaring function (17.3)
     exported_symbols: HashMap<String, Span>,
-    /// Checked block-lambda bodies (11.1), keyed by the lambda's span, the side table HIR reads to lower the block form into its synthetic function (§11.1: Lagom's lambda is a full function).
+    // generated C typedef -> declaring exported structure (17.3)
+    exported_struct_types: HashMap<String, Span>,
     lambda_bodies: HashMap<Span, Vec<CheckedStmt>>,
-    /// 14.2: whether a `start a task` ran before the current join point in this body, reset per function/test/script body.
-    /// `wait for all tasks` with no prior spawn is a misplaced join (E0390).
+    // whether a task spawned before the current join; join without spawn is E0390 (14.2)
     saw_spawn_in_body: bool,
-    /// The enclosing function's display name (for E0390's prose; empty = the top-level script body).
+    // function name for E0390
     current_fn_display: String,
     pub diags: Diagnostics,
 }
 
-// Entry point
 
 pub fn check(program: &Program, src: &str) -> CheckedProgram {
     let mut cx = Checker {
@@ -613,6 +574,7 @@ pub fn check(program: &Program, src: &str) -> CheckedProgram {
         param_modes: HashMap::new(),
         foreign_sites: HashMap::new(),
         in_unsafe: 0,
+        arena_stack: Vec::new(),
         current_checked_name: None,
         construction_depth: 0,
         interfaces: HashMap::new(),
@@ -630,6 +592,7 @@ pub fn check(program: &Program, src: &str) -> CheckedProgram {
         resolved_uses: HashMap::new(),
         function_spans: HashMap::new(),
         exported_symbols: HashMap::new(),
+        exported_struct_types: HashMap::new(),
         diags: Diagnostics::new(),
     };
     cx.install_builtins();
@@ -638,8 +601,7 @@ pub fn check(program: &Program, src: &str) -> CheckedProgram {
 }
 
 impl<'a> Checker<'a> {
-    /// The M0 standard surface (S-7/S-9/S-13) and the math table (G-9).
-    /// Polymorphic-shape builtins (`say`, `text`, `first`, `size`, …) are dispatched by name in `check_call`; the registered arity here is the common case used only for name resolution.
+    // standard builtins and math table (S-7, G-9); polymorphic names dispatch in check_call
     fn install_builtins(&mut self) {
         let add = |name: &str, cx: &mut Self| {
             cx.functions.insert(
@@ -679,10 +641,7 @@ impl<'a> Checker<'a> {
                 },
             );
         }
-        // M1 stdlib surface (§11.2 combinators, docs/07's student text set, §19.1 files/json modules).
-        // Arity registered here drives name resolution only; the type rules live in `check_resolved_call`'s dispatch table.
-        // Every name is derivable from the frozen call grammar: multi-word callees (`open file`, `json map`), the closed preposition set (`at`, `from`), and labeled `with` arguments.
-        // 14.2/14.3 task surface: `send` takes two arguments (the message and, via `to`, the channel); `receive` takes one (`from <ch>`).
+        // M1 stdlib: files, json, combinators, tasks; arity is for resolution only
         for name in ["send", "receive"] {
             add(name, self);
         }
@@ -698,8 +657,40 @@ impl<'a> Checker<'a> {
         for name in ["map", "keep", "combine", "split", "contains", "sort"] {
             add(name, self);
         }
-        // Two-argument builtins: their real arity participates in callee resolution (`say contains "hello" and "ell"` must route both args to `contains`, not leak them to `say`).
-        // `bigger`/`smaller` (G-27) are two-argument too: `say bigger of 3 and 4` routes `3` and `4` to the max call.
+        // M4 stdlib: the `text` module's extra text operations (`use text`).
+        for name in ["starts with", "ends with"] {
+            self.functions.insert(
+                name.to_string(),
+                Callable {
+                    params: vec![Type::Text, Type::Text],
+                    ret: Type::Boolean,
+                    can_fail: false,
+                    origin: Origin::Standard,
+                },
+            );
+        }
+        self.functions.insert(
+            "replace".to_string(),
+            Callable {
+                params: vec![Type::Text, Type::Text, Type::Text],
+                ret: Type::Text,
+                can_fail: false,
+                origin: Origin::Standard,
+            },
+        );
+        // raw memory and arena builtins (18.3/9.8)
+        for (name, nparams) in [("allocate", 1usize), ("deallocate", 1usize), ("load byte", 1usize), ("free all", 1usize)] {
+            self.functions.insert(
+                name.to_string(),
+                Callable {
+                    params: vec![Type::Error; nparams],
+                    ret: Type::Error,
+                    can_fail: false,
+                    origin: Origin::Standard,
+                },
+            );
+        }
+        // two-argument builtins need real arity for callee splitting
         for name in ["split", "contains", "combine", "bigger", "smaller"] {
             self.functions.insert(
                 name.to_string(),
@@ -711,7 +702,6 @@ impl<'a> Checker<'a> {
                 },
             );
         }
-        // File ops carry real arities (G-25 uses them to decide whether a one-run callee split's preps are positional arguments or reads).
         self.functions.insert(
             "open file".to_string(),
             Callable {
@@ -737,8 +727,7 @@ impl<'a> Checker<'a> {
                 },
             );
         }
-        // Network ops (M2's sockets/HTTP surface): same shape as the file ops.
-        // The can-fail set matches the dispatch below (`port` and `close` cannot fail).
+        // network ops; can-fail set matches the dispatch below
         for (name, nparams, fails) in [
             ("open listener", 1usize, true),
             ("open connection", 2usize, true),
@@ -785,8 +774,6 @@ impl<'a> Checker<'a> {
                 origin: Origin::Standard,
             },
         );
-        // `call f with x` applies a closure value (11.1).
-        // Type rules live in the dispatch table.
         self.functions.insert(
             "call".to_string(),
             Callable {
@@ -796,7 +783,31 @@ impl<'a> Checker<'a> {
                 origin: Origin::Standard,
             },
         );
-        // `number from text` and `decimal from text` can fail (D-39); nothing else in the standard surface does at M0.
+        // M4 stdlib batteries: csv, environment, time, testing, errors.
+        for (name, params, can_fail) in [
+            ("parse csv", vec![Type::Text], true),
+            ("csv text", vec![Type::List(Box::new(Type::List(Box::new(Type::Text))))], false),
+            ("environment variable", vec![Type::Text], false),
+            ("environment variables", vec![], false),
+            ("current time", vec![], false),
+            ("monotonic time", vec![], false),
+            ("utc time", vec![Type::Number], false),
+            ("ensure equal", vec![Type::Error, Type::Error], false),
+            ("ensure different", vec![Type::Error, Type::Error], false),
+            ("error", vec![Type::Text], false),
+            ("annotate error", vec![Type::Text, Type::Text], false),
+        ] {
+            self.functions.insert(
+                name.to_string(),
+                Callable {
+                    params,
+                    ret: Type::Error,
+                    can_fail,
+                    origin: Origin::Standard,
+                },
+            );
+        }
+        // number/decimal from text can fail (D-39)
         self.functions.get_mut("number").unwrap().can_fail = true;
         self.functions.get_mut("decimal").unwrap().can_fail = true;
     }
@@ -805,10 +816,24 @@ impl<'a> Checker<'a> {
         self.used_modules.iter().any(|m| m == module)
     }
 
-    // Program walk (two passes: signatures first, then bodies)
+    /// E0353: a module battery's names are visible only after `use <module>`.
+    fn require_module_used(&mut self, callee: &str, module: &str, span: Span) {
+        if !self.is_used(module) {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0353",
+                    format!("`{callee}` is in the `{module}` module — write `use {module}` at the top of the file."),
+                    span,
+                )
+                .with_fix(format!("use {module}"))
+                .with_fix_why("the name belongs to the module, and a module's functions are only in scope once the file uses it"),
+            );
+        }
+    }
+
+    // two passes: signatures, then bodies
 
     fn check_program(&mut self, program: &Program) -> CheckedProgram {
-        // Pass 1: register signatures (file-relative names, call order free, 7.13).
         for item in &program.items {
             match item {
                 ast::Item::Use(u) => self.register_use(u),
@@ -817,39 +842,34 @@ impl<'a> Checker<'a> {
                 ast::Item::Interface(i) => self.register_interface(i),
                 ast::Item::Kind(k) => self.register_kind(k),
                 ast::Item::TypeAlias(a) => self.register_type_alias(a),
-                // Signatures register after the alias table resolves (see below) so alias-typed params/returns are final.
                 ast::Item::Function(_) => {}
                 _ => {}
             }
         }
-        // Aliases resolve order-free (7.13): all raw targets are registered first, then each is flattened, so `a type called tally is a count` may precede `a type called count is a number`.
-        // Signatures register AFTER the table flattens, so alias-typed params/returns land in the callables fully resolved.
+        // aliases resolve order-free (7.13); signatures register after the table flattens
         self.resolve_alias_table();
         for item in &program.items {
             match item {
                 ast::Item::Function(f) => self.register_function_sig(f),
-                // 17.2: C declarations register as callables (so calls resolve) plus the symbol table the unsafe rule and the backend use.
+                // C declarations register callables and symbols (17.2)
                 ast::Item::CLibrary(c) => self.register_foreign(c),
-                // 16.2: functions declared in a comptime region are ordinary callables (the region may call them, and so may runtime code).
+                // comptime region functions are ordinary callables (16.2)
                 ast::Item::Comptime(c) => {
                     for f in &c.functions {
                         self.register_function_sig(f);
                     }
                 }
                 ast::Item::Class(c) => {
-                    // Methods are registered as the receiver-first functions they were parsed into (R-2): `method <class> <name>`.
+                    // methods register as receiver-first functions (R-2)
                     for (_, m) in &c.methods {
                         self.register_function_sig(m);
                     }
-                    // The finalizer likewise (10.4): `deinit <class>`, so its body checks with full call tables in place.
                     if let Some(d) = &c.deinit {
                         self.register_function_sig(d);
                     }
-                    // Constructions likewise (10.3): `construction <class>`.
                     for c2 in &c.constructions {
                         self.register_function_sig(c2);
-                        // The dispatch table: (class, function name, param names), for D-14's name-keyed clause lookup.
-                        // The Swift-rule counter seeds one zero per field; the body check counts `set`s against these.
+                        // construction clause dispatch: (class, function, params) and set counts (10.3)
                         let pnames = c2.params.iter().skip(1).map(|p| p.name.display()).collect();
                         self.ctor_clauses
                             .push((c.name.display(), c2.name.display(), pnames));
@@ -863,24 +883,17 @@ impl<'a> Checker<'a> {
                 _ => {}
             }
         }
-        // 11.3's built-in iteration protocol: `iterable` behaves like a registered interface whose only requirement is `give next`, so a class can `does iterable` and every claim-validation path is the ordinary one.
-        // The protocol's element type comes from the class's own `give next` (checked here, before bodies).
-        // The spec's "actually a value or done" phantom stays an open question; M2's executable subset reads the option surface (`a T?`), where `nothing` is the done marker.
+        // built-in iterable protocol: behaves like an interface with give next (11.3)
         self.interfaces
             .entry(ITERABLE_IFACE.to_string())
             .or_insert_with(|| vec![ITERABLE_METHOD.to_string()]);
-        // 10.5/10.6 header validation (after all signatures exist): `extends` targets exist, no inheritance cycles, and every `does` claim is satisfied by the class's methods, inherited methods, or the interface's own defaults.
-        // Inherited fields are prefixed into the subclass's field table here (backends index positionally).
+        // validate class headers after all signatures: extends chains, does claims, inherited fields (10.5/10.6)
         self.validate_class_headers();
-        // 11.3: the built-in protocol's shape checks.
-        // The seeded `iterable` interface names the requirement, and these checks own the shape.
+        // check the give next protocol's shape (11.3)
         self.validate_iterable_protocol();
-        // 12.3: the `iface <I> <m>` dispatch callables.
-        // The checker rewrites body-side method calls on constrained parameters to these.
-        // The signature is the interface's own declaration, but the receiver parameter takes the CONSTRAINT type (any conforming value) and the result can fail exactly when the underlying method can.
-        // Registered for every interface requirement, so a body may only dispatch what the interface actually promises (E0384 guards the rest).
+        // 12.3: register iface <I> <m> dispatch callables for every requirement
         self.register_iface_callables();
-        // Pass 2: check bodies.
+        // pass 2: bodies
         let mut items = Vec::new();
         for item in &program.items {
             match item {
@@ -889,7 +902,6 @@ impl<'a> Checker<'a> {
                     span: u.span,
                 }),
                 ast::Item::Function(f) => items.push(CheckedItem::Function(self.check_function(f))),
-                // 17.2: the C block has no body to check; its signatures ride to HIR/MIR so calls lower to foreign calls.
                 ast::Item::Comptime(c) => {
                     let mut functions = Vec::new();
                     for f in &c.functions {
@@ -903,7 +915,6 @@ impl<'a> Checker<'a> {
                         if let CheckedStmtKind::Make { name, value, .. } = &checked.kind {
                             let ty = value.ty.clone();
                             match ty {
-                                // A numeric literal is a number at the value level; export the concrete type.
                                 Type::NumericLit => exports.push((name.clone(), Type::Number)),
                                 _ if embeddable(&ty) => exports.push((name.clone(), ty)),
                                 Type::Error => self.diags.push(
@@ -969,8 +980,6 @@ impl<'a> Checker<'a> {
                         functions,
                     });
                 }
-                // 10.6: the interface itself produces no runtime item.
-                // Its defaults ride on conforming classes (copied above).
                 ast::Item::Interface(_) => {}
                 ast::Item::Class(c) => {
                     let cname = c.name.display();
@@ -983,12 +992,11 @@ impl<'a> Checker<'a> {
                     for (mname, m) in &c.methods {
                         methods.push((mname.display(), self.check_function(m)));
                     }
-                    // 10.6: copy in the defaults of every conformed interface that the class does not already implement (10.6: default methods included via `can` bodies).
-                    // The default body was checked-in-waiting as `method <interface> <name>`; it is emitted here under the class's method name with the receiver re-typed to the class, with no body cloning.
+                    // copy conformed interface defaults the class does not implement (10.6)
                     {
                         let owned: Vec<String> =
                             c.methods.iter().map(|(n, _)| n.display()).collect();
-                        // Gather every default being copied, across all conformed interfaces, so name collisions between two interfaces' defaults are visible before any copy is emitted.
+                        // gather copied defaults to check for name collisions
                         let mut candidates: Vec<(String, String, &ast::FunctionDecl)> = Vec::new();
                         for iname in c.does.iter().map(|n| n.display()) {
                             let defaults: Vec<(&ast::Name, &ast::FunctionDecl)> = program
@@ -1012,8 +1020,7 @@ impl<'a> Checker<'a> {
                                 candidates.push((iname.clone(), mname, fd));
                             }
                         }
-                        // 10.6 resolution: defaults collide when two conformed interfaces (or one, twice) implement the same requirement.
-                        // No default is more specific, so the checker refuses to pick and asks for the class's own method instead.
+                        // two conformed interfaces with the same default collide; ask for an explicit method (10.6)
                         let mut seen: Vec<(String, String)> = Vec::new();
                         let mut conflicting: Vec<String> = Vec::new();
                         for (iname, mname, _) in &candidates {
@@ -1059,7 +1066,6 @@ impl<'a> Checker<'a> {
                                     recv_ty: Some(Type::Struct(cname.clone())),
                                 }),
                             );
-                            // The copy joins the dispatch table (it was never registered under the interface's name).
                             self.param_modes.insert(
                                 format!("method {cname} {mname}"),
                                 fd.params.iter().map(|p| p.mode).collect(),
@@ -1081,7 +1087,7 @@ impl<'a> Checker<'a> {
                         self.check_ctor_body_initialization(c2, &cname);
                         constructions.push(self.check_function(c2));
                     }
-                    // 10.4: the finalizer body checks with R-20.3 armed: can-fail sites inside it are rejected (E0377).
+                    // finalizer body: can-fail sites rejected (E0377, R-20.3)
                     let deinit = c.deinit.as_ref().map(|d| {
                         let saved = self.in_deinit;
                         self.in_deinit = true;
@@ -1097,21 +1103,27 @@ impl<'a> Checker<'a> {
                         deinit,
                     });
                 }
-                ast::Item::Structure(s) => items.push(CheckedItem::Structure(CheckedStructure {
-                    name: s.name.display(),
-                    fields: s
-                        .fields
-                        .iter()
-                        .map(|f| {
-                            (
-                                f.name.display(),
-                                self.user_type((&f.ty).into()),
-                                f.name.span,
-                            )
-                        })
-                        .collect(),
-                    shared: Vec::new(),
-                })),
+                ast::Item::Structure(s) => {
+                    let sname = s.name.display();
+                    let c_layout = self.structs.get(&sname).and_then(|st| st.c_layout.clone());
+                    items.push(CheckedItem::Structure(CheckedStructure {
+                        name: sname,
+                        exported: s.exported,
+                        fields: s
+                            .fields
+                            .iter()
+                            .map(|f| {
+                                (
+                                    f.name.display(),
+                                    self.user_type((&f.ty).into()),
+                                    f.name.span,
+                                )
+                            })
+                            .collect(),
+                        shared: Vec::new(),
+                        c_layout,
+                    }));
+                }
                 ast::Item::Kind(k) => {
                     let name = k.name.display();
                     let variants: Vec<(String, Vec<(String, Type, Span)>, Span)> = k
@@ -1133,7 +1145,6 @@ impl<'a> Checker<'a> {
                         variants,
                     }))
                 }
-                // Aliases carry no runtime or HIR presence (transparent, 8.4): they were fully consumed by the type tables.
                 ast::Item::TypeAlias(_) => {}
                 ast::Item::Test(t) => items.push(CheckedItem::Test(self.check_test(t))),
                 ast::Item::Stmt(s) => {
@@ -1154,9 +1165,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// 12.3's shared vtable source: for every interface with at least one requirement, every class whose `does` claims satisfy it maps to the callee that implements the requirement for that class (own method, inherited through the base chain, or a copied default).
-    /// This is the same resolution 10.6 uses for dispatch on concrete receivers.
-    /// One table per interface, sorted by class name, consumed identically by both backends, which gives parity for body-side method dispatch.
+    /// Shared vtable source: interface -> [(class, method callee)] sorted by class (12.3).
     fn iface_dispatch_tables(&self) -> Vec<(String, Vec<(String, String)>)> {
         let mut out: Vec<(String, Vec<(String, String)>)> = Vec::new();
         let mut names: Vec<&String> = self.interfaces.keys().collect();
@@ -1189,7 +1198,19 @@ impl<'a> Checker<'a> {
         let module = u.module.display();
         if !matches!(
             module.as_str(),
-            "math" | "random" | "standard" | "files" | "json"
+            "math"
+                | "random"
+                | "standard"
+                | "files"
+                | "json"
+                | "text"
+                | "lists"
+                | "maps"
+                | "time"
+                | "errors"
+                | "testing"
+                | "csv"
+                | "environment"
         ) {
             self.diags.push(
                 Diagnostic::error(
@@ -1197,7 +1218,7 @@ impl<'a> Checker<'a> {
                     format!("There is no module called `{module}`."),
                     u.module.span,
                 )
-                .with_explanation("At M1 the modules are: `standard` (always in scope), `math`, `random`, `files`, and `json`.")
+                .with_explanation("The modules are: `standard` (always in scope), `math`, `random`, `text`, `lists`, `maps`, `files`, `json`, `csv`, `time`, `errors`, `testing`, and `environment`.")
                 .with_fix("use math"),
             );
         } else if !self.is_used(&module) {
@@ -1205,8 +1226,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// `a type called score is a number` (8.4), pass 1: record the raw target under the alias name (resolution flattens chains afterwards).
-    /// Duplicate names are a teaching error (E0371); an alias that shadows a real type (structure/kind) is E0372.
+    /// Record a raw alias target; duplicate or shadowing names are E0371/E0372 (8.4).
     fn register_type_alias(&mut self, a: &ast::TypeAliasDecl) {
         let name = a.name.display();
         if self.aliases.contains_key(&name)
@@ -1229,19 +1249,15 @@ impl<'a> Checker<'a> {
         self.aliases.insert(name, (&a.ty).into());
     }
 
-    /// Flatten the alias table (order-free resolution, 7.13): every target resolves to a fully-resolved type with cycle detection.
-    /// A cycle (`a type called a is a b` + `a type called b is a a`) is a teaching error (E0372, the self-reference rule applied transitively), and the cyclic aliases are removed.
-    /// Uses of them then report the unknown type name, the actual root cause.
+    /// Flatten alias chains with cycle detection; cycles are E0372 and removed.
     fn resolve_alias_table(&mut self) {
-        // Spans for cycle diagnostics (borrowed from the AST during pass 1).
         let alias_spans: HashMap<String, Span> = self.pending_alias_spans.drain().collect();
         let raw: Vec<(String, Type)> = self
             .aliases
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        // Unknown targets (E0373): the words after `is a` must name a type that exists: a builtin, a structure, a kind, or another alias.
-        // Diagnosed on the alias line, where the mistake is; the alias is removed so its uses report the unknown name, not a phantom type.
+        // unknown alias targets are E0373; remove the alias so uses report the real name
         let mut unknown: Vec<String> = Vec::new();
         for (name, ty) in &raw {
             if let Some(missing) = unknown_alias_ref(ty, &raw) {
@@ -1276,7 +1292,6 @@ impl<'a> Checker<'a> {
             }
         }
         if !cyclic.is_empty() {
-            // Diagnose every alias on the cycle, deduped.
             let mut seen: Vec<String> = Vec::new();
             for name in &cyclic {
                 if seen.contains(name) {
@@ -1305,8 +1320,6 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Walk one alias to its fully-resolved type.
-    /// `stack` is the chain of names being resolved; re-visiting one is the cycle.
     fn resolve_one_alias(
         &self,
         name: &str,
@@ -1321,7 +1334,7 @@ impl<'a> Checker<'a> {
             return Err(());
         }
         let Some((_, ty)) = raw.iter().find(|(n, _)| n == name) else {
-            // Not an alias: the name must denote a structure or kind (the registration check already ruled out unknown names, so anything else is an earlier-error recovery; error type is fine).
+            // structure or kind name (unknown names were already reported)
             return Ok(Type::Struct(name.to_string()));
         };
         stack.push(name.to_string());
@@ -1330,7 +1343,6 @@ impl<'a> Checker<'a> {
         Ok(out)
     }
 
-    /// Resolve every alias reference inside one raw target type.
     fn resolve_type_alias_refs(
         &self,
         t: Type,
@@ -1374,7 +1386,7 @@ impl<'a> Checker<'a> {
 
     fn register_function_sig(&mut self, f: &ast::FunctionDecl) {
         let name = f.name.display();
-        // Kinds are registered in this same pass; rewrite kind-typed params when the kind declaration precedes the function (7.13: order-free file resolution is repaired by the same rewrite in check_function).
+        // rewrite kind-typed params when the kind appears later (7.13)
         let params: Vec<Type> = f
             .params
             .iter()
@@ -1405,17 +1417,16 @@ impl<'a> Checker<'a> {
                 origin: Origin::User,
             },
         );
-        // 9.6: transfer modes ride with the signature, and the runtime erases them (tiers differ in cost, not results).
+        // 9.6: transfer modes are checked here, erased at runtime
         self.param_modes.insert(
             name.clone(),
             f.params.iter().map(|p| p.mode).collect(),
         );
-        // The editor's goto-def/rename edge: a name used as a *function value* (11.1's first-class form) resolves to this declaration.
+        // function-value uses resolve to this declaration (goto-def/rename)
         self.function_spans.insert(name, f.name.span);
     }
 
-    /// 17.2: register a `from the C library` block.
-    /// The declared names join the one callable namespace (a C name may not shadow a Lagom function), and each keeps its library + C symbol for the runtime and the `unsafe` gate.
+    /// Register a C library block: callables plus library and symbol mapping (17.2).
     fn register_foreign(&mut self, c: &ast::CLibraryDecl) {
         for f in &c.functions {
             let name = f.name.display();
@@ -1475,17 +1486,259 @@ impl<'a> Checker<'a> {
                 )
             })
             .collect();
+        let c_layout = if s.is_c || s.exported {
+            Some(self.build_c_layout(s))
+        } else {
+            for f in &s.fields {
+                if matches!(f.ty, TypeExpr::FixedNumber { .. } | TypeExpr::FixedDecimal { .. }) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0432",
+                            format!(
+                                "`{}` uses the fixed-size type {}, but fixed-size types are only allowed in a `C structure`.",
+                                f.name.display(),
+                                f.ty.display()
+                            ),
+                            f.name.span,
+                        )
+                        .with_explanation(
+                            "Fixed-width C types describe a byte layout. Declare the container as `C structure …` so the layout is fixed and checked, and access it inside `unsafe because …` or `within owning`.",
+                        )
+                        .with_fix("C structure name"),
+                    );
+                }
+            }
+            None
+        };
         self.structs.insert(
-            name,
+            name.clone(),
             CheckedStructure {
                 name: s.name.display(),
                 fields: fields.clone(),
                 shared: Vec::new(),
+                c_layout,
+                exported: s.exported,
             },
         );
+        if s.exported {
+            self.validate_export_structure(s, &name);
+        }
     }
 
-    /// `class` registration (10.2): the field table (checked like a structure's) plus the class-name collision rule: one namespace with structures, functions, and kinds.
+    /// 17.3/M4: exported structures share C's ordinary identifier namespace with
+    /// exported functions, and each field needs a unique usable C member name.
+    fn validate_export_structure(&mut self, s: &ast::StructureDecl, name: &str) {
+        let cname = lagom_ast::c_export_struct_symbol(name);
+        if let Some(reason) = reserved_c_symbol(&cname) {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0418",
+                    format!("`{cname}` is reserved for the generated library surface."),
+                    s.name.span,
+                )
+                .with_explanation(format!(
+                    "The exported structure `{name}` would generate the C type `{cname}`. {reason}, so a C header and library that contains both cannot be compiled or linked."
+                ))
+                .with_fix("rename the exported structure"),
+            );
+        } else if let Some(previous) = self
+            .exported_struct_types
+            .get(&cname)
+            .or_else(|| self.exported_symbols.get(&cname))
+        {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0419",
+                    format!("Two exported declarations would both become the C name `{cname}`."),
+                    s.name.span,
+                )
+                .with_explanation(
+                    "A C typedef and a C function share one identifier namespace, and exported structure names become `lagom_<words>` — the same spelling as a `lagom_<words>` export function. Rename one declaration so every generated C name is distinct.",
+                )
+                .with_note(format!("the other declaration is at byte {}", previous.start))
+                .with_fix("rename the exported structure"),
+            );
+        }
+        self.exported_struct_types.insert(cname, s.name.span);
+        let mut seen_fields: HashMap<String, Span> = HashMap::new();
+        for (j, f) in s.fields.iter().enumerate() {
+            let raw = f.name.display();
+            let cfield = lagom_ast::c_identifier(&raw, &format!("f{j}"));
+            if let Some(previous) = seen_fields.insert(cfield.clone(), f.name.span) {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0419",
+                        format!(
+                            "Two fields of exported structure `{name}` would both become the C member `{cfield}`."
+                        ),
+                        f.name.span,
+                    )
+                    .with_explanation(
+                        "A C member name turns each field's words into underscores, so `foo bar` and `foo_bar` become the same member; a C/C++ keyword or digit-leading name also falls back to `f<index>`. Rename one field so the generated struct has one member per field.",
+                    )
+                    .with_note(format!("the other field is at byte {}", previous.start))
+                    .with_fix("rename one of the fields"),
+                );
+            }
+            if matches!(&f.ty, TypeExpr::FixedNumber { signed: false, bits: 64 }) {
+                self.diags.push(
+                    Diagnostic::error(
+                        "E0416",
+                        format!(
+                            "`{}` has type unsigned 64 bit number, which cannot cross the C boundary in an exported structure.",
+                            f.name.display()
+                        ),
+                        f.name.span,
+                    )
+                    .with_explanation(
+                        "Lagom's `number` is signed 64-bit, so a C `uint64_t` value above 9223372036854775807 has no exact Lagom value. Use `signed 64 bit number`, or an unsigned 8/16/32-bit field, in an exported structure; keep `unsigned 64 bit number` in a non-exported `C structure` when only the layout is needed.",
+                    )
+                    .with_fix("change the field to signed 64 bit number"),
+                );
+            }
+        }
+    }
+
+    /// Compute a C structure's byte layout (17.3).
+    fn build_c_layout(&mut self, s: &ast::StructureDecl) -> CLayout {
+        for (label, val) in [("packed", s.packed), ("aligned", s.align)] {
+            if let Some(n) = val {
+                if n < 1 || n > 4096 || !(n as u64).is_power_of_two() {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0433",
+                            format!("A C structure {label} size must be a positive power of two (1, 2, 4, 8, …), not {n}."),
+                            s.name.span,
+                        )
+                        .with_explanation("C layouts align fields to power-of-two byte boundaries; `is packed to 1 byte` and `is aligned to 8 bytes` are examples."),
+                    );
+                }
+            }
+        }
+        if s.exported && s.packed.is_some() && s.align.is_some() {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0433",
+                    format!(
+                        "Exported structure `{}` cannot combine packing with explicit alignment.",
+                        s.name.display()
+                    ),
+                    s.name.span,
+                )
+                .with_explanation("The C ABI header and Rust bridge represent a plain packed or explicitly aligned layout; combining both has no portable representation.")
+                .with_fix("keep either the packing clause or the alignment clause"),
+            );
+        }
+        if s.fields.is_empty() {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0433",
+                    format!("C structure `{}` needs at least one field.", s.name.display()),
+                    s.name.span,
+                )
+                .with_explanation("A C structure's layout is built from its fields; give it at least one fixed-size field."),
+            );
+        }
+        let mut offset: i64 = 0;
+        let mut max_natural: i64 = 1;
+        let mut fields: Vec<CFieldLayout> = Vec::new();
+        for f in &s.fields {
+            let (kind, size, natural) = match &f.ty {
+                TypeExpr::FixedNumber { signed, bits } => {
+                    if !matches!(*bits, 8 | 16 | 32 | 64) {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0433",
+                                format!("C integers are 8, 16, 32, or 64 bits wide, not {bits}."),
+                                f.name.span,
+                            )
+                            .with_explanation("The fixed-width C integer types are `unsigned 8 bit number`, `unsigned 16 bit number`, `unsigned 32 bit number`, `unsigned 64 bit number`, and the same widths with `signed`."),
+                        );
+                        (CFieldKind::Unsigned(8), 1, 1)
+                    } else {
+                        let b = *bits as u32;
+                        (
+                            if *signed { CFieldKind::Signed(b) } else { CFieldKind::Unsigned(b) },
+                            (*bits / 8) as i64,
+                            (*bits / 8) as i64,
+                        )
+                    }
+                }
+                TypeExpr::FixedDecimal { bits } => {
+                    if !matches!(*bits, 32 | 64) {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0433",
+                                format!("C decimals are 32 or 64 bits wide, not {bits}."),
+                                f.name.span,
+                            )
+                            .with_explanation("The fixed-width C decimal types are `a 32 bit decimal` and `a 64 bit decimal`."),
+                        );
+                        (CFieldKind::Decimal(32), 4, 4)
+                    } else {
+                        (CFieldKind::Decimal(*bits as u32), (*bits / 8) as i64, (*bits / 8) as i64)
+                    }
+                }
+                // An `export structure` may spell C's own scalar field types directly.
+                TypeExpr::CNumber if s.exported => (CFieldKind::Signed(64), 8, 8),
+                TypeExpr::CDecimal if s.exported => (CFieldKind::Decimal(64), 8, 8),
+                other => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0433",
+                            format!(
+                                "`{}` has type {}, but a C structure's fields need fixed-size C types: `unsigned 8/16/32/64 bit number`, `signed 8/16/32/64 bit number`, or `a 32/64 bit decimal`.",
+                                f.name.display(),
+                                other.display()
+                            ),
+                            f.name.span,
+                        )
+                        .with_explanation("Every field of a `C structure` has a known byte width and alignment, so it must be a fixed-size integer or decimal type."),
+                    );
+                    (CFieldKind::Unsigned(8), 1, 1)
+                }
+            };
+            let field_align = match s.packed {
+                Some(p) if p >= 1 => natural.min(p).max(1),
+                _ => natural.max(1),
+            };
+            offset = round_up(offset, field_align);
+            fields.push(CFieldLayout {
+                name: f.name.display(),
+                offset,
+                size,
+                kind,
+            });
+            offset += size;
+            max_natural = max_natural.max(natural);
+        }
+        let base_align = match s.packed {
+            Some(p) if p >= 1 => max_natural.min(p).max(1),
+            _ => max_natural.max(1),
+        };
+        let struct_align = match s.align {
+            Some(a) if a >= 1 => {
+                if a < base_align {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0433",
+                            format!(
+                                "`is aligned to {a} bytes` is smaller than the structure's natural alignment of {base_align} bytes.",
+                            ),
+                            s.name.span,
+                        )
+                        .with_explanation("A structure's alignment cannot be weaker than the alignment its fields require."),
+                    );
+                }
+                a
+            }
+            _ => base_align,
+        };
+        let size = round_up(offset, struct_align.max(1));
+        CLayout { size, align: struct_align, packed: s.packed, fields }
+    }
+
+    /// Register a class: field table plus name collision check (10.2).
     fn register_class(&mut self, c: &ast::ClassDecl) {
         let name = c.name.display();
         if self.structs.contains_key(&name) || self.classes.contains_key(&name) {
@@ -1496,9 +1749,9 @@ impl<'a> Checker<'a> {
             ));
             return;
         }
-        // 10.5/10.6: record the base link and the conformance claims now; validation (base exists, no cycles, requirements met) runs once every interface and class is registered, order-free, like alias resolution.
+        // record base and does claims; validated once all classes register
         if let Some(base) = &c.extends {
-            // Recorded unconditionally: self-`extends` is the trivial cycle, and validate_class_headers's chain walk reports it.
+            // unconditional; the chain walk reports self-extends
             self.class_base
                 .insert(name.clone(), (base.display(), base.span));
         }
@@ -1527,13 +1780,13 @@ impl<'a> Checker<'a> {
                 name: c.name.display(),
                 fields,
                 shared,
+                c_layout: None,
+                exported: false,
             },
         );
     }
 
-    /// 10.6 interface registration: the requirement names (every `can` line, body or not).
-    /// 12.3's `iface <I> <m>` callables: the vtable call's static signature.
-    /// Every interface requirement gets one, so body-side dispatch on a constrained parameter resolves through the ordinary sig path (arity, argument types, failure) exactly like any other call.
+    /// Register interface requirements and their 12.3 dispatch signatures.
     fn register_iface_callables(&mut self) {
         let entries: Vec<(String, Vec<String>)> = self
             .interfaces
@@ -1542,12 +1795,11 @@ impl<'a> Checker<'a> {
             .collect();
         for (iname, reqs) in entries {
             for r in reqs {
-                // The interface's own default declaration carries the real signature (a requirement with no body has the receiver plus whatever `takes` clauses the frozen grammar allowed; only the receiver is knowable without a body).
+                // default declaration carries the real signature; the receiver is re-typed later
                 let decl_name = format!("method {iname} {r}");
                 let sig = self.functions.get(&decl_name).cloned();
                 let callable = match sig {
                     Some(mut c) => {
-                        // Re-type the receiver to the constraint.
                         if !c.params.is_empty() {
                             c.params[0] = Type::Iface(iname.clone());
                         }
@@ -1571,8 +1823,7 @@ impl<'a> Checker<'a> {
 
     fn register_interface(&mut self, i: &ast::InterfaceDecl) {
         let name = i.name.display();
-        // 11.3: `iterable` names the built-in protocol.
-        // A student interface with that name would collide with the seeded one, and two tables cannot both own the claims.
+        // the built-in iterable name cannot be redeclared (11.3)
         if name == ITERABLE_IFACE {
             self.diags.push(
                 Diagnostic::error(
@@ -1595,14 +1846,14 @@ impl<'a> Checker<'a> {
         }
         let reqs: Vec<String> = i.methods.iter().map(|(n, _)| n.display()).collect();
         self.interfaces.insert(name.clone(), reqs);
-        // 10.6: default bodies (`can <name>` WITH a body on the interface) satisfy the requirement for any claiming class.
+        // interface default bodies satisfy the requirement for any claiming class (10.6)
         let defaults: Vec<ast::FunctionDecl> = i
             .methods
             .iter()
             .filter_map(|(_, d)| d.as_ref().cloned())
             .collect();
         if !defaults.is_empty() {
-            // The default's signature registers under the interface's own method name (`method <iface> <name>`) so the 12.3 `iface <I> <m>` dispatch callable can borrow its real shape (the copy to a conforming class re-types the receiver later).
+            // defaults register as method <iface> <name> to borrow the signature (12.3)
             for d in &defaults {
                 self.register_function_sig(d);
             }
@@ -1610,10 +1861,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// 10.5/10.6 header validation, run once everything is registered: each `does` claim names an interface the class's own methods (plus the interface's defaults, plus inherited methods) satisfy, and each `extends` names a class without a cycle.
-    /// 11.3: a class that `does iterable` must own a `give next` whose return is an option (`a T?`, where `nothing` is the done marker) and which does not fail.
-    /// The poll rides ordinary call machinery in a place `attempt` cannot wrap.
-    /// A missing `give next` is E0378's job (the claim pass reports it); this pass owns the shape.
+    /// Check class headers: extends chains, does claims, and the iterable give next shape (10.5/10.6/11.3).
     fn validate_iterable_protocol(&mut self) {
         let claims = self.class_ifaces.clone();
         for (cname, ifaces) in &claims {
@@ -1698,7 +1946,7 @@ impl<'a> Checker<'a> {
                 let mut missing: Option<String> = None;
                 for r in &reqs {
                     let own = self.functions.contains_key(&format!("method {cname} {r}"));
-                    // 10.6: a requirement with a default body on the interface itself counts as already written.
+                    // a default body on the interface satisfies the requirement
                     let default = self.interface_defaults.get(iname).map_or(false, |ds| {
                         ds.iter().any(|d| {
                             d.name
@@ -1734,7 +1982,6 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        // `extends` targets exist (E0380).
         let bases = self.class_base.clone();
         for (cname, (bname, bspan)) in &bases {
             if !self.classes.contains_key(bname) {
@@ -1752,7 +1999,6 @@ impl<'a> Checker<'a> {
                 );
             }
         }
-        // No inheritance cycles (10.5 is single inheritance, so a cycle is a chain back to the class itself).
         let names: Vec<String> = self.classes.keys().cloned().collect();
         for cname in &names {
             let mut cur = cname.clone();
@@ -1775,9 +2021,7 @@ impl<'a> Checker<'a> {
                 cur = next;
             }
         }
-        // 10.5: prefix-copy inherited construction clauses too.
-        // Building a subclass with the base's clause dispatches through it (D-14 name matching then reads the subclass's merged field table).
-        // The subclass's own clause with the same function name wins.
+        // prefix-copy inherited construction clauses (10.5)
         let names: Vec<String> = self.classes.keys().cloned().collect();
         for cname in &names {
             let own: Vec<String> = self
@@ -1807,15 +2051,13 @@ impl<'a> Checker<'a> {
                 self.ctor_clauses.push((cname.clone(), f, pn));
             }
         }
-        // 10.5: prefix-copy inherited fields into each subclass's field table (base fields first, then the class's own).
-        // Backends index positionally, so the object layout must be complete at check time; field writes in base-class bodies keep indexing the shared prefix (same names, same relative positions).
+        // prefix-copy inherited fields so positional layout matches (10.5)
         let names: Vec<String> = self.classes.keys().cloned().collect();
         for cname in &names {
             let (inherited, mut inherited_shared): (Vec<(String, Type, Span)>, Vec<String>) = {
                 let mut acc: Vec<(String, Type, Span)> = Vec::new();
                 let mut chain: Vec<String> = Vec::new();
                 let mut cur = cname.clone();
-                // Bounded like the cycle walk above: a (already-reported) inheritance loop must not hang the field copy.
                 let mut hops = 0usize;
                 while hops <= self.class_base.len() {
                     match self.class_base.get(&cur) {
@@ -1834,7 +2076,7 @@ impl<'a> Checker<'a> {
                         shared.extend(fields.shared.iter().cloned());
                     }
                 }
-                // 14.4: a subclass's methods hold the guard on inherited shared fields too, so the shared-name list merges with the table.
+                // inherited shared fields merge into the subclass list (14.4)
                 (acc, shared)
             };
             if !inherited.is_empty() {
@@ -1854,9 +2096,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// `kind` registration (7.12).
-    /// A kind name is distinct from structure names (one namespace for user types in the student surface would be friendlier, but the frozen grammar keys constructions on the shape of the line, not the name, so keeping two tables mirrors that).
-    /// A variant name may not collide with another variant of the same kind.
+    /// Register a kind; variants must be unique within a kind (7.12).
     fn register_kind(&mut self, k: &ast::KindDecl) {
         let name = k.name.display();
         if self.kinds.contains_key(&name) || self.structs.contains_key(&name) {
@@ -1899,7 +2139,6 @@ impl<'a> Checker<'a> {
         );
     }
 
-    /// Field types of one variant of one kind.
     fn variant_fields(&self, kind: &str, variant: &str) -> Option<Vec<(String, Type)>> {
         self.kinds
             .get(kind)
@@ -1907,17 +2146,14 @@ impl<'a> Checker<'a> {
             .map(|(_, fs, _)| fs.iter().map(|(n, t, _)| (n.clone(), t.clone())).collect())
     }
 
-    /// Does the user-type name denote a kind?
-    /// Builtins pass through; only a `Type::Struct(name)` whose name is a registered `kind` is rewritten.
+    /// Rewrite a kind name parsed as Struct into Type::Kind.
     fn user_type(&self, t: Type) -> Type {
         match t {
-            // Type aliases (8.4) are transparent: the alias name resolves to its fully-resolved real type (the table was resolved after registration, so chains are already flat and the recursion terminates).
-            // Shadowing a structure/kind name is diagnosed at registration, so a raw `Type::Struct(name)` here is a real struct/kind reference, never an alias.
+            // aliases are flattened; shadowing is diagnosed at registration
             Type::Struct(name) if self.aliases.contains_key(&name) => {
                 self.aliases.get(&name).cloned().unwrap_or(Type::Error)
             }
             Type::Struct(name) if self.kinds.contains_key(&name) => Type::Kind(name),
-            // Alias/kind references resolve at any depth: `a list of score` and `a list of shape` are types the same way their elements are.
             Type::List(e) => Type::List(Box::new(self.user_type(*e))),
             Type::Map(k, v) => {
                 Type::Map(Box::new(self.user_type(*k)), Box::new(self.user_type(*v)))
@@ -1934,8 +2170,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// 10.3's Swift rule, enforced on the clause body (the direct field-initialization spelling checks its own at the construction site): every field must be set exactly once before the implicit `gives back myself` runs.
-    /// "Set twice" is the same bug in both spellings; "missing" reports which fields the body never set.
+    /// Swift rule for construction clauses: every field set exactly once (10.3).
     fn check_ctor_body_initialization(&mut self, f: &ast::FunctionDecl, cname: &str) {
         let Some(def) = self.classes.get(cname).cloned() else {
             return;
@@ -1949,10 +2184,7 @@ impl<'a> Checker<'a> {
             let Stmt::Set { target, .. } = stmt else {
                 continue;
             };
-            // Two accepted shapes (both spellings set a field):
-            //   `set <field> of myself to …` (the explicit form)
-            //   `set <field> to …`           (the implicit-receiver form)
-            // (10.2: bare field names in method/construction bodies read and write the receiver's fields).
+            // field targets: `set <field> of myself to …` or `set <field> to …`
             let fname: Option<String> = if target.accessors.len() == 1 {
                 match target.accessors.first() {
                     Some(Accessor::Of { field, .. }) if field.display() == receiver => {
@@ -1998,7 +2230,6 @@ impl<'a> Checker<'a> {
                         *fspan,
                     )
                     .with_fix(format!("set {n} of myself to …"))
-                    // The fix-why states the invariant, distinct from the what-happens explanation above it.
                     .with_fix_why(
                         "every field needs a value before any method can run — the object would otherwise be read before it was whole",
                     )
@@ -2021,7 +2252,6 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Overrides applied when checking a function: a re-targeted name (10.6's default-body copy lands under the class's method name) and/or a re-typed receiver (`myself` becomes the conforming class).
     fn check_function_with(
         &mut self,
         f: &ast::FunctionDecl,
@@ -2053,12 +2283,10 @@ impl<'a> Checker<'a> {
         self.current_returns = ret.clone();
         self.current_can_fail = f.can_fail;
         self.current_body = Body::Function;
-        // 14.2: each function is its own task region.
-        // The join-needs-spawn flag resets here and after every nested body check.
+        // each function is its own task region
         self.current_fn_display = f.name.display();
         self.saw_spawn_in_body = false;
-        // 10.2: a receiver-first function is a method.
-        // Bare field names in the body read the receiver's fields, typed by the (possibly overridden) receiver type.
+        // receiver-first function: bare field names read the receiver (10.2)
         let saved_method_class = self.current_method_class.take();
         if let Some(p) = params.first() {
             if let Type::Struct(s) = &p.ty {
@@ -2067,8 +2295,7 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        // 10.5's calling-up note: inside an override, `speak of myself` means the BASE's method.
-        // The checked method's full name tells the call resolver which `method <class> <name>` callee to skip.
+        // inside an override, `myself` calls resolve to the base method (10.5)
         let saved_checked = self.current_checked_name.take();
         let eff_name = ov
             .and_then(|o| o.name.as_ref())
@@ -2078,15 +2305,12 @@ impl<'a> Checker<'a> {
             self.current_checked_name = Some(eff_name);
         }
         self.push_scope();
-        // §7.0.3: rejecting a parameter that prefix-shadows an existing name happens at declaration time.
-        // Parameters live in the function scope.
+        // parameters live in function scope; prefix-shadowing is rejected in declare (7.0.3)
         for p in &params {
             self.declare(&p.name, p.ty.clone(), false, f.span);
         }
         let body = self.check_block_stmts(&f.body);
-        // 9.6/R-7: a borrow is a loan for the call, never a gift.
-        // The direct escape (`gives back <a borrowed parameter>`) is refused.
-        // The full escape analysis is the M4 INVESTIGATE item, and the workaround ladder (owned copy / ARC'd class / continuation) is documented.
+        // borrowed params cannot be returned directly (R-7; full escape analysis is M4)
         let borrowed: Vec<String> = f
             .params
             .iter()
@@ -2149,8 +2373,19 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// 17.3: an exported function's signature must be expressible in the C bridge this build ships.
-    /// The rules are checked once, at declaration time, so a C caller never sees a symbol the compiler guessed at.
+    /// 17.3/M4: a type that may cross the C ABI boundary.
+    fn export_boundary_type(&self, ty: &Type) -> bool {
+        match ty {
+            Type::CNumber | Type::CDecimal | Type::CString => true,
+            Type::Struct(name) => self
+                .structs
+                .get(name)
+                .is_some_and(|s| s.exported && s.c_layout.is_some()),
+            _ => false,
+        }
+    }
+
+    /// Exported functions must fit the C bridge's types (17.3).
     fn validate_export_signature(&mut self, f: &ast::FunctionDecl, params: &[Type]) {
         let name = f.name.display();
         if f.can_fail {
@@ -2193,7 +2428,7 @@ impl<'a> Checker<'a> {
                     .with_fix("pass the value by copying (remove the mode word)"),
                 );
             }
-            if !matches!(ty, Type::CNumber | Type::CDecimal | Type::CString) {
+            if !self.export_boundary_type(ty) {
                 self.diags.push(
                     Diagnostic::error(
                         "E0416",
@@ -2204,7 +2439,7 @@ impl<'a> Checker<'a> {
                         p.span,
                     )
                     .with_explanation(
-                        "The exported interface carries C's scalar and string types: `C number` (int64_t), `C decimal` (double), and `C string` (const char *). Lists, maps, options, structures, and classes have no agreed C layout.",
+                        "The exported interface carries C's scalar and string types: `C number` (int64_t), `C decimal` (double), `C string` (const char *), and `export structure` types with a fixed C layout. Lists, maps, options, plain structures, and classes have no agreed C layout.",
                     )
                     .with_fix("takes a C number called n"),
                 );
@@ -2213,7 +2448,7 @@ impl<'a> Checker<'a> {
         if let Some(ret) = &f.returns {
             let ty: Type = ret.into();
             let ty = self.user_type(ty);
-            if !matches!(ty, Type::CNumber | Type::CDecimal | Type::CString) {
+            if !self.export_boundary_type(&ty) {
                 self.diags.push(
                     Diagnostic::error(
                         "E0416",
@@ -2221,7 +2456,7 @@ impl<'a> Checker<'a> {
                         f.span,
                     )
                     .with_explanation(
-                        "The exported interface carries C's scalar and string types: `C number` (int64_t), `C decimal` (double), and `C string` (char * owned by the caller). Lists, maps, options, structures, and classes have no agreed C layout.",
+                        "The exported interface carries C's scalar and string types: `C number` (int64_t), `C decimal` (double), `C string` (char * owned by the caller), and `export structure` types with a fixed C layout. Lists, maps, options, plain structures, and classes have no agreed C layout.",
                     )
                     .with_fix("returns a C string"),
                 );
@@ -2251,6 +2486,21 @@ impl<'a> Checker<'a> {
                     "The generated header must parse as C and C++. A name beginning with an underscore is reserved to the C implementation, and a language keyword cannot name a function.",
                 )
                 .with_fix("rename the exported function (a `lagom_` prefix works)"),
+            );
+        } else if let Some(previous) = self.exported_struct_types.get(&symbol) {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0419",
+                    format!(
+                        "The exported function `{name}` and an exported structure would both become the C name `{symbol}`."
+                    ),
+                    f.name.span,
+                )
+                .with_explanation(
+                    "A C typedef and a C function share one identifier namespace. Exported structures become `lagom_<words>` typedefs, so an exported function with that same C symbol collides with the type in the generated header.",
+                )
+                .with_note(format!("the other declaration is at byte {}", previous.start))
+                .with_fix("rename the exported function or the exported structure"),
             );
         } else if let Some(previous) = self.exported_symbols.insert(symbol.clone(), f.name.span) {
             self.diags.push(
@@ -2293,7 +2543,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    // Scopes & declarations
+    // scopes
 
     fn push_scope(&mut self) {
         self.scopes.push(Scope {
@@ -2306,13 +2556,11 @@ impl<'a> Checker<'a> {
         self.scopes.pop();
     }
 
-    /// Declare a binding in the current scope.
-    /// §7.0.3: if the new name is a prefix of (or has as a prefix) an existing name in this scope, the declaration is rejected, because greedy resolution would be ambiguous.
+    /// Declare a binding; prefix-ambiguous names are rejected (7.0.3).
     fn declare(&mut self, name: &str, ty: Type, mutable: bool, span: Span) {
         let scope = self.scopes.last_mut().expect("scope stack never empty");
-        // Exact redeclaration.
         if let Some(existing) = scope.bindings.get(name) {
-            // §13.1: shadowing the attempt-bound names (`problem`/`result`) inside their branches is allowed with a student-layer lint.
+            // shadowing problem/result is a lint, not an error (13.1)
             let is_attempt_name = matches!(name, "problem" | "result");
             if is_attempt_name {
                 self.diags.push(
@@ -2323,7 +2571,6 @@ impl<'a> Checker<'a> {
                     )
                     .with_note(String::from("a different name would read more clearly")),
                 );
-                // The shadowing binding wins inside this scope.
                 scope
                     .bindings
                     .insert(name.to_string(), Binding { ty, mutable, span, moved: false });
@@ -2339,7 +2586,7 @@ impl<'a> Checker<'a> {
             );
             return;
         }
-        // Prefix ambiguity (7.0.3): `top` vs `top score`.
+        // prefix clash (7.0.3): `top` vs `top score`
         let prefix_clash = scope.bindings.keys().any(|k| {
             k.starts_with(&(name.to_string() + " ")) || name.starts_with(&(k.clone() + " "))
         });
@@ -2369,8 +2616,7 @@ impl<'a> Checker<'a> {
         scope.order.push(name.to_string());
     }
 
-    /// 9.6's move rule, in the student-readable register: an `owned` parameter takes the value from the caller, so the caller may not use it again.
-    /// The check is flow-insensitive in this slice (a move in one branch marks the binding for the rest of the scope), which is the conservative reading, pending the M4 borrow-escape investigation (R-7).
+    /// The caller used a binding already moved into an `owned` parameter (9.6).
     fn moved_diagnostic(&self, name: &str, span: Span) -> Diagnostic {
         Diagnostic::error(
             "E0404",
@@ -2389,8 +2635,7 @@ impl<'a> Checker<'a> {
         .with_note("If the later use is the point, pass a `borrowed` parameter instead of `owned`.")
     }
 
-    /// Mark a caller binding as moved; `false` when it was already moved.
-    /// A name that is not a plain binding (a literal, a field read, a temporary) needs no tracking and returns `true`.
+    /// Returns false if already moved; non-binding names are ignored.
     fn mark_moved(&mut self, name: &str) -> bool {
         for scope in self.scopes.iter_mut().rev() {
             if let Some(b) = scope.bindings.get_mut(name) {
@@ -2405,7 +2650,7 @@ impl<'a> Checker<'a> {
     }
 
     fn lookup(&self, name: &str) -> Option<Binding> {
-        // §8.5 narrowing wins first: inside an `otherwise` branch of an `is nothing` test, the name reads as the option's inner type.
+        // narrowing lookup comes before bindings (8.5)
         for (n, ty) in self.narrowed.iter().rev() {
             if n == name {
                 return Some(Binding {
@@ -2424,7 +2669,6 @@ impl<'a> Checker<'a> {
         None
     }
 
-    /// The inner type when `name` currently holds an option (8.5 narrowing).
     fn option_inner(&self, name: &str) -> Option<Type> {
         let b = self.lookup(name)?;
         match b.ty {
@@ -2448,7 +2692,6 @@ impl<'a> Checker<'a> {
         names
     }
 
-    // Statements
 
     fn check_block_stmts(&mut self, block: &ast::Block) -> Vec<CheckedStmt> {
         self.push_scope();
@@ -2469,18 +2712,14 @@ impl<'a> Checker<'a> {
                 annotation,
                 span,
             } => {
-                // The annotation resolves aliases (8.4) like every type position: `of type score` and `of type number` are one.
                 let expected = annotation.as_ref().map(|t| self.user_type(t.into()));
                 let mut vt = self.check_expr(value, expected.as_ref());
-                // The annotation is a contract: check the value against it and the binding gets the annotated type (8.1).
                 if let Some(ann) = &expected {
                     if !matches!(ann, Type::Error) {
                         self.require_assignable(ann, &vt, "the annotated value");
-                        // R-15: a literal binds as the annotation says.
                         vt.ty = ann.clone();
                     }
                 }
-                // Shadowing the attempt-bound names gets a lint (13.1).
                 if matches!(name.display().as_str(), "result" | "problem") {
                     self.diags.push(
                         Diagnostic::warning(
@@ -2530,7 +2769,6 @@ impl<'a> Checker<'a> {
                 };
                 let tt = self.check_target(target, what);
                 let vt = self.check_expr(value, Some(&Type::Number));
-                // increase/decrease: target and amount must be numeric (7.2).
                 if !tt.ty.is_numeric() && !matches!(tt.ty, Type::Error) {
                     self.diags.push(
                         Diagnostic::error(
@@ -2580,11 +2818,10 @@ impl<'a> Checker<'a> {
                     let body = self.check_block_stmts(block);
                     out_branches.push((ct, body));
                 }
-                // §8.5 flow-sensitive narrowing: when a branch condition is `<name> is nothing`, the `otherwise` branch sees the name as its option's inner type, with no unwrap ceremony at student level.
-                // Pushed only around the otherwise body; nested conditions shadow correctly via the stack.
+                // inside the otherwise branch of `<name> is nothing`, narrow to inner type (8.5)
                 let narrowed = otherwise.as_ref().and_then(|_| {
                     branches.first().and_then(|(cond, _)| {
-                        // The parser desugars `x is nothing` to `x == nothing`.
+                        // the parser desugars `x is nothing` to `x == nothing`
                         if let ast::Expr::Binary {
                             op: ast::BinOp::Equal,
                             left,
@@ -2668,7 +2905,7 @@ impl<'a> Checker<'a> {
                             span: *span,
                         }
                     }
-                    // §7.8: `returns` is optional and inferred when absent (D-11's inference-first rule applied to signatures).
+                    // returns is optional and inferred when absent (7.8, D-11)
                     (None, Body::Function) => {
                         let vt = self.check_expr(value, None);
                         CheckedStmt {
@@ -2696,8 +2933,7 @@ impl<'a> Checker<'a> {
                 }
             }
             Stmt::FailWith { value, span } => {
-                // §13.1: failure is a capability, and the function must declare it.
-                // A task body is its own capability boundary (14.2's documented resolution: a task has no caller to propagate to, so the body's `fail with` IS the supervision signal), so the body checks as if it declared `can fail`.
+                // fail needs can fail, except task bodies which are their own boundary (13.1/14.2)
                 if !self.current_can_fail && !self.in_task_body {
                     self.diags.push(
                         Diagnostic::error(
@@ -2710,7 +2946,6 @@ impl<'a> Checker<'a> {
                         .with_fix_why("the declaration is what grants the failure somewhere honest to go — with `can fail` declared, the caller's `attempt` receives the failure instead of the compiler rejecting the `fail with` line"),
                     );
                 }
-                // S-10: the failure value is a text at student level.
                 let vt = self.check_expr(value, Some(&Type::Text));
                 self.require_type(&vt, &Type::Text, "`fail with`", "the failure message");
                 CheckedStmt {
@@ -2783,8 +3018,7 @@ impl<'a> Checker<'a> {
                 span,
             } => self.check_match(scrutinee, arms, otherwise, *span),
             Stmt::Unsafe { because, body, span } => {
-                // 18.1: every `unsafe` region carries its reason.
-                // This is a lint-error by design: an unaccountable escape hatch is rejected wherever it compiles, not warned about.
+                // unsafe needs a reason; missing one is an error (18.1)
                 let has_reason = matches!(
                     because.as_deref().map(str::trim),
                     Some(reason) if !reason.is_empty()
@@ -2810,7 +3044,7 @@ impl<'a> Checker<'a> {
                         ),
                     );
                 }
-                // The region is transparent to checking: its body is checked in a nested scope of the enclosing function, so bindings stay local and the region cannot smuggle names out.
+                // region body checks in a nested scope
                 let saved_unsafe = self.in_unsafe;
                 self.in_unsafe += 1;
                 let checked = self.check_block_stmts(body);
@@ -2820,16 +3054,148 @@ impl<'a> Checker<'a> {
                     span: *span,
                 }
             }
-            Stmt::Within { body, span } => {
-                // 9.6: the ownership tier is only an annotation regime.
-                // The runtime is unchanged (9.1), but its call sites are restricted to the region, because that is where ownership discipline is in force.
-                // The body is a nested scope so its bindings stay local, exactly like `unsafe`.
+            Stmt::Within { arena, body, span } => {
+                // owning/arena region body checks in a nested scope (9.6/9.8)
                 let saved = self.in_owning;
                 self.in_owning += 1;
+                let arena_name = arena.as_ref().map(|n| n.display());
+                if let Some(name) = &arena_name {
+                    self.arena_stack.push(name.clone());
+                }
                 let checked = self.check_block_stmts(body);
+                if arena_name.is_some() {
+                    self.arena_stack.pop();
+                }
                 self.in_owning = saved;
                 CheckedStmt {
-                    kind: CheckedStmtKind::Within { body: checked },
+                    kind: CheckedStmtKind::Within { arena: arena_name, body: checked },
+                    span: *span,
+                }
+            }
+            // 14.5: desugars to atomic update(target, delta)
+            Stmt::AtomicUpdate { target, value, ordering: _, span } => {
+                self.require_unsafe(*span, "Atomic operations");
+                let target_te = self.check_name_expr(target, target.span, None);
+                let base_ty = match &target_te.ty {
+                    Type::AtomicNumber => Some(Type::Number),
+                    Type::AtomicBoolean => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0345",
+                                format!("`{}` is an atomic boolean — it cannot be increased; use compare and exchange.", target.display()),
+                                *span,
+                            )
+                            .with_explanation("Only an atomic number supports `increase atomic`."),
+                        );
+                        None
+                    }
+                    Type::Error => None,
+                    other => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0345",
+                                format!("`increase atomic` needs an atomic number, but `{}` is {}.", target.display(), other.display()),
+                                *span,
+                            )
+                            .with_explanation("Make the binding with `an atomic number` inside an `unsafe` region."),
+                        );
+                        None
+                    }
+                };
+                let v = self.check_expr(value, base_ty.as_ref());
+                if base_ty.is_some() {
+                    if !matches!(v.ty, Type::Number | Type::NumericLit | Type::Error) {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0345",
+                                format!("`increase atomic` needs a number to add, but this is {}.", v.ty.display()),
+                                *span,
+                            )
+                            .with_explanation("An atomic number increases by a number."),
+                        );
+                    }
+                }
+                let vspan = expr_span(value);
+                let call = ast::CallExpr {
+                    callee: Name { words: vec!["atomic update".to_string()], span: *span },
+                    first: Some(Box::new(ast::Arg { expr: Box::new(target_te.expr), span: target.span })),
+                    preps: Vec::new(),
+                    and_args: vec![ast::Arg { expr: Box::new(v.expr), span: vspan }],
+                    with_args: Vec::new(),
+                    using_arg: None,
+                    where_expr: None,
+                    span: *span,
+                };
+                self.callee_spans.insert(*span, *span);
+                self.node_types.insert(*span, Type::NothingLit);
+                CheckedStmt {
+                    kind: CheckedStmtKind::ExprStmt {
+                        expr: TypedExpr { expr: Expr::Call(Box::new(call)), ty: Type::NothingLit },
+                    },
+                    span: *span,
+                }
+            }
+            Stmt::CompareAndExchange { target, expected, replacement, ordering: _, span } => {
+                self.require_unsafe(*span, "Atomic operations");
+                let target_te = self.check_name_expr(target, target.span, None);
+                let base_ty = match &target_te.ty {
+                    Type::AtomicNumber => Some(Type::Number),
+                    Type::AtomicBoolean => Some(Type::Boolean),
+                    Type::Error => None,
+                    other => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0345",
+                                format!("`compare and exchange` needs an atomic value, but `{}` is {}.", target.display(), other.display()),
+                                *span,
+                            )
+                            .with_explanation("Make the binding with `an atomic number` or `an atomic boolean` inside an `unsafe` region."),
+                        );
+                        None
+                    }
+                };
+                let e = self.check_expr(expected, base_ty.as_ref());
+                let r = self.check_expr(replacement, base_ty.as_ref());
+                if let Some(exp) = &base_ty {
+                    for (label, te) in [("expected", &e), ("replacement", &r)] {
+                        let ok = match exp {
+                            Type::Number => matches!(te.ty, Type::Number | Type::NumericLit | Type::Error),
+                            Type::Boolean => matches!(te.ty, Type::Boolean | Type::Error),
+                            _ => true,
+                        };
+                        if !ok {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "E0345",
+                                    format!("The {label} value of `compare and exchange` must be {}, but this is {}.", exp.display(), te.ty.display()),
+                                    *span,
+                                )
+                                .with_explanation("The expected and replacement values must match the atomic's own value type."),
+                            );
+                        }
+                    }
+                }
+                let espan = expr_span(expected);
+                let rspan = expr_span(replacement);
+                let call = ast::CallExpr {
+                    callee: Name { words: vec!["atomic compare exchange".to_string()], span: *span },
+                    first: Some(Box::new(ast::Arg { expr: Box::new(target_te.expr), span: target.span })),
+                    preps: Vec::new(),
+                    and_args: vec![
+                        ast::Arg { expr: Box::new(e.expr), span: espan },
+                        ast::Arg { expr: Box::new(r.expr), span: rspan },
+                    ],
+                    with_args: Vec::new(),
+                    using_arg: None,
+                    where_expr: None,
+                    span: *span,
+                };
+                self.callee_spans.insert(*span, *span);
+                self.node_types.insert(*span, Type::NothingLit);
+                CheckedStmt {
+                    kind: CheckedStmtKind::ExprStmt {
+                        expr: TypedExpr { expr: Expr::Call(Box::new(call)), ty: Type::NothingLit },
+                    },
                     span: *span,
                 }
             }
@@ -2838,14 +3204,13 @@ impl<'a> Checker<'a> {
                 keep_going,
                 span,
             } => {
-                // 14.2: the body is a zero-param block-lambda, so the full function machinery (nested `gives back` checked as the body's answer, LOM bodies table) applies unchanged.
-                // The value is discarded (v0.1: a task returns nothing).
+                // task body is a zero-param block-lambda; value discarded (14.2)
                 let saved_task = self.in_task_body;
                 let saved_spawn = self.saw_spawn_in_body;
                 self.in_task_body = true;
                 self.check_lambda_expected(&[], &ast::LambdaBody::Block(body.clone()), None, body.span);
                 self.in_task_body = saved_task;
-                // The nested-body check reset the region flag; the spawn itself is what the enclosing region's join waits on.
+                // spawn satisfies the enclosing region's join (14.2)
                 self.saw_spawn_in_body = true;
                 let _ = saved_spawn;
                 CheckedStmt {
@@ -2857,8 +3222,7 @@ impl<'a> Checker<'a> {
                 }
             }
             Stmt::WaitForAllTasks { span } => {
-                // 14.2: the join is meaningful only when something may be running.
-                // `wait for all tasks` with no `start a task` before it in this body waits for nothing, which is almost always a misplaced join (the student meant it after a spawn).
+                // 14.2: join with no prior spawn in this body is E0390
                 if !self.saw_spawn_in_body {
                     self.diags.push(
                         Diagnostic::error(
@@ -2879,16 +3243,8 @@ impl<'a> Checker<'a> {
                 }
             }
             Stmt::ExprStmt { expr, span } => {
+                // check_expr already reports an unhandled can-fail call (E0302) once
                 let vt = self.check_expr(expr, None);
-                // A bare call used for effect: a can-fail call in statement position with no attempt is the unhandled-failure case (13.1).
-                if let Expr::Call(call) = &vt.expr {
-                    let callee = call.callee.display();
-                    if let Some(sig) = self.functions.get(&callee) {
-                        if sig.can_fail && self.attempt_depth == 0 {
-                            self.diags.push(self.unhandled_failure(&callee, vt.span()));
-                        }
-                    }
-                }
                 CheckedStmt {
                     kind: CheckedStmtKind::ExprStmt { expr: vt },
                     span: *span,
@@ -2897,7 +3253,6 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// `match <expr>` (7.12/7.15): one scope, arms check patterns against the scrutinee's type, exhaustiveness over kinds and options.
     fn check_match(
         &mut self,
         scrutinee: &Expr,
@@ -2906,7 +3261,6 @@ impl<'a> Checker<'a> {
         span: Span,
     ) -> CheckedStmt {
         let st = self.check_expr(scrutinee, None);
-        // A `match` must have at least one arm or an `otherwise`.
         let mut out_arms: Vec<(CheckedPattern, Vec<CheckedStmt>)> = Vec::new();
         let mut matched_variant: Option<(String, String)> = None;
         for (pat, block) in arms {
@@ -2914,7 +3268,7 @@ impl<'a> Checker<'a> {
             if let CheckedPattern::Variant { kind, variant, .. } = &cp {
                 matched_variant = Some((kind.clone(), variant.clone()));
             }
-            // All arm bindings live in one scope, dropped after the match (the student model: "the names live inside the when").
+            // arm bindings live in one scope inside the match
             self.push_scope();
             self.declare_pattern_bindings(&cp);
             let body = self.check_block_stmts(block);
@@ -2944,11 +3298,9 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Check one pattern against the scrutinee type; returns the checked pattern with binding types resolved.
     fn check_pattern(&mut self, pat: &ast::Pattern, scrutinee: &Type) -> CheckedPattern {
         match pat {
             ast::Pattern::Literal { value, span } => {
-                // The literal must be comparable to the scrutinee (D-30's rule applied to patterns): numbers to numbers, text to text, …
                 let lit_ty = match value {
                     ast::PatternLiteral::Int(_) => Type::Number,
                     ast::PatternLiteral::Float(_) => Type::Decimal,
@@ -2983,8 +3335,6 @@ impl<'a> Checker<'a> {
             }
             ast::Pattern::Name { name } => {
                 let full = name.display();
-                // A variant name of the scrutinee's kind binds no fields; it is a tag test.
-                // Otherwise it is a binding pattern.
                 if let Type::Kind(kname) = scrutinee {
                     if let Some((vname, fields, vspan)) = self
                         .kinds
@@ -3018,7 +3368,6 @@ impl<'a> Checker<'a> {
                 let (kname, def_fields): (String, Vec<(String, Type)>) = match scrutinee {
                     Type::Kind(k) => match self.variant_fields(k, &vname) {
                         Some(fs) => (k.clone(), fs),
-                        // The kind exists but has no such variant (E0367), listing the variants it does have.
                         None => {
                             let have = self
                                 .kinds
@@ -3141,7 +3490,6 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Declare a checked pattern's bindings in the current scope.
     fn declare_pattern_bindings(&mut self, pat: &CheckedPattern) {
         match pat {
             CheckedPattern::Binding { name, span } => {
@@ -3161,11 +3509,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Exhaustiveness (7.12: "a match that misses a case is a compile error with the missing case named").
-    /// Checks:
-    /// - kind scrutinees: every variant covered (or `otherwise`);
-    /// - option scrutinees: `nothing` and `something` covered (or `otherwise`);
-    /// - other types: a catch-all binding/wildcard arm or `otherwise` is required. A literal-only match on a number, say, can never be exhaustive and must say `otherwise`.
+    /// Exhaustiveness per 7.12: all variants, both option cases, or a catch-all/otherwise.
     fn check_exhaustive(
         &mut self,
         scrutinee: &TypedExpr,
@@ -3229,8 +3573,6 @@ impl<'a> Checker<'a> {
                     Some(format!("this `match` misses: {}", missing.join(", ")))
                 }
             }
-            // A catch-all name or `otherwise` is required for every other type: literal-only matches can never cover all values.
-            // A full pair destructure (`a pair of x and y`) also covers every pair.
             _ => {
                 let has_catch_all = arms.iter().any(|(p, _)| {
                     matches!(
@@ -3310,8 +3652,7 @@ impl<'a> Checker<'a> {
                     Type::List(e) => (**e).clone(),
                     Type::Map(k, v) => Type::Pair(Box::new((**k).clone()), Box::new((**v).clone())),
                     Type::Error => Type::Error,
-                    // 11.3: a class that `does iterable` walks through its `give next` polls; the element type is that method's option's inner type.
-                    // A wrong-shaped `give next` was already reported at claim validation (E0396/E0397), so a malformed protocol just types as unknown here.
+                    // iterable poll: element type is the option inside give next's return (11.3)
                     Type::Struct(cname)
                         if self.class_ifaces.get(cname).map_or(false, |set| {
                             set.iter().any(|(i, _)| i == ITERABLE_IFACE)
@@ -3349,8 +3690,7 @@ impl<'a> Checker<'a> {
                         Type::Error
                     }
                 };
-                // The streamed walk has no positions.
-                // The comma-index form exists only where a list or a map counts them.
+                // streamed walks have no positions
                 if poll_elem.is_some() {
                     if let Some(ix) = index {
                         self.diags.push(
@@ -3400,15 +3740,14 @@ impl<'a> Checker<'a> {
         block.stmts.iter().map(|s| self.check_stmt(s)).collect()
     }
 
-    /// `attempt <expr> [tail]` (13.1, G-10): tails bind `problem` (failure branch, text) and `result` (success branch, the attempt's type); `as` binds the error under a chosen name.
-    /// Bare attempts propagate (E0332).
+    /// `attempt`: tails bind `problem`/`result`; `as` renames the failure (13.1).
     fn check_attempt(
         &mut self,
         expr: &Expr,
         tail: Option<&ast::AttemptTail>,
         span: Span,
     ) -> CheckedStmt {
-        // A bare attempt hands failure to this function's caller.
+        // bare attempt requires can fail on the caller (E0332)
         if tail.is_none() && !self.current_can_fail {
             self.diags.push(
                 Diagnostic::error(
@@ -3421,7 +3760,6 @@ impl<'a> Checker<'a> {
             );
         }
         let saved_fail = self.current_can_fail;
-        // Inside the attempt's success path, failures are handled here, so the propagation requirement no longer applies to nested bare attempts.
         if tail.is_some() {
             self.current_can_fail = false;
         }
@@ -3434,8 +3772,7 @@ impl<'a> Checker<'a> {
         if let Some(tail) = tail {
             match tail {
                 ast::AttemptTail::Propagate => {
-                    // The readable `?`: requires the enclosing function to fail.
-                    // In a finalizer there is no caller at all (10.4/R-20.3): propagation would drop the problem on the floor.
+                    // `?` needs a caller; finalizers reject it (10.4/R-20.3)
                     if self.in_deinit {
                         self.diags.push(self.finalizer_failure("the attempt", span));
                     } else if !self.current_can_fail {
@@ -3449,8 +3786,7 @@ impl<'a> Checker<'a> {
                             .with_fix("add a `can fail` clause to this function"),
                         );
                     }
-                    // G-26: the readable `?` forwards the success value.
-                    // The statements after the propagate read it as `result` (13.1's attempt-flowing reading; the propagation short-circuits so `result` only exists on success).
+                    // `?` binds `result` for the statements that follow (G-26)
                     self.declare("result", inner.ty.clone(), false, inner.span());
                     out_tail = Some(CheckedAttemptTail::Propagate);
                 }
@@ -3464,7 +3800,6 @@ impl<'a> Checker<'a> {
                     self.pop_scope();
                     let otherwise_body = otherwise.as_ref().map(|ob| {
                         self.push_scope();
-                        // G-10: the success value is bound to the fixed name `result` (13.1's own mechanism).
                         self.declare("result", inner.ty.clone(), false, inner.span());
                         let b = self.check_stmt_list_scoped(ob);
                         self.pop_scope();
@@ -3513,12 +3848,10 @@ impl<'a> Checker<'a> {
         block.stmts.iter().map(|s| self.check_stmt(s)).collect()
     }
 
-    /// Check a `set`/`increase`/`decrease` target: base binding exists, is mutable, and each accessor type-checks (7.2/7.6).
-    /// G-13: a leading `first of L` read is accepted as the target-equivalent of `L at 0`.
+    /// Check a set/increase/decrease target; `first of L` means `L at 0` (7.2, G-13).
     fn check_target(&mut self, target: &ast::Target, what: &str) -> TypedTarget {
         let base_name = target.base.display();
-        // G-13: `first of <list>` in target position.
-        // The grammar's `target = name { prep additive }` cannot derive a call head, so sema rewrites `set first of ps to …` into `set ps at 0 to …` (the two access forms are equivalent by 7.6).
+        // G-13: rewrite `set first of L` to `set L at 0`
         if base_name == "first"
             && target.accessors.len() >= 1
             && matches!(target.accessors[0], Accessor::Of { .. })
@@ -3540,12 +3873,9 @@ impl<'a> Checker<'a> {
                 accessors: Vec::new(),
                 span: target.span,
             };
-            // The real base name comes from the `of` argument, parsed here as a single-word name (the M0 grammar's `prep additive` accepts exactly an additive: a plain name argument).
             if let Accessor::Of { field, .. } = &target.accessors[0] {
                 let _ = field;
             }
-            // Extract the argument expression: `prep additive` stores it in the accessor's expression, but Target::Of carries only a name.
-            // The parser's target production binds `of <name>` here, so the base is the field name itself.
             if let Accessor::Of { field, .. } = &target.accessors[0] {
                 rewritten.base = field.clone();
             }
@@ -3561,10 +3891,7 @@ impl<'a> Checker<'a> {
             }
             return self.check_target(&rewritten, what);
         }
-        // Flowing field targets (7.11's symmetry with reads): `set score of p to 10` parses with the field first, mirroring the read `name of p`.
-        // When the base is not a known binding but the `of` argument is, and the argument's type carries the field, rewrite to the ordinary form `set p's-score` (base p, accessor `of score`).
-        //
-        // The parser stores `Accessor::Of { field }` with `field: Name`; for `score of p` that name is `p` and the base name is `score`.
+        // rewrite `score of p` when p carries field score (7.11)
         if !self.lookup(&base_name).is_some() && target.accessors.len() == 1 {
             if let Accessor::Of { field, span } = &target.accessors[0] {
                 let arg_name = field.display();
@@ -3584,8 +3911,7 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        // Field-first even when a `takes` parameter shadows the field name (10.3's own shape: `set width of myself to width` inside a construction).
-        // The plain reading, field `myself` of the parameter, is statically meaningless, and the `of` argument's class declares exactly this field, so the field-first reading is the confident one.
+        // field-first also when a takes param shadows the field name (10.3)
         if target.accessors.len() == 1 {
             if let Accessor::Of { field, span } = &target.accessors[0] {
                 let arg_name = field.display();
@@ -3609,8 +3935,7 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        // 10.2: `set <field> to …` inside a method/construction body writes the receiver's field (the implicit-receiver form the architecture's own examples use for reads).
-        // Rewritten to the explicit target.
+        // implicit receiver field write inside a method: `set count to 5` (10.2)
         if target.accessors.is_empty()
             && target.base.words.len() == 1
             && self.lookup(&base_name).is_none()
@@ -3641,7 +3966,7 @@ impl<'a> Checker<'a> {
                 if b.moved {
                     self.diags.push(self.moved_diagnostic(&base_name, target.base.span));
                 }
-                // The editor's use→decl edge for mutation statements: `set`/`increase`/`decrease` reach the binding here, not through `check_name_expr`, so this edge otherwise never lands and rename/references would miss the mutation.
+                // record the use -> decl edge for mutation targets (rename/references)
                 self.resolved_uses.insert(target.base.span, b.span);
                 Some(b)
             }
@@ -3652,9 +3977,7 @@ impl<'a> Checker<'a> {
             }
         };
         if let Some(b) = &base_binding {
-            // A class instance is an ARC'd reference (9.3): the OBJECT's fields are mutable through any alias.
-            // 10.2's own exemplar sets `count of myself` through an immutable `make c equal to a new counter`.
-            // Only re-pointing the binding itself (`set c to …`) is still the `changing` rule's job, so the carve-out needs an accessor.
+            // class fields are mutable through any alias; only re-pointing the binding needs changing (9.3)
             let class_ref = matches!(&b.ty, Type::Struct(s) if self.classes.contains_key(s));
             if !b.mutable && !(class_ref && !target.accessors.is_empty()) {
                 self.diags.push(
@@ -3665,7 +3988,6 @@ impl<'a> Checker<'a> {
                     )
                     .with_label(b.span, String::from("made here (immutable)"))
                     .with_fix(format!("make changing {base_name} equal to …"))
-                    // M2: the causal footer, explaining why the declaration is the fix (deleting the mutation would also silence the error and break the program; the fix must address the cause).
                     .with_fix_why("`changing` is what makes a binding mutable — only a `changing` binding accepts `set`, `increase`, or `decrease`"),
                 );
             }
@@ -3679,8 +4001,7 @@ impl<'a> Checker<'a> {
         for acc in &target.accessors {
             match acc {
                 Accessor::At { index, span } => {
-                    // A list index is a number; a map index is the map's key type (7.6).
-                    // When the base is not yet known, expect a number, the common case.
+                    // list index must be number; map index must be the key type (7.6)
                     let want = match &out.ty {
                         Type::Map(k, _) => (**k).clone(),
                         _ => Type::Number,
@@ -3709,8 +4030,10 @@ impl<'a> Checker<'a> {
                     out.ty = match out.ty.clone() {
                         Type::Struct(sname) => {
                             let field_name = field.display();
-                            // 14.4: writing a shared field is a method-body privilege too (`set`/`increase`/`decrease` all reach this target walk).
+                            // writing a shared field is method-only too (14.4)
                             self.check_shared_field_access(&sname, &field_name, *span);
+                            // C structure field assignment needs unsafe/owning (17.3)
+                            self.check_c_struct_access(&sname, *span, "Assigning a field of");
                             match self.struct_or_class_field(&sname, &field_name) {
                                 Some(t) => t,
                                 None => {
@@ -3753,10 +4076,7 @@ impl<'a> Checker<'a> {
         out
     }
 
-    /// 14.4/R-9: a `shared` field is guarded by its class's methods.
-    /// The guard is held for the whole method body, so a read or write from outside one would bypass it.
-    /// That is a compile error, not a runtime check.
-    /// `current_method_class` is set by `check_function` for every receiver-first function (methods, constructions, the finalizer); a subclass method may touch a base's shared field, which is why the check walks the `extends` chain rather than demanding equality.
+    /// `shared` fields are only readable/writable inside the class's methods (14.4).
     fn check_shared_field_access(&mut self, type_name: &str, field: &str, span: Span) {
         let shared = self
             .classes
@@ -3792,8 +4112,7 @@ impl<'a> Checker<'a> {
         );
     }
 
-    /// Is `class` the named class or one of its descendants?
-    /// Walks the single-inheritance chain, bounded so an already-reported cycle cannot hang the check.
+    /// True when `class` is `base` or extends it; walk bounded for cycles.
     fn class_is_or_extends(&self, class: &str, base: &str) -> bool {
         let mut cur = Some(class);
         let mut hops = 0usize;
@@ -3819,8 +4138,7 @@ impl<'a> Checker<'a> {
         })
     }
 
-    /// A class's field table (10.2).
-    /// Class values share `Type::Struct(name)` with structures (the runtime field mechanics are positional for both), but the class table decides method dispatch and the ARC mutation rules, so field lookup tries it too.
+    /// Class field table; class values share `Type::Struct(name)` (10.2).
     fn class_field(&self, cname: &str, field: &str) -> Option<Type> {
         self.classes.get(cname).and_then(|s| {
             s.fields
@@ -3830,13 +4148,11 @@ impl<'a> Checker<'a> {
         })
     }
 
-    /// Field lookup across both user-type tables (structures and classes).
     fn struct_or_class_field(&self, tname: &str, field: &str) -> Option<Type> {
         self.struct_field(tname, field)
             .or_else(|| self.class_field(tname, field))
     }
 
-    /// The field-list note text for a named user type (whichever table owns it).
     fn user_type_fields(&self, tname: &str) -> String {
         self.structs
             .get(tname)
@@ -3868,7 +4184,6 @@ impl<'a> Checker<'a> {
         d
     }
 
-    /// The type's own field names (structures and classes alike), the candidate list a missing-field suggestion is drawn from.
     fn field_names_of(&self, tyname: &str) -> Vec<String> {
         self.structs
             .get(tyname)
@@ -3877,30 +4192,24 @@ impl<'a> Checker<'a> {
             .unwrap_or_default()
     }
 
-    /// A missing-field did-you-mean: the closest real field of the named type, under the same distance bar as unknown names (a suggestion must survive a rename of every other name; 12.2's no-guessing rule applies to fields exactly as it does to bindings).
-    /// `None` when nothing is close enough: then the fields list teaches alone.
+    /// Closest real field of the type, or None when nothing is close enough.
     fn field_did_you_mean(&self, name: &str, tyname: &str) -> Option<String> {
         did_you_mean(name, &self.field_names_of(tyname)).first().cloned()
     }
 
-    // Expressions
 
-    /// Check an expression.
-    /// `expected` is the inference hint (R-15: numeric literals unify with it when compatible; D-11: otherwise number).
+    /// Check an expression; `expected` is the inference hint (R-15, D-11).
     fn check_expr(&mut self, e: &Expr, expected: Option<&Type>) -> TypedExpr {
-        // Record the type of every node (root and children) keyed by span, the side table HIR reads so desugared nodes keep static types.
+        // record every node's type by span for HIR
         let out = self.check_expr_inner(e, expected);
         self.node_types.insert(expr_span(&out.expr), out.ty.clone());
         out
     }
 
-    /// Check an expression; `check_expr` wraps this to record the type table.
     fn check_expr_inner(&mut self, e: &Expr, expected: Option<&Type>) -> TypedExpr {
         match e {
-            // Class construction (10.2): `a new counter with count 5`.
-            // Full field initialization is checked in the helper; the result is an ARC'd reference of the class's type (9.3).
             Expr::NewObject { name, fields, span } => {
-                // 10.3 dispatch: with construction clauses present, the site becomes a call of the name-matched clause (D-14); without them, the direct field-initialization spelling.
+                // with construction clauses the site calls the matching clause (10.3)
                 let cname = name.display();
                 if self.ctor_clauses.iter().any(|(c, _, _)| c == &cname) {
                     self.dispatch_construction(name, fields, *span)
@@ -3908,14 +4217,13 @@ impl<'a> Checker<'a> {
                     self.check_class_construction(name, fields, *span)
                 }
             }
-            // 14.3: `a channel of T` in value position (the type phrase IS the construction).
-            // The channel carries its message type; the element type name is checked at the type position it came from (parse_type already validated the shape).
+            // channel value: the type phrase is the construction (14.3)
             Expr::ChannelLit { .. } => TypedExpr {
                 expr: e.clone(),
                 ty: Type::Channel(Box::new(Type::Error)),
             },
             Expr::Int { .. } => {
-                // R-15: literal unifies with the expected numeric type; the un-constrained default is `number` (D-10).
+                // literals unify with the expected numeric type; default number (R-15)
                 let ty = match expected {
                     Some(Type::Decimal) => Type::Decimal,
                     Some(Type::NumericLit) => Type::NumericLit,
@@ -3944,8 +4252,7 @@ impl<'a> Checker<'a> {
             },
             Expr::Name { name, span } => self.check_name_expr(name, *span, expected),
             Expr::Interp { parts, span } => {
-                // S-9: every M0 value prints; check each embedded expression and keep the checked form.
-                // Dropping it here left nested calls (`say "{greet who}"`) untyped in HIR, silently `nothing`.
+                // check interpolation expressions and keep the checked form (S-9)
                 let mut out = Vec::new();
                 for part in parts {
                     match part {
@@ -4061,8 +4368,7 @@ impl<'a> Checker<'a> {
                 }
             }
             Expr::StructLit { name, fields, span } => {
-                // §7.12 construction is uniform at the parser level: a structure literal and a variant construction share the `a <name> with …` shape.
-                // Sema reclassifies against the tables.
+                // structure literal and variant construction share this shape; sema classifies them
                 let sname = name.display();
                 if self.classes.contains_key(&sname) {
                     self.check_class_construction(name, fields, *span)
@@ -4083,8 +4389,7 @@ impl<'a> Checker<'a> {
                 self.check_lambda_expected(params, body, expected, *span)
             }
             Expr::AttemptExpr { expr, span } => {
-                // The bare attempt as an expression (13.1): evaluates to the success value; the enclosing function must be able to fail.
-                // In a finalizer there is no caller, so R-20.3 rejects the propagation outright (E0377).
+                // bare attempt expression needs can fail; finalizers reject it (13.1/R-20.3)
                 if self.in_deinit {
                     self.diags
                         .push(self.finalizer_failure("this attempt", *span));
@@ -4108,8 +4413,7 @@ impl<'a> Checker<'a> {
                 }
             }
             Expr::SomeValue { value, span } => {
-                // The option construction (8.5/G-21): `something with value v`.
-                // The value binds at additive level; the result is an option of the value's type, unless an expected option type tells us the inner type (R-15's literal-unification analog).
+                // something with value v: result is an option of v's type (8.5, G-21)
                 let inner_ty = match expected {
                     Some(Type::Option(t)) => (**t).clone(),
                     _ => self.check_expr(value, None).ty,
@@ -4137,15 +4441,255 @@ impl<'a> Checker<'a> {
                     ty: Type::Option(Box::new(inner_ty)),
                 }
             }
+            // atomics and raw memory
+            Expr::AtomicNew { boolean, span } => {
+                self.require_unsafe(*span, "Atomic operations");
+                TypedExpr {
+                    expr: e.clone(),
+                    ty: if *boolean { Type::AtomicBoolean } else { Type::AtomicNumber },
+                }
+            }
+            Expr::AtomicLoad { target, ordering, span } => {
+                self.require_unsafe(*span, "Atomic operations");
+                let t = self.check_expr(target, None);
+                let ty = match &t.ty {
+                    Type::AtomicNumber => Type::Number,
+                    Type::AtomicBoolean => Type::Boolean,
+                    Type::Error => Type::Error,
+                    other => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0345",
+                                format!("`load` needs an atomic value, but this is {}.", other.display()),
+                                *span,
+                            )
+                            .with_explanation("Make the binding with `an atomic number` or `an atomic boolean` inside an `unsafe` region."),
+                        );
+                        Type::Error
+                    }
+                };
+                TypedExpr {
+                    expr: Expr::AtomicLoad { target: Box::new(t.expr), ordering: *ordering, span: *span },
+                    ty,
+                }
+            }
+            Expr::AtomicStore { value, target, ordering, span } => {
+                self.require_unsafe(*span, "Atomic operations");
+                let t = self.check_expr(target, None);
+                let expected = match &t.ty {
+                    Type::AtomicNumber => Some(Type::Number),
+                    Type::AtomicBoolean => Some(Type::Boolean),
+                    Type::Error => None,
+                    other => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0345",
+                                format!("`store` needs an atomic value, but this is {}.", other.display()),
+                                *span,
+                            )
+                            .with_explanation("Make the binding with `an atomic number` or `an atomic boolean` inside an `unsafe` region."),
+                        );
+                        None
+                    }
+                };
+                let v = self.check_expr(value, expected.as_ref());
+                if let Some(exp) = &expected {
+                    let ok = match exp {
+                        Type::Number => matches!(v.ty, Type::Number | Type::NumericLit | Type::Error),
+                        Type::Boolean => matches!(v.ty, Type::Boolean | Type::Error),
+                        _ => true,
+                    };
+                    if !ok {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0345",
+                                format!("This atomic holds {}, but the stored value is {}.", exp.display(), v.ty.display()),
+                                *span,
+                            )
+                            .with_explanation("The stored value must match the atomic's own value type."),
+                        );
+                    }
+                }
+                TypedExpr {
+                    expr: Expr::AtomicStore {
+                        value: Box::new(v.expr),
+                        target: Box::new(t.expr),
+                        ordering: *ordering,
+                        span: *span,
+                    },
+                    ty: Type::NothingLit,
+                }
+            }
+            Expr::Allocate { elem, size, span } => {
+                self.require_raw_or_owning(*span, "Allocating raw memory");
+                let elem_ty = Type::from(elem.as_ref());
+                let elem_ok = matches!(elem_ty, Type::Byte | Type::Number | Type::Error);
+                if !elem_ok {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0345",
+                            format!("Raw memory can hold `byte` or `number` elements, not {}.", elem_ty.display()),
+                            *span,
+                        )
+                        .with_explanation("A raw pointer names the element type it will read and write: `byte` or `number`."),
+                    );
+                }
+                let s = self.check_expr(size, Some(&Type::Number));
+                if !matches!(s.ty, Type::Number | Type::NumericLit | Type::Error) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0345",
+                            format!("A raw allocation needs a number of bytes, but this is {}.", s.ty.display()),
+                            *span,
+                        )
+                        .with_explanation("Write the size as a non-negative number of bytes."),
+                    );
+                }
+                TypedExpr {
+                    expr: Expr::Allocate { elem: elem.clone(), size: Box::new(s.expr), span: *span },
+                    ty: if elem_ok { Type::RawPointer(Box::new(elem_ty)) } else { Type::Error },
+                }
+            }
+            Expr::RawStore { value, pointer, span } => {
+                self.require_unsafe(*span, "Raw memory stores");
+                let p = self.check_expr(pointer, None);
+                let elem = match &p.ty {
+                    Type::RawPointer(t) => Some((**t).clone()),
+                    Type::Error => None,
+                    other => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0345",
+                                format!("`store … at` needs a raw pointer, but this is {}.", other.display()),
+                                *span,
+                            )
+                            .with_explanation("Make the pointer with `allocate N bytes` or `a raw pointer to T with size N`."),
+                        );
+                        None
+                    }
+                };
+                if let Some(el) = &elem {
+                    if !matches!(el, Type::Byte | Type::Number | Type::Error) {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0345",
+                                format!("A raw pointer can only point at `byte` or `number` elements, not {}.", el.display()),
+                                *span,
+                            )
+                            .with_explanation("Raw memory stores write a byte or a number."),
+                        );
+                    }
+                }
+                let expected = if matches!(elem, Some(Type::Number)) { Some(Type::Number) } else { None };
+                let v = self.check_expr(value, expected.as_ref());
+                if let Some(el) = &elem {
+                    let ok = match el {
+                        Type::Byte | Type::Number => matches!(v.ty, Type::Number | Type::NumericLit | Type::Error),
+                        _ => true,
+                    };
+                    if !ok {
+                        self.diags.push(
+                            Diagnostic::error(
+                                "E0345",
+                                format!("A raw store needs a number, but this is {}.", v.ty.display()),
+                                *span,
+                            )
+                            .with_explanation("Raw memory holds bytes (0 to 255) or numbers."),
+                        );
+                    }
+                }
+                TypedExpr {
+                    expr: Expr::RawStore { value: Box::new(v.expr), pointer: Box::new(p.expr), span: *span },
+                    ty: Type::NothingLit,
+                }
+            }
+            Expr::ReinterpretPointer { value, to, span } => {
+                self.require_unsafe(*span, "`reinterpret`");
+                let v = self.check_expr(value, None);
+                let to_ty = Type::from(to.as_ref());
+                if !matches!(v.ty, Type::RawPointer(_) | Type::Error) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0345",
+                            format!("`reinterpret` needs a raw pointer, but this is {}.", v.ty.display()),
+                            *span,
+                        )
+                        .with_explanation("Reinterpret changes the element type of a raw pointer; it does not turn an ordinary value into a pointer."),
+                    );
+                }
+                if !matches!(to_ty, Type::RawPointer(_) | Type::Error) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0345",
+                            format!("`reinterpret … as` needs a raw pointer type, but this is {}.", to_ty.display()),
+                            *span,
+                        )
+                        .with_explanation("Write the target as `a raw pointer to number` or `a raw pointer to byte`."),
+                    );
+                }
+                TypedExpr {
+                    expr: Expr::ReinterpretPointer { value: Box::new(v.expr), to: to.clone(), span: *span },
+                    ty: to_ty,
+                }
+            }
             Expr::Call(call) => self.check_call(call, expected),
         }
     }
 
-    /// Variant construction (7.12): `a circle with radius 5`.
-    /// The name must be a variant of exactly one known kind; the result has the kind's type.
+    /// Raw memory ops need unsafe or owning (18.3).
+    fn require_raw_or_owning(&mut self, span: Span, what: &str) {
+        if self.in_unsafe == 0 && self.in_owning == 0 {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0430",
+                    format!("{what} is only allowed inside an `unsafe because …` or `within owning` region."),
+                    span,
+                )
+                .with_explanation("Raw memory bypasses the safe language's bounds and lifetime checks, so the operation must sit in a region that declares why it is needed.")
+                .with_fix("unsafe because manipulating raw memory")
+                .with_fix_why("the `unsafe because …` region is the accountability boundary for raw memory (18.1)."),
+            );
+        }
+    }
+
+    /// Atomics and raw pointer derefs need unsafe (14.5/18.1).
+    fn require_unsafe(&mut self, span: Span, what: &str) {
+        if self.in_unsafe == 0 {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0431",
+                    format!("{what} are only allowed inside an `unsafe because …` region."),
+                    span,
+                )
+                .with_explanation("Atomics and raw memory access bypass the safe language's guarantees, so they must sit in an `unsafe` region with a written reason.")
+                .with_fix("unsafe because this code needs expert control")
+                .with_fix_why("the `unsafe because …` region is the accountability boundary for expert operations (18.1)."),
+            );
+        }
+    }
+
+    /// C structure operations need unsafe or owning (17.3).
+    fn check_c_struct_access(&mut self, type_name: &str, span: Span, action: &str) {
+        let is_c = self.structs.get(type_name).map_or(false, |s| s.c_layout.is_some());
+        if is_c && self.in_unsafe == 0 && self.in_owning == 0 {
+            self.diags.push(
+                Diagnostic::error(
+                    "E0432",
+                    format!(
+                        "{action} `{type_name}` is a C structure operation, so it is only allowed inside `unsafe because …` or `within owning`."
+                    ),
+                    span,
+                )
+                .with_explanation("A C structure has a fixed byte layout and fixed-width fields. Constructing or touching it is an expert operation: mark the region with `unsafe because …`, or run it inside `within owning`.")
+                .with_fix("unsafe because this code sets a C structure's layout")
+                .with_fix_why("the `unsafe because …` region is the accountability boundary for expert operations (18.1)."),
+            );
+        }
+    }
+
+    /// Variant construction: name must be a variant of one kind (7.12).
     fn check_variant_lit(&mut self, name: &Name, fields: &[(Name, Expr)], span: Span) -> TypedExpr {
         let vname = name.display();
-        // Find the kind that owns this variant name.
         let owner: Option<(String, Vec<(String, Type)>)> =
             self.kinds.iter().find_map(|(kname, k)| {
                 k.variants
@@ -4209,7 +4753,6 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        // Missing fields are a compile error (same rule as structures).
         for (fname, fty) in &def_fields {
             if !out_fields.iter().any(|(n, _)| &n.display() == fname) {
                 self.diags.push(
@@ -4235,21 +4778,17 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// A lambda (11.1): parameter names bound in a fresh scope, the body checked there.
-    /// The type is `a function from … to …`.
-    /// A parameter-less The deferred-lambda entry: `lam` is a desugared `Expr::Lambda` (from `desugar_using`/`desugar_where`); check it with the use-site's expected function type.
+    /// Check a desugared lambda with the use site's expected function type (11.1).
     fn check_lambda_expected_lambda(&mut self, lam: &Expr, expected: Option<&Type>) -> TypedExpr {
         match lam {
             Expr::Lambda { params, body, span } => {
                 self.check_lambda_expected(params, body, expected, *span)
             }
-            // A bare function name (`using double`) is a plain value read.
             other => self.check_expr(other, expected),
         }
     }
 
-    /// The expected-parameter path: when the use site knows the function type (`map a list of 1, 2 using double`, 11.2), each parameter's type comes from the expected type, and the body checks against it.
-    /// `with`-bound names (`combine … with start 0 using start plus it`) are in scope for the lambda body (§7.15's lambda note).
+    /// Lambda whose parameter types come from the expected function type (11.2).
     fn check_lambda_expected(
         &mut self,
         params: &[Name],
@@ -4265,16 +4804,14 @@ impl<'a> Checker<'a> {
         };
         for (i, p) in params.iter().enumerate() {
             let pname = p.display();
-            // Parameters are inferred: no annotation exists on lambda params (11.1).
-            // When the use site knows the parameter type (a combinator over a typed list), the body checks against it; otherwise the body checks with unknowns (M0's inference scope).
+            // lambda params have no annotations; types come from the use site (11.1)
             let ty = expected_params.get(i).cloned().unwrap_or(Type::Error);
             self.declare(&pname, ty.clone(), false, p.span);
             param_tys.push(ty);
         }
         let (ret, checked_body) = match body {
             ast::LambdaBody::Block(block) => {
-                // A block lambda is a function body (11.1): `gives back` is legal inside it and names its answer.
-                // Save/restore the enclosing body context around the nested walk.
+                // block lambda saves/restores the enclosing body context (11.1)
                 let saved_body = self.current_body;
                 let saved_returns = self.current_returns.clone();
                 self.current_body = Body::Function;
@@ -4282,7 +4819,6 @@ impl<'a> Checker<'a> {
                 let stmts = self.check_block_stmts(block);
                 self.current_body = saved_body;
                 self.current_returns = saved_returns;
-                // The lambda's return type: the first `gives back`'s value.
                 let mut ret = Type::Error;
                 for s in &stmts {
                     if let CheckedStmtKind::GiveBack { value } = &s.kind {
@@ -4290,7 +4826,7 @@ impl<'a> Checker<'a> {
                         break;
                     }
                 }
-                // Keep the checked statements for HIR (the side table keyed by the lambda's span; §11.1: the block form is a full function).
+                // store checked statements for HIR (11.1)
                 self.lambda_bodies.insert(span, stmts.clone());
                 (
                     ret,
@@ -4356,6 +4892,9 @@ impl<'a> Checker<'a> {
                 }
             }
             Some(def) => {
+                if def.c_layout.is_some() {
+                    self.check_c_struct_access(&sname, span, "Constructing");
+                }
                 let mut given: Vec<(String, Type)> = Vec::new();
                 let mut out_fields: Vec<(Name, Expr)> = Vec::new();
                 for (fname, fexpr) in fields {
@@ -4363,6 +4902,49 @@ impl<'a> Checker<'a> {
                     let fname_s = fname.display();
                     match def.fields.iter().find(|(n, _, _)| n == &fname_s) {
                         Some((_, fty, _)) => {
+                            if let Some(layout) = &def.c_layout {
+                                if let Some(fl) = layout.fields.iter().find(|fl| fl.name == fname_s) {
+                                    if let Some(v) = int_literal_value(fexpr) {
+                                        let bad = match fl.kind {
+                                            CFieldKind::Unsigned(bits) => {
+                                                let max = (1i128 << bits) - 1;
+                                                if v < 0 || v > max {
+                                                    Some(format!("0 to {max}"))
+                                                } else {
+                                                    None
+                                                }
+                                            }
+                                            CFieldKind::Signed(bits) => {
+                                                let min = -(1i128 << (bits - 1));
+                                                let max = (1i128 << (bits - 1)) - 1;
+                                                if v < min || v > max {
+                                                    Some(format!("{min} to {max}"))
+                                                } else {
+                                                    None
+                                                }
+                                            }
+                                            CFieldKind::Decimal(_) => None,
+                                        };
+                                        if let Some(range) = bad {
+                                            self.diags.push(
+                                                Diagnostic::error(
+                                                    "E0434",
+                                                    format!(
+                                                        "{v} does not fit in the `{fname_s}` field of `{sname}` ({}, range {range}).",
+                                                        match fl.kind {
+                                                            CFieldKind::Unsigned(b) => format!("unsigned {b} bit number"),
+                                                            CFieldKind::Signed(b) => format!("signed {b} bit number"),
+                                                            CFieldKind::Decimal(b) => format!("{b} bit decimal"),
+                                                        }
+                                                    ),
+                                                    expr_span(fexpr),
+                                                )
+                                                .with_explanation("A fixed-width integer holds only the values its bits can represent, so an out-of-range literal is rejected when the structure is constructed."),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                             let ft2 = TypedExpr {
                                 expr: fexpr.clone(),
                                 ty: ft.ty.clone(),
@@ -4403,7 +4985,6 @@ impl<'a> Checker<'a> {
                                 span,
                             )
                             .with_fix(format!("a {sname} with {n} …"))
-                            // Same invariant as the class-construction site: the construction is only whole when every field gets its value.
                             .with_fix_why(
                                 "every field needs a value before anything can read the object — naming the missing field in the construction is what gives it that value",
                             )
@@ -4429,9 +5010,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Class construction (10.2/10.3): `a new counter with count 5`.
-    /// The Swift rule is enforced here: every field is initialized before any method can run, so the un-initialized-field bug class dies at compile time.
-    /// Same shape and diagnostics as struct construction; the result types as the class (`Struct(name)`, the shared runtime shape).
+    /// Class construction: enforce all fields initialized once (10.3).
     fn check_class_construction(
         &mut self,
         name: &Name,
@@ -4441,8 +5020,6 @@ impl<'a> Checker<'a> {
         let cname = name.display();
         let def = self.classes.get(&cname).cloned();
         let Some(def) = def else {
-            // Unreachable in practice (dispatch checked the table).
-            // Kept as a safe fallback.
             self.diags.push(self.unknown_name(&cname, name.span));
             return TypedExpr {
                 expr: Expr::Name {
@@ -4452,13 +5029,10 @@ impl<'a> Checker<'a> {
                 ty: Type::Error,
             };
         };
-        // 10.3: when the class has `construction` clauses, field values are the clause's business (its body sets them; the Swift rule is enforced there), so this reader only handles the direct field-initialization spelling.
-        // The empty-fields form is the construction dispatch's own synthesized receiver.
+        // with construction clauses, fields belong to the clause body (10.3)
         let has_ctors = self.ctor_clauses.iter().any(|(c, _, _)| c == &cname);
         let mut given: Vec<(String, Type)> = Vec::new();
-        // Every declared field gets a slot, in declaration order (the backends index fields positionally against the class's table).
-        // Site values fill their slot; the rest hold `nothing`.
-        // That is unreachable for accepted programs (the Swift rule, E0349, demands each field), but a recovered program must still allocate a well-shaped object rather than index past its cells at runtime.
+        // every declared field gets a slot in declaration order; missing ones hold nothing
         let mut out_fields: Vec<(Name, Expr)> = def
             .fields
             .iter()
@@ -4544,18 +5118,14 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// 10.3 dispatch: `a new C with <clause-args>` when `C` has construction clauses.
-    /// The clause is found by argument NAMES (D-14: no overloading-by-arity ambiguity), then the site becomes an ordinary call of the clause's receiver-first function (R-2) whose first argument is the fresh all-`nothing` object.
-    /// The clause body fills the fields and hands the object back.
-    /// Zero new runtime machinery: the call lowers exactly like any other call.
+    /// Dispatch `a new C with …` to the name-matched construction clause (10.3).
     fn dispatch_construction(
         &mut self,
         name: &Name,
         fields: &[(Name, Expr)],
         span: Span,
     ) -> TypedExpr {
-        // The depth guard spans the whole dispatch: the rebuilt clause call's receiver argument re-enters this arm, whatever the site's own shape.
-        // The guard's `check_class_construction` return keeps that synthesized receiver from dispatching again.
+        // depth guard stops the synthesized receiver from dispatching again
         if fields.is_empty() && self.construction_depth > 0 {
             return self.check_class_construction(name, fields, span);
         }
@@ -4620,8 +5190,7 @@ impl<'a> Checker<'a> {
                 ty: Type::Error,
             };
         };
-        // Rebuild as the clause call: receiver first (the fresh object), then each labeled value in the clause's parameter order.
-        // A bare site matched a zero-parameter clause, so no labels follow.
+        // receiver first, then labeled values in clause parameter order
         let mut and_args: Vec<ast::Arg> = Vec::new();
         for p in pnames {
             if let Some((_, fexpr)) = fields.iter().find(|(n, _)| &n.display() == p) {
@@ -4652,25 +5221,21 @@ impl<'a> Checker<'a> {
             span,
         };
         let out = self.check_call(&rebuilt, None);
-        // R-2 checks the clause against the declaring class's receiver, but the value this site constructs is an instance of the named class (the fresh receiver allocates with its field table, prefix-copied per 10.5), so the site's static type is the named class.
+        // site type is the named class, not the declaring class (10.5)
         TypedExpr {
             expr: out.expr,
             ty: Type::Struct(cname),
         }
     }
 
-    /// §7.0.3 greedy resolution of a word-run in expression position.
     fn check_name_expr(&mut self, name: &Name, span: Span, _expected: Option<&Type>) -> TypedExpr {
         let full = name.display();
-        // 1. Whole-run binding (the common case: single word).
         if let Some(b) = self.lookup(&full) {
-            // 9.6: a moved binding is no longer the caller's.
-            // Flow-insensitive in this slice: a branch that did not take the move still reports, which is the conservative reading of "moves are destructive".
+            // moved bindings cannot be used again; flow-insensitive for now (9.6)
             if b.moved {
                 self.diags.push(self.moved_diagnostic(&full, span));
             }
             self.node_types.insert(span, b.ty.clone());
-            // The use→decl edge the editor's goto-def reads: this word run (possibly multi-word, 7.0.3's headline case) resolves to the binding made at `b.span`.
             self.resolved_uses.insert(span, b.span);
             return TypedExpr {
                 expr: Expr::Name {
@@ -4680,10 +5245,7 @@ impl<'a> Checker<'a> {
                 ty: b.ty,
             };
         }
-        // 1.2.
-        // Method call, receiver-last name run (10.2): `bump c` arrives as a bare name run (no argument trigger follows the words, so the parser kept one run).
-        // The receiver is a tail of the run when that tail names a binding of a class owning the head as a method (R-2: the receiver is the first argument; §7.9's subject-last reading is what the reader sees).
-        // Longest head wins (7.0.3).
+        // method call: tail word names the receiver (10.2), e.g. `bump c`
         if name.words.len() >= 2 && !self.functions.contains_key(&full) {
             for split in (1..name.words.len()).rev() {
                 let head = name.words[..split].join(" ");
@@ -4693,7 +5255,6 @@ impl<'a> Checker<'a> {
                     _ => None,
                 };
                 let Some(cname) = recv_class else { continue };
-                // 10.5 copy-redirect: resolve through the base chain (the method may be declared on any ancestor).
                 let Some(method) = self.resolve_inherited_method(&cname, &head) else {
                     continue;
                 };
@@ -4724,11 +5285,7 @@ impl<'a> Checker<'a> {
                 return self.check_call(&call, None);
             }
         }
-        // 1.5.
-        // Whole-run function with zero arguments (G-15, docs/14): the parser emits a bare multi-word name run when a call has no argument triggers, so `risky business` (a can-fail function taking nothing) arrives here as a `Name`.
-        // The whole run wins before any split; it is the longest known reading (7.0.3).
-        // FIRST-CLASS functions (11.1): a bare name for a function that takes parameters IS the function value, so `using double` and `make f equal to area` (11.1's own example) never auto-call.
-        // Zero-parameter functions still auto-call (the M0 zero-arg-call shape; `risky business` used for effect).
+        // bare name: zero-arg function auto-calls; function with params is a function value (11.1)
         if self.functions.contains_key(&full) {
             let sig = self.functions.get(&full).cloned();
             let takes_params = matches!(sig.as_ref().map(|s| s.params.len()), Some(n) if n > 0);
@@ -4739,7 +5296,6 @@ impl<'a> Checker<'a> {
                 };
                 let fty = Type::Function(params, Box::new(ret));
                 self.node_types.insert(span, fty.clone());
-                // The use→decl edge for the first-class form: this name run IS the function value, so it resolves to the function's declaration (rename's edit list starts here).
                 if let Some(decl) = self.function_spans.get(&full) {
                     self.resolved_uses.insert(span, *decl);
                 }
@@ -4771,15 +5327,13 @@ impl<'a> Checker<'a> {
             };
             return TypedExpr { expr: rebuilt, ty };
         }
-        // 2. Greedy split (7.0.3): a known-callable prefix with the rest as its first argument, e.g. `greet name` when `greet` is a function and `name` a binding. Longest prefix wins.
+        // greedy split: longest callable prefix is the callee, rest is first argument (7.0.3)
         for split in (1..name.words.len()).rev() {
             let head = name.words[..split].join(" ");
             if self.functions.contains_key(&head) {
-                // The tail words occupy the end of the run in the source; giving the synthetic argument its true sub-span keeps the node-type table collision-free (the call node and its arg must never share a span; HIR keys types on spans).
+                // tail words get their own sub-span so HIR type keys stay unique
                 let tail_span = self.tail_words_span(span, &name.words, split);
-                // The editor's use→decl edge: the call's name is the head words (they occupy the start of the run in the source), and that head sub-span resolves to the function's decl.
-                // Rename/references rewrite the callee words, never the argument that happens to share the run.
-                // Recorded before the callee words move into the rebuilt call.
+                // record the callee head sub-span for goto-def/rename
                 let head_span = self.head_words_span(span, &name.words, split);
                 if let Some(decl) = self.function_spans.get(&head) {
                     self.resolved_uses.insert(head_span, *decl);
@@ -4807,12 +5361,11 @@ impl<'a> Checker<'a> {
                     where_expr: None,
                     span,
                 };
-                // Check through check_call so the argument is itself checked (nested splits resolve) and the rebuilt call carries the checked form.
-                // Returning the pre-check clone here dropped the argument's own checking and left HIR with an untyped multi-word name that silently evaluated to nothing.
+                // check through check_call so nested argument splits resolve
                 return self.check_call(&call, None);
             }
         }
-        // 3. Unknown. One useful refinement (10.2's method reading): when the run's HEAD names a registered method, the receiver words are the actual problem, so say what was found and what was wanted.
+        // if the head is a method, the receiver words are likely the problem
         if name.words.len() >= 2 {
             let owner = self.method_owner_of_head(&name.words[0]);
             if let Some(cname) = owner {
@@ -4837,7 +5390,7 @@ impl<'a> Checker<'a> {
                 };
             }
         }
-        // 4. Unknown single word inside a method body (10.2): a bare field name reads the receiver's field. The architecture's own method examples spell `side times side`, not `side of myself times side of myself`. Rewritten to the explicit field read.
+        // bare field name inside a method body reads the receiver's field (10.2)
         if name.words.len() == 1 {
             if let Some(cname) = &self.current_method_class {
                 let is_field = self
@@ -4845,7 +5398,6 @@ impl<'a> Checker<'a> {
                     .get(cname)
                     .map_or(false, |c| c.fields.iter().any(|(n, _, _)| n == &full));
                 if is_field {
-                    // Rewrite to the explicit `side of myself` read, the prepositional form the flowing-read arm already owns.
                     let recv = Expr::Name {
                         name: Name {
                             words: vec!["myself".to_string()],
@@ -4888,7 +5440,6 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// The class owning a single-word method head, if any (10.2's dispatch key, used by the unknown-name diagnostic to name the real cause).
     fn method_owner_of_head(&self, word: &str) -> Option<String> {
         if !word
             .chars()
@@ -4907,15 +5458,13 @@ impl<'a> Checker<'a> {
     }
 
     fn check_call(&mut self, call: &ast::CallExpr, expected: Option<&Type>) -> TypedExpr {
-        // §7.0.3 greedy callee resolution, longest reading first: the whole run as one callable (`json text from data`), then a known-function prefix split (`say square root of 16` parses as callee `say square root` → say(square root(16))).
+        // greedy callee resolution: whole run first, then longest function prefix (7.0.3)
         let call = self.rejoin_split_builtin(call);
         let resolved = self.resolve_callee(&call);
-        // Threading, not double-checking: if the callee IS a method (its name is `method <class> <name>` and the class exists), check it here with the receiver type available as the first parameter's expected type, then hand the fully-checked call straight down.
-        // The callee-side guard also keeps the method arm from re-triggering on the rebuilt call.
+        // thread the method check through with receiver type known, then guard against re-entry
         let callee = resolved.callee.display();
         if method_callee_class(self, &callee).is_some() {
-            // 10.5 copy-redirect: an inherited method's callee becomes the defining class's method, with the body checked under the class that declared it and that class as the receiver type.
-            // A `myself` receiver resolves through the EFFECTIVE class (the object's dynamic class), and when the resolution lands on the method being checked that IS calling up (10.5's `speak of myself` inside an override): hop to the base declaration.
+            // inherited method copy-redirect; `myself` in an override hops to the base method (10.5)
             let resolved = if let Some(cname) = method_callee_class(self, &callee) {
                 let mname = callee[format!("method {cname} ").len()..].to_string();
                 let eff_class = if resolved
@@ -4954,7 +5503,7 @@ impl<'a> Checker<'a> {
             } else {
                 resolved
             };
-            // The receiver is checked against the method's own leading parameter type (R-2's receiver-first rule) so a wrong receiver reports the class it needed, not a bare arity error.
+            // receiver checks against the method's leading parameter type (R-2)
             let receiver_ty = self
                 .functions
                 .get(&callee)
@@ -4978,8 +5527,7 @@ impl<'a> Checker<'a> {
         self.check_resolved_call(&resolved, expected, Vec::new())
     }
 
-    /// Multi-word builtins containing a type word (`json text`) lex as a name run split by the type keyword, so the parser hands sema `json(text(from data))`.
-    /// When the callee plus the inner call's callee form a known function name and the inner call is purely prepositional, rejoin them; that is the longest-known reading (7.0.3).
+    /// Rejoin `json text from data` when the type keyword split the callee (7.0.3).
     fn rejoin_split_builtin(&self, call: &ast::CallExpr) -> ast::CallExpr {
         let Some(first) = &call.first else {
             return call.clone();
@@ -5013,10 +5561,7 @@ impl<'a> Checker<'a> {
         out
     }
 
-    /// The sub-span of `span` covering `words[split..]`.
-    /// The words were lexed as one space-separated run, so their extent is computable from the source; falls back to the whole span if the text does not match (defensive; the lexer guarantees the joined form).
-    /// The span of the run's HEAD words, the callee of a split name run (`double` inside `double i`).
-    /// Mirrors `tail_words_span`.
+    /// Sub-span of `span` covering the head words `words[..split]` (the callee).
     fn head_words_span(&self, span: Span, words: &[String], split: usize) -> Span {
         let Some(text) = self.src.get(span.start..span.end) else {
             return span;
@@ -5064,11 +5609,9 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Rewrite a call whose multi-word callee contains a known-function prefix: the longest such prefix becomes the callee and the remaining words plus the original arguments become its single argument call.
     fn resolve_callee(&self, call: &ast::CallExpr) -> ast::CallExpr {
         let words = &call.callee.words;
-        // Greedy longest match (7.0.3): the whole run wins before any split.
-        // `json text from data` is the `json text` builtin, never `json(text from data)`.
+        // whole run wins before any split (7.0.3)
         if words.len() > 1 && self.functions.contains_key(&call.callee.display()) {
             return call.clone();
         }
@@ -5076,24 +5619,20 @@ impl<'a> Checker<'a> {
             for split in (1..words.len()).rev() {
                 let head = words[..split].join(" ");
                 if self.functions.contains_key(&head) {
-                    // Same invariant as the name-split path: the synthetic argument (and the inner call it wraps) takes the tail words' own span, distinct from the outer call's.
-                    // The `using`/`where` suffixes belong to the OUTER call (they are R-3's call suffixes of the whole sentence: `map xs using area` = map(xs, λarea), never xs(λarea)).
+                    // tail gets its own span; using/where suffixes belong to the outer call (R-3)
                     let tail_span = self.tail_words_span(call.callee.span, words, split);
                     let tail_name = Name {
                         words: words[split..].to_vec(),
                         span: tail_span,
                     };
                     let tail_arg = if call.first.is_none() && call.preps.is_empty() {
-                        // A tail with no arguments of its own (`map xs`, `say result`) is a plain NAME: the tail words ARE the argument value (S-14: a non-function callee with no prepositional args is a read/name, never a zero-arg call).
-                        // Only a tail that carries arguments stays a call (`say square root of 16`).
+                        // tail with no args is a name read; tail with own args stays a call (S-14)
                         Expr::Name {
                             name: tail_name.clone(),
                             span: tail_span,
                         }
                     } else {
-                        // The tail continues its own flowcall: its [additive] (outer `first`) and { prep } args.
-                        // The `and`/`with` suffixes belong to the OUTER flowcall.
-                        // `split line and ","` is split(line, ",") because `and` continues the flowcall whose name the parser read as one run (G-22's second half).
+                        // tail keeps its first/prep args; and/with stay on the outer call (G-22)
                         Expr::Call(Box::new(ast::CallExpr {
                             callee: tail_name.clone(),
                             first: call.first.clone(),
@@ -5105,13 +5644,10 @@ impl<'a> Checker<'a> {
                             span: tail_span,
                         }))
                     };
-                    // Arity check: when the tail is a known function whose parameter count exactly matches the arguments the outer call carries beyond the tail read (`say add 2 and 3` has tail `add` taking 2, and the call's `2 and 3` supplies both), the and/with args belong to the TAIL call, not the head.
-                    // The tail already got the `first`/preps; only and/with can still be misrouted, so transfer them.
+                    // move and/with args to the tail call when the tail's arity takes them
                     let tail_str = tail_name.display();
                     let tail_is_fn = self.functions.contains_key(&tail_str);
-                    // G-25: when the tail is a PLAIN NAME (no function), the preps the lexer's one-run read gave it are the HEAD's second positional argument, not reads on the tail.
-                    // `write file c at t` is write_file(c, t), never write_file(c.at(t)).
-                    // The head's arity decides: with room for the tail read plus every prep, they stay positional; a real tail call keeps its own preps (the branch above).
+                    // plain-name tail: preps are the head's extra arguments, not reads (G-25)
                     if !tail_is_fn && !call.preps.is_empty() {
                         if let Some(hsig) = self.functions.get(&head) {
                             let positional = 1 + call.preps.len();
@@ -5213,14 +5749,13 @@ impl<'a> Checker<'a> {
         call.clone()
     }
 
-    /// R-3's one desugaring rule: `where <orexpr>` on a call is the inline lambda `taking it giving back <expr>` (00 §7.9).
-    /// Applied before arity checking so the `using` path sees an ordinary lambda argument.
+    /// Desugar `where <expr>` to `taking it giving back <expr>` (R-3, 7.9).
     fn desugar_where(&mut self, call: &ast::CallExpr) -> ast::CallExpr {
         let Some(where_expr) = &call.where_expr else {
             return call.clone();
         };
         let mut out = call.clone();
-        // `it` as the single parameter (11.1's implicit single parameter).
+        // `it` is the implicit single parameter (11.1)
         let it = Name {
             words: vec!["it".to_string()],
             span: expr_span(where_expr),
@@ -5234,10 +5769,7 @@ impl<'a> Checker<'a> {
         out
     }
 
-    /// 11.2's implicit-parameter rule: a `using` argument written as a bare comparison (`using it plus 5`, `using it is at least 80`) is the inline lambda `taking it giving back <expr>`.
-    /// The `it` in scope makes the element name; an explicit `taking …` lambda is untouched.
-    /// A bare name (`using double`) stays a function-value read.
-    /// For `combine`, the first `with`-bound name is the accumulator: it becomes the lambda's LEADING formal (`using start plus it` = `taking start and it giving back start plus it`, §11.2), not a captured constant.
+    /// Desugar bare `using <expr>` to an inline lambda; bare names stay function values (11.2).
     fn desugar_using(&mut self, call: &ast::CallExpr) -> ast::CallExpr {
         let Some(lam) = &call.using_arg else {
             return call.clone();
@@ -5246,7 +5778,6 @@ impl<'a> Checker<'a> {
         let is_combine = callee == "combine";
         let is_bare_it_expr = match &**lam {
             Expr::Lambda { .. } => false,
-            // Any non-lambda, non-bare-name expression is an implicit-`it` body (`it plus 5`); a bare `Name` may be a function value.
             Expr::Name { .. } => false,
             _ => true,
         };
@@ -5260,7 +5791,7 @@ impl<'a> Checker<'a> {
             span,
         }];
         if is_combine {
-            // The accumulator's name is the first `with` label (`with start 0`); it leads the formals so the fold can rebind it each step.
+            // combine's first `with` name becomes the leading lambda parameter (11.2)
             if let Some((acc, _)) = call.with_args.first() {
                 params.insert(0, acc.clone());
             }
@@ -5279,12 +5810,9 @@ impl<'a> Checker<'a> {
         _expected: Option<&Type>,
         checked_pre: Vec<TypedExpr>,
     ) -> TypedExpr {
-        // M1 call suffixes (R-3): `where <orexpr>` desugars to the inline lambda `taking it giving back <expr>`, one desugaring rule, checked as the lambda it means.
-        // It must exist before arity checking adds its argument.
+        // where/using desugar before arity checking (R-3); with-bound names are in scope (§7.15)
         let call = self.desugar_where(call);
-        let call = self.desugar_using(&call); // The `using` lambda is checked AFTER the leading list argument (the
-                                              // combinator callees below), so the element type can seed the lambda's parameter type (11.2: the combinator gives the lambda its input).
-                                              // `with`-suffix names (`combine … with start 0 using start plus it`) are in scope for the lambda body per §7.15's lambda note.
+        let call = self.desugar_using(&call);
         let mut extra_args: Vec<Expr> = Vec::new();
         let mut checked_extra: Vec<TypedExpr> = Vec::new();
         let mut with_scope: Vec<(String, Type)> = Vec::new();
@@ -5300,9 +5828,67 @@ impl<'a> Checker<'a> {
             extra_args.push((**lam).clone());
         }
         let callee = call.callee.display();
-        // LOM provenance: function-call events key on the callee span (26.5).
+        // free all at <name> names an arena, not a value argument (9.8)
+        if callee == "free all" {
+            self.callee_spans.insert(call.span, call.callee.span);
+            let arg = call
+                .first
+                .as_ref()
+                .map(|a| &*a.expr)
+                .or_else(|| call.preps.first().map(|(_, a)| &*a.expr))
+                .or_else(|| call.and_args.first().map(|a| &*a.expr));
+            let name = match arg {
+                Some(Expr::Name { name, .. }) => name.display(),
+                _ => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0435",
+                            "`free all at` needs the name of an enclosing arena.",
+                            call.span,
+                        )
+                        .with_explanation("Write the arena's name after `at`: `free all at scratch`.")
+                        .with_fix("free all at scratch"),
+                    );
+                    String::new()
+                }
+            };
+            self.require_raw_or_owning(call.span, "Freeing an arena");
+            match self.arena_stack.last() {
+                None => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0435",
+                            format!("`free all at {name}` has no enclosing arena — wrap it in `within arena {name}`."),
+                            call.span,
+                        )
+                        .with_explanation("`free all at <name>` releases the allocations of the innermost `within arena <name>` region it sits in (9.8).")
+                        .with_fix(format!("within arena {name}"))
+                        .with_fix_why("the `within arena <name>` region is what owns the allocations being freed."),
+                    );
+                }
+                Some(top) if *top != name => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            "E0435",
+                            format!("`free all at {name}` must name the innermost arena `{top}`."),
+                            call.span,
+                        )
+                        .with_explanation("Only the innermost arena being executed can be freed: freeing an outer arena would dangle the inner one's allocations.")
+                        .with_fix(format!("free all at {top}")),
+                    );
+                }
+                _ => {}
+            }
+            if !with_scope.is_empty() {
+                self.pop_scope();
+            }
+            return TypedExpr {
+                expr: Expr::Call(Box::new(call.clone())),
+                ty: Type::NothingLit,
+            };
+        }
+        // LOM provenance: call events key on the callee span (26.5)
         self.callee_spans.insert(call.span, call.callee.span);
-        // Arguments in call order (the `using` lambda is the last argument, R-3's fixed suffix order).
         let mut args: Vec<&Expr> = Vec::new();
         if let Some(first) = &call.first {
             args.push(&first.expr);
@@ -5320,9 +5906,7 @@ impl<'a> Checker<'a> {
         let sig = self.functions.get(&callee).cloned();
         match sig {
             None => {
-                // Function-value application (11.1): a callee binding that holds a function applies its arguments.
-                // `make f equal to double` then `f of 21`, `f 5`, `f of f of 3` rewrites to the proven runtime shape `call <callee> <args…>` (MIR's CallClosure path): one dispatcher, no second application semantics.
-                // Field/index reads fall through below: their callee is a structure/indexed binding, not a function binding.
+                // function-value binding: rewrite application to `call <callee> <args…>` (11.1)
                 if matches!(
                     self.lookup(&callee),
                     Some(Binding {
@@ -5362,10 +5946,7 @@ impl<'a> Checker<'a> {
                     }
                     return out;
                 }
-                // Method call with the receiver in the call's suffix (10.2): `add 5 to c`, `add points of p`, `rename of d`.
-                // The callee head words are the method's name and one suffix argument names a binding whose class owns that method.
-                // The receiver moves to the leading argument (R-2) and the remaining suffix arguments follow in order.
-                // Field-first (7.11's read convention): a head that names a field of the receiver's class stays a read.
+                // method call with receiver in a suffix: `add 5 to c` (10.2)
                 {
                     let mut suffixes: Vec<&ast::Arg> = Vec::new();
                     if let Some(f) = &call.first {
@@ -5379,8 +5960,7 @@ impl<'a> Checker<'a> {
                     }
                     let head = callee.clone();
                     for (i, sarg) in suffixes.iter().enumerate() {
-                        // The receiver may arrive wrapped: `compare to of v with other "y"` (§70's frozen form) binds `with` to the nearest open call (the bare receiver name), so the suffix argument is `v with other …`.
-                        // Unwrap the receiver and carry its labeled arguments to the rebuilt method call.
+                        // unwrap a receiver with `with` args and carry them to the method call
                         let (rname, inner_with): (&ast::Name, Vec<(ast::Name, ast::Arg)>) =
                             match sarg.expr.as_ref() {
                                 ast::Expr::Name { name, .. } => (name, Vec::new()),
@@ -5400,9 +5980,7 @@ impl<'a> Checker<'a> {
                         let Some(b) = self.lookup(&rname.display()) else {
                             continue;
                         };
-                        // 12.3 body-side dispatch: a suffix whose receiver is a constrained parameter dispatches through the interface (`iface <I> <m>`, the 10.6 vtable).
-                        // The method must be one of the interface's requirements; the constraint is exactly what makes the call legal.
-                        // On an unconstrained `anything` this same path falls through to the unknown-method diagnostic below (nothing is known about the value, so no method call can be proven real).
+                        // interface receiver dispatches through the 10.6 vtable when the method is a requirement (12.3)
                         if let Type::Iface(iname) = &b.ty {
                             let iname = iname.clone();
                             let reqs = self.interfaces.get(&iname).cloned().unwrap_or_default();
@@ -5492,7 +6070,6 @@ impl<'a> Checker<'a> {
                         if suffixes.len() == 1 && self.struct_or_class_field(&s, &head).is_some() {
                             break;
                         }
-                        // 10.5 copy-redirect: resolve through the base chain.
                         let Some(method) = self.resolve_inherited_method(&s, &head) else {
                             continue;
                         };
@@ -5527,9 +6104,7 @@ impl<'a> Checker<'a> {
                         return self.check_call(&rebuilt, _expected);
                     }
                 }
-                // Flowing field/index reads (7.6/7.11): `name of p`, `things at 2`.
-                // A non-function callee with exactly one prepositional argument is a read, not a call.
-                // For `of`, the argument is the base and the callee names the field; for `at`, the callee is the base and the argument the index.
+                // flowing read: non-function callee with one prep arg (`name of p`, `things at 2`) (7.6/7.11)
                 if call.first.is_none()
                     && call.and_args.is_empty()
                     && call.with_args.is_empty()
@@ -5596,7 +6171,6 @@ impl<'a> Checker<'a> {
             }
             Some(sig) => {
                 let n_pre = args.len() - extra_args.len();
-                // Arguments already checked by the method-call thread come through `checked_pre` (the receiver against its parameter type); every other call checks its own arguments here.
                 let mut checked: Vec<TypedExpr> =
                     if checked_pre.len() == n_pre && !checked_pre.is_empty() {
                         checked_pre
@@ -5606,11 +6180,9 @@ impl<'a> Checker<'a> {
                             .map(|a| self.check_expr(a, None))
                             .collect()
                     };
-                // The `using` lambda: now that the leading arguments are checked, derive its expected parameter type from the combinator's list element (`map a list of 1, 2 using it plus 5` checks `it` as a number; 11.2).
-                // `map`/`keep` take the function as their second argument; `combine` as its third.
+                // derive the using lambda's parameter type from the combinator's list element type (11.2)
                 if !extra_args.is_empty() {
-                    // `map`/`keep`: one formal (the element).
-                    // `combine`: two formals (accumulator, element), 11.2's fold shape.
+                    // map/keep take one formal; combine takes (accumulator, element) (11.2)
                     let elem: Option<Type> = match callee.as_str() {
                         "map" | "keep" | "combine" => checked.first().and_then(|c| match &c.ty {
                             Type::List(e) => Some((**e).clone()),
@@ -5655,7 +6227,7 @@ impl<'a> Checker<'a> {
                 }
                 checked.extend(checked_extra.iter().cloned());
                 let n = checked.len();
-                // 17.2/18.1: a C call is the unsafe boundary's reason for existing; it is legal only inside `unsafe because …`.
+                // C calls are only legal inside unsafe (17.2/18.1)
                 if self.foreign_sites.contains_key(&callee) && self.in_unsafe == 0 {
                     self.diags.push(
                         Diagnostic::error(
@@ -5675,9 +6247,7 @@ impl<'a> Checker<'a> {
                         )),
                     );
                 }
-                // 9.6: owning-tier transfer modes.
-                // A call with `owned` or `borrowed` parameters is legal only inside `within owning`, the region where ownership discipline applies.
-                // `owned` then moves each named argument.
+                // owning-tier parameters need within owning; owned moves the argument (9.6)
                 if let Some(modes) = self.param_modes.get(&callee).cloned() {
                     if modes.iter().any(|m| *m != ast::ParamMode::None) {
                         if self.in_owning == 0 {
@@ -5711,9 +6281,8 @@ impl<'a> Checker<'a> {
                     }
                 }
                 let (ty, can_fail) = match callee.as_str() {
-                    // Output/input (7.1, S-9)
+                    // output/input
                     "say" => {
-                        // One argument of any type (everything prints, S-9).
                         if n != 1 {
                             self.diags
                                 .push(self.bad_arity(&callee, 1, n, call.callee.span));
@@ -5729,12 +6298,9 @@ impl<'a> Checker<'a> {
                         }
                         (Type::Text, false)
                     }
-                    // Tasks and channels (14.2/14.3 v0.1)
+                    // tasks and channels
                     "send" => {
-                        // `send <v> to <ch>`: two arguments, the channel second.
-                        // Produces nothing.
-                        // The channel must ride the `to` prep: a comma call has no marker saying which argument is the channel, and the HIR rewrite (which keys on the prep) would leave an unknown function that panics at runtime.
-                        // Reject at check time (E0391).
+                        // send <v> to <ch>: the channel must ride the `to` prep (E0391)
                         if n == 2 && !call.preps.iter().any(|(p, _)| *p == ast::Prep::To) {
                             self.diags.push(self.channel_call_needs_prep(&callee, call.callee.span));
                         } else if n != 2 {
@@ -5758,8 +6324,7 @@ impl<'a> Checker<'a> {
                         (Type::NothingLit, false)
                     }
                     "receive" => {
-                        // `receive from <ch>`: one argument, the channel.
-                        // Same E0391 rule as `send`: without the `from` prep the call is not the channel form and cannot lower.
+                        // receive from <ch>: the channel must ride the `from` prep (E0391)
                         if n == 1 && !call.preps.iter().any(|(p, _)| *p == ast::Prep::From) {
                             self.diags.push(self.channel_call_needs_prep(&callee, call.callee.span));
                         } else if n != 1 {
@@ -5773,9 +6338,7 @@ impl<'a> Checker<'a> {
                                 self.diags.push(self.receive_needs_channel(&other, sp));
                             }
                         }
-                        // The message type.
-                        // Statically can-fail=false: the frozen demo form is a bare `say receive from m`, and `first of <empty list>` set the precedent that domain failures (an empty channel) are runtime failures, catchable by `attempt`, not static capability requirements (R-20 covers statically-fallible calls).
-                        // The join barrier runs before the failure.
+                        // message type; empty-channel failure is a runtime failure, catchable by attempt
                         let elem = checked
                             .first()
                             .and_then(|c| match &c.ty {
@@ -5785,8 +6348,7 @@ impl<'a> Checker<'a> {
                             .unwrap_or(Type::Error);
                         (elem, false)
                     }
-                    // Conversions (D-39, S-7).
-                    // `number from text` can fail.
+                    // conversions (D-39); number from text can fail
                     "number" => {
                         if n != 1 {
                             self.diags
@@ -5816,7 +6378,6 @@ impl<'a> Checker<'a> {
                         (Type::Decimal, true)
                     }
                     "text" => {
-                        // `text from <value>`: any M0 value formats (S-9).
                         if n != 1 {
                             self.diags
                                 .push(self.bad_arity(&callee, 1, n, call.callee.span));
@@ -5824,7 +6385,6 @@ impl<'a> Checker<'a> {
                         (Type::Text, false)
                     }
                     "random" => {
-                        // `random from 1 to 6`: two numbers (S-7).
                         if n != 2 {
                             self.diags
                                 .push(self.bad_arity(&callee, 2, n, call.callee.span));
@@ -5834,9 +6394,8 @@ impl<'a> Checker<'a> {
                         }
                         (Type::Number, false)
                     }
-                    // Collection queries (7.6, S-13)
+                    // collection queries
                     "first" => {
-                        // `first of <list>` → the element as an option (S-13).
                         if n != 1 {
                             self.diags
                                 .push(self.bad_arity(&callee, 1, n, call.callee.span));
@@ -5870,6 +6429,11 @@ impl<'a> Checker<'a> {
                                 | Type::Text
                                 | Type::CString
                                 | Type::Error => {}
+                                Type::Struct(sname)
+                                    if self
+                                        .structs
+                                        .get(sname)
+                                        .map_or(false, |s| s.c_layout.is_some()) => {}
                                 other => {
                                     self.diags.push(
                                         Diagnostic::error(
@@ -5898,7 +6462,36 @@ impl<'a> Checker<'a> {
                         }
                         (Type::Text, false)
                     }
-                    // Text operations
+                    // M4 text module: `starts with`, `ends with`, `replace`.
+                    "starts with" | "ends with" | "replace" => {
+                        if !self.is_used("text") {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "E0353",
+                                    format!("`{callee}` is in the `text` module — write `use text` at the top of the file."),
+                                    call.callee.span,
+                                )
+                                .with_fix("use text")
+                                .with_fix_why("the name belongs to the `text` module, and a module's functions are only in scope once the file uses it"),
+                            );
+                        }
+                        let want = if callee == "replace" { 3 } else { 2 };
+                        if n != want {
+                            self.diags
+                                .push(self.bad_arity(&callee, want, n, call.callee.span));
+                        } else {
+                            for (i, c) in checked.iter().enumerate() {
+                                self.require_type(
+                                    c,
+                                    &Type::Text,
+                                    &format!("`{callee}`"),
+                                    ["the text", "the old text", "the new text"].get(i).copied().unwrap_or("the text"),
+                                );
+                            }
+                        }
+                        (if callee == "replace" { Type::Text } else { Type::Boolean }, false)
+                    }
+                    // text operations
                     "uppercase" | "lowercase" | "trim" => {
                         if n != 1 {
                             self.diags
@@ -5913,7 +6506,7 @@ impl<'a> Checker<'a> {
                         }
                         (Type::Text, false)
                     }
-                    // Math module (G-9)
+                    // math
                     "square root" | "floor" => {
                         if !self.is_used("math") {
                             self.diags.push(
@@ -5944,7 +6537,6 @@ impl<'a> Checker<'a> {
                         };
                         (ty, false)
                     }
-                    // G-27: `bigger of a and b` / `smaller of a and b`, the §7.8 exemplars, in the math module: two numbers in, the larger/smaller one out.
                     "bigger" | "smaller" => {
                         if !self.is_used("math") {
                             self.diags.push(
@@ -5976,8 +6568,7 @@ impl<'a> Checker<'a> {
                         }
                         (Type::Number, false)
                     }
-                    // M1 combinators (§11.2): stdlib over lists plus a function argument.
-                    // `with start` is combine's labeled start value; the lambda is the last argument.
+                    // combinators (11.2): list plus function argument; `with start` is combine's seed
                     "map" => {
                         if n != 2 {
                             self.diags
@@ -6025,8 +6616,7 @@ impl<'a> Checker<'a> {
                         }
                     }
                     "combine" => {
-                        // `combine items with start 0 using start plus it`: 3 arguments (list, start, function).
-                        // The function takes (accumulator, element) and the result type is the start value's type (11.2's fold).
+                        // combine: 3 arguments (list, start, function); result type is the start type (11.2)
                         if n != 3 {
                             self.diags
                                 .push(self.bad_arity(&callee, 3, n, call.callee.span));
@@ -6047,8 +6637,7 @@ impl<'a> Checker<'a> {
                             }
                         }
                     }
-                    // Text module surface at M1 (docs/07: split/join/trim/contains are the student text-processing set).
-                    // All spellings fit the frozen call grammar: `split text and separator` (R-1's `and`-separated args).
+                    // text builtins: split/join/trim/contains (docs/07)
                     "split" => {
                         if n != 2 {
                             self.diags
@@ -6102,9 +6691,48 @@ impl<'a> Checker<'a> {
                             None => (Type::Error, false),
                         }
                     }
-                    // Files module (§19.1, roadmap M1).
-                    // Spellings fit the frozen grammar and §7.13's own example: `open file at path` (a multi-word callee + the `at` preposition), `write text at path` (callee `write file`).
-                    // Every file operation can fail (§13.1; at M1 the failure value is the message text, S-10).
+                    // deallocate releases a raw allocation early (18.3)
+                    "deallocate" => {
+                        self.require_raw_or_owning(call.span, "Deallocating raw memory");
+                        if n != 1 {
+                            self.diags
+                                .push(self.bad_arity(&callee, 1, n, call.callee.span));
+                        } else if !matches!(checked[0].ty, Type::RawPointer(_) | Type::Error) {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    "E0345",
+                                    format!("`deallocate` needs a raw pointer, but this is {}.", checked[0].ty.display()),
+                                    call.span,
+                                )
+                                .with_explanation("Only a pointer made by `allocate` or `a raw pointer to T with size N` can be deallocated."),
+                            );
+                        }
+                        (Type::NothingLit, false)
+                    }
+                    "load byte" => {
+                        self.require_unsafe(call.span, "Raw memory loads");
+                        if n != 1 {
+                            self.diags
+                                .push(self.bad_arity(&callee, 1, n, call.callee.span));
+                        } else {
+                            match &checked[0].ty {
+                                Type::RawPointer(elem) if matches!(**elem, Type::Byte) => {}
+                                Type::Error => {}
+                                other => {
+                                    self.diags.push(
+                                        Diagnostic::error(
+                                            "E0345",
+                                            format!("`load byte` needs a raw pointer to byte, but this is {}.", other.display()),
+                                            call.span,
+                                        )
+                                        .with_explanation("Make the buffer with `allocate N bytes` or `a raw pointer to byte with size N`."),
+                                    );
+                                }
+                            }
+                        }
+                        (Type::Number, false)
+                    }
+                    // files module: every op can fail (19.1, 13.1)
                     "open file" => {
                         if n != 1 {
                             self.diags
@@ -6192,9 +6820,7 @@ impl<'a> Checker<'a> {
                         };
                         (ty, false)
                     }
-                    // Network module (M2: the sockets/HTTP surface).
-                    // Listeners and connections are numbers (the handle story in lagom_mir's NetOp).
-                    // Five ops can fail (13.1, the failure value the message text, S-10); `port of …` and `close …` cannot.
+                    // network module: listeners and connections are numeric handles; only port/close cannot fail
                     "open listener" => {
                         if n != 1 {
                             self.diags
@@ -6209,8 +6835,7 @@ impl<'a> Checker<'a> {
                         }
                         (Type::Number, true)
                     }
-                    // Arguments read `at <port> to <host>`.
-                    // The `to` prep cannot open a flowing call (the parser reserves the `to`-first slot for `equal to`/`set … to`), so the port rides `at` and the host rides `to`.
+                    // open connection reads `at <port> to <host>`
                     "open connection" => {
                         if n != 2 {
                             self.diags
@@ -6307,12 +6932,119 @@ impl<'a> Checker<'a> {
                         }
                         (Type::NothingLit, false)
                     }
-                    // JSON module (§19.1).
-                    // Spellings mirror D-39's conversion pattern and fit the frozen call grammar: `json from text` parses (can fail on bad input); `json text from value` formats (cannot fail).
-                    // The M1 JSON value surface is a text→text map (the teaching subset; richer shapes come with the M2+ batteries json module, docs/07 open question).
+                    // M4 batteries: csv, environment, time, testing, errors
+                    "parse csv" => {
+                        self.require_module_used(&callee, "csv", call.callee.span);
+                        if n != 1 {
+                            self.diags.push(self.bad_arity(&callee, 1, n, call.callee.span));
+                        } else {
+                            self.require_type(&checked[0], &Type::Text, "`parse csv`", "the CSV text");
+                        }
+                        (Type::List(Box::new(Type::List(Box::new(Type::Text)))), true)
+                    }
+                    "csv text" => {
+                        self.require_module_used(&callee, "csv", call.callee.span);
+                        if n != 1 {
+                            self.diags.push(self.bad_arity(&callee, 1, n, call.callee.span));
+                        } else {
+                            self.require_type(
+                                &checked[0],
+                                &Type::List(Box::new(Type::List(Box::new(Type::Text)))),
+                                "`csv text from`",
+                                "a list of rows of text",
+                            );
+                        }
+                        (Type::Text, false)
+                    }
+                    "environment variable" => {
+                        self.require_module_used(&callee, "environment", call.callee.span);
+                        if n != 1 {
+                            self.diags.push(self.bad_arity(&callee, 1, n, call.callee.span));
+                        } else {
+                            self.require_type(&checked[0], &Type::Text, "`environment variable`", "the variable's name");
+                        }
+                        (Type::Option(Box::new(Type::Text)), false)
+                    }
+                    "environment variables" => {
+                        self.require_module_used(&callee, "environment", call.callee.span);
+                        if n != 0 {
+                            self.diags.push(self.bad_arity(&callee, 0, n, call.callee.span));
+                        }
+                        (Type::Map(Box::new(Type::Text), Box::new(Type::Text)), false)
+                    }
+                    "current time" | "monotonic time" => {
+                        self.require_module_used(&callee, "time", call.callee.span);
+                        if n != 0 {
+                            self.diags.push(self.bad_arity(&callee, 0, n, call.callee.span));
+                        }
+                        (Type::Number, false)
+                    }
+                    "utc time" => {
+                        self.require_module_used(&callee, "time", call.callee.span);
+                        if n != 1 {
+                            self.diags.push(self.bad_arity(&callee, 1, n, call.callee.span));
+                        } else {
+                            self.require_type(&checked[0], &Type::Number, "`utc time from`", "the time in milliseconds");
+                        }
+                        (Type::Text, false)
+                    }
+                    "ensure equal" | "ensure different" => {
+                        self.require_module_used(&callee, "testing", call.callee.span);
+                        if n != 2 {
+                            self.diags.push(self.bad_arity(&callee, 2, n, call.callee.span));
+                        } else {
+                            let lt = &checked[0].ty;
+                            let rt = &checked[1].ty;
+                            let ok = match (lt, rt) {
+                                (Type::Error, _) | (_, Type::Error) => true,
+                                (Type::NothingLit, other) | (other, Type::NothingLit) => {
+                                    matches!(other, Type::Option(_) | Type::NothingLit)
+                                }
+                                (a, b) => {
+                                    unify_numeric(a, b).is_some()
+                                        || a == b
+                                        || option_holds(a, b)
+                                        || option_holds(b, a)
+                                }
+                            };
+                            if !ok {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        "E0355",
+                                        format!(
+                                            "You cannot compare {} with {}.",
+                                            lt.display(),
+                                            rt.display()
+                                        ),
+                                        call.span,
+                                    )
+                                    .with_explanation("Two values can be compared only when they have the same type."),
+                                );
+                            }
+                        }
+                        (Type::NothingLit, false)
+                    }
+                    "error" => {
+                        self.require_module_used(&callee, "errors", call.callee.span);
+                        if n != 1 {
+                            self.diags.push(self.bad_arity(&callee, 1, n, call.callee.span));
+                        } else {
+                            self.require_type(&checked[0], &Type::Text, "`error from`", "the error message");
+                        }
+                        (Type::Text, false)
+                    }
+                    "annotate error" => {
+                        self.require_module_used(&callee, "errors", call.callee.span);
+                        if n != 2 {
+                            self.diags.push(self.bad_arity(&callee, 2, n, call.callee.span));
+                        } else {
+                            self.require_type(&checked[0], &Type::Text, "`annotate error`", "the error message");
+                            self.require_type(&checked[1], &Type::Text, "`annotate error`", "the context");
+                        }
+                        (Type::Text, false)
+                    }
+                    // json module: `json from text` can fail; `json text from value` formats
                     "json" => {
-                        // `json from <text>`: parse JSON text (can fail).
-                        // Result: a map from text to text (student values).
                         if n != 1 {
                             self.diags
                                 .push(self.bad_arity(&callee, 1, n, call.callee.span));
@@ -6327,7 +7059,6 @@ impl<'a> Checker<'a> {
                         (Type::Map(Box::new(Type::Text), Box::new(Type::Text)), true)
                     }
                     "json text" => {
-                        // `json text from <value>`: format a value (S-9's rules; maps format as JSON objects).
                         if n != 1 {
                             self.diags
                                 .push(self.bad_arity(&callee, 1, n, call.callee.span));
@@ -6335,8 +7066,7 @@ impl<'a> Checker<'a> {
                         (Type::Text, false)
                     }
                     "call" => {
-                        // `call <closure> [with args…]`: apply a closure value (11.1).
-                        // The closure's function type fixes the result; an unknown operand keeps Error.
+                        // call <closure> [with args…]: apply a closure value (11.1)
                         if n < 1 {
                             self.diags
                                 .push(self.bad_arity(&callee, 1, n, call.callee.span));
@@ -6347,9 +7077,7 @@ impl<'a> Checker<'a> {
                         };
                         (ty, false)
                     }
-                    // Method calls (10.2/R-2): the receiver is the first argument of the function the method lowers to.
-                    // Dispatch keys on the type of the receiver argument, not the source order: `bump c` has the receiver leading, `add 5 to c` carries it in a prep.
-                    // "Field first": a bare read (`count of c`) is the read form; only a call with more arguments dispatches to the method.
+                    // method call: receiver is the first parameter; dispatch keyed on receiver type (10.2/R-2)
                     _ if is_method_call(self, &callee, checked.first().map(|c| &c.ty)) => {
                         if n != sig.params.len() {
                             self.diags.push(self.bad_arity(
@@ -6374,7 +7102,7 @@ impl<'a> Checker<'a> {
                         };
                         (ret, sig.can_fail)
                     }
-                    // User functions
+                    // user functions
                     _ => {
                         if n != sig.params.len() {
                             self.diags.push(self.bad_arity(
@@ -6391,8 +7119,7 @@ impl<'a> Checker<'a> {
                                 }
                             }
                         }
-                        // Unhandled can-fail call in expression position (13.1): legal only inside an attempt's checked region.
-                        // In a finalizer the same unhandled site is E0377: a cleanup has no caller to propagate to (R-20.3).
+                        // unhandled can-fail call needs attempt; finalizers reject it (13.1/R-20.3)
                         if sig.can_fail && self.attempt_depth == 0 {
                             if self.in_deinit {
                                 self.diags.push(self.finalizer_failure(&callee, call.span));
@@ -6408,9 +7135,7 @@ impl<'a> Checker<'a> {
                         (ret, sig.can_fail)
                     }
                 };
-                // The E0302 rule keys off can-fail sites, not signatures: for builtins the can-fail-ness comes from the table above.
-                // In a finalizer body (10.4) the same site is E0377 instead, because there is no caller to propagate to (R-20.3).
-                // An attempt-handled call is legal in both places: the site sits inside a handler, so `attempt_depth > 0` here.
+                // unhandled can-fail site: E0302, or E0377 inside a finalizer
                 if can_fail && self.attempt_depth == 0 && !matches!(sig.origin, Origin::User) {
                     if self.in_deinit {
                         self.diags.push(self.finalizer_failure(&callee, call.span));
@@ -6424,7 +7149,6 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Rebuild the call expression with checked argument expressions, the resolved form downstream stages consume.
     fn rebuild_call(&self, call: &ast::CallExpr, checked: Vec<TypedExpr>) -> Expr {
         let mut it = checked.into_iter();
         let mut out = call.clone();
@@ -6448,8 +7172,7 @@ impl<'a> Checker<'a> {
                 a.expr = Box::new(t.expr);
             }
         }
-        // The `using` lambda is the trailing checked argument (R-3's fixed suffix order).
-        // Swap in its checked form so HIR lowers the closure value, not the raw source text.
+        // swap in the checked using lambda so HIR lowers it (R-3)
         if out.using_arg.is_some() {
             if let Some(t) = it.next() {
                 out.using_arg = Some(Box::new(t.expr));
@@ -6458,9 +7181,11 @@ impl<'a> Checker<'a> {
         Expr::Call(Box::new(out))
     }
 
-    /// A flowing field read (`name of p`): the callee names the field, the `of`-argument is the base.
-    /// Type comes from the structure's field table.
+    /// Flowing field read `name of p`; type from the field table.
     fn field_read(&mut self, field: &str, base: TypedExpr, rebuilt: Expr, span: Span) -> TypedExpr {
+        if let Type::Struct(sname) = &base.ty {
+            self.check_c_struct_access(sname, span, "Reading a field of");
+        }
         let ty = match &base.ty {
             Type::Struct(sname) => match self.struct_or_class_field(sname, field) {
                 Some(t) => t,
@@ -6494,14 +7219,13 @@ impl<'a> Checker<'a> {
                 Type::Error
             }
         };
-        // 14.4: reading a shared field is a method-body privilege.
+        // reading a shared field is method-only (14.4)
         if let Type::Struct(sname) = &base.ty {
             self.check_shared_field_access(sname, field, span);
         }
         TypedExpr { expr: rebuilt, ty }
     }
 
-    /// A flowing index read (`things at 2`): the callee is the base, the `at` argument is the index.
     fn index_read(
         &mut self,
         base: TypedExpr,
@@ -6538,8 +7262,7 @@ impl<'a> Checker<'a> {
                 (**v).clone()
             }
             Type::Text => {
-                // §7.7: `greeting at 2` is a Unicode code point by position (0-based, like list indexing).
-                // Produces a 1-character text.
+                // §7.7: indexing text yields a one-character text (0-based code point)
                 if !matches!(index.ty, Type::Number | Type::Error) {
                     self.diags.push(Diagnostic::error(
                         "E0342",
@@ -6568,8 +7291,7 @@ impl<'a> Checker<'a> {
         TypedExpr { expr: rebuilt, ty }
     }
 
-    /// `binding origin` (M2 diagnostics): where a name was made.
-    /// The secondary label quotes this line so the error shows where the value came from, not only its current type.
+    /// Where a binding was made, for the secondary label (M2).
     fn binding_label(&self, name: &str, what: &str) -> Option<(Span, String)> {
         let b = self
             .scopes
@@ -6588,8 +7310,7 @@ impl<'a> Checker<'a> {
     }
 
     fn unhandled_failure(&self, callee: &str, span: Span) -> Diagnostic {
-        // M2: the fix quotes the student's actual call.
-        // The root cause is this unhandled call, so the fix wraps exactly it, not a skeleton the student has to transplant (a transplant invites a fix-after-fix cycle when the call has arguments or `and` arguments).
+        // fix wraps the student's actual call, not a skeleton
         let call = self
             .src
             .get(span.start..span.end.min(self.src.len()))
@@ -6605,9 +7326,7 @@ impl<'a> Checker<'a> {
         .with_fix_why(format!("the `attempt` turns the error into a value your program handles on the `if it fails` branch — the failure from `{callee}` can no longer escape unhandled"))
     }
 
-    /// R-20.3: an unhandled can-fail site inside `before last reference disappears`.
-    /// The finalizer has no caller, so a failure has nowhere to go.
-    /// Cleanup cannot fail, by design (E0377).
+    /// Unhandled can-fail site inside a finalizer (E0377, R-20.3).
     fn finalizer_failure(&self, what: &str, span: Span) -> Diagnostic {
         Diagnostic::error(
             "E0377",
@@ -6630,7 +7349,7 @@ impl<'a> Checker<'a> {
         )
     }
 
-    /// The `using` argument of `map`/`combine` must be a one-parameter function (11.2); `it` lambdas and `where` sugar produce exactly that.
+    /// using argument for map/combine must be a one-parameter function (11.2).
     fn require_function_of_1(&mut self, f: &TypedExpr, callee: &str) {
         match &f.ty {
             Type::Function(params, _) if params.len() == 1 => {}
@@ -6657,7 +7376,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// `keep`'s `where`/`using` argument must produce a boolean.
+    /// keep's using/where argument must return boolean.
     fn require_predicate(&mut self, f: &TypedExpr, callee: &str) {
         match &f.ty {
             Type::Function(_, ret) if matches!(**ret, Type::Boolean | Type::Error) => {}
@@ -6684,7 +7403,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// `combine`'s `using` argument takes (accumulator, element) and answers the accumulator's type (11.2's fold shape).
+    /// combine's using argument takes (accumulator, element) and returns the accumulator type (11.2).
     fn require_function_of_2(&mut self, f: &TypedExpr, callee: &str, acc_ty: &Type) {
         match &f.ty {
             Type::Function(params, ret) if params.len() == 2 => {
@@ -6734,7 +7453,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// The element type `map` produces: the function's return type when known, otherwise the input element type (inference fallback).
+    /// map's result element type: function return if known, else input element type.
     fn apply_result(&self, elem: &Type, f: Option<&TypedExpr>) -> Type {
         match f.map(|t| &t.ty) {
             Some(Type::Function(_, ret)) if !matches!(**ret, Type::Error) => (**ret).clone(),
@@ -6751,7 +7470,6 @@ impl<'a> Checker<'a> {
         .with_explanation("The combinators walk a list one element at a time.")
     }
 
-    /// `send <v> to <ch>` where <ch> is not a channel (14.3).
     fn send_needs_channel(&self, got: Type, span: Span) -> Diagnostic {
         Diagnostic::error(
             "E0393",
@@ -6767,8 +7485,7 @@ impl<'a> Checker<'a> {
         .with_note("Write the channel you meant: `send … to <a channel of …>`.")
     }
 
-    /// `send`/`receive` written as an ordinary comma call (14.3): the channel must ride the `to`/`from` prep.
-    /// Without it the call is not the channel form; it would reach the backends as an unknown function and panic at runtime, so it is rejected at check time.
+    /// send/receive need the to/from prep form (14.3).
     fn channel_call_needs_prep(&self, callee: &str, span: Span) -> Diagnostic {
         let (fix, fix_why) = if callee == "send" {
             (
@@ -6797,7 +7514,6 @@ impl<'a> Checker<'a> {
         .with_concept("Channels (14.3)")
     }
 
-    /// `receive from <ch>` where <ch> is not a channel (14.3).
     fn receive_needs_channel(&self, got: &Type, span: Span) -> Diagnostic {
         Diagnostic::error(
             "E0394",
@@ -6813,7 +7529,7 @@ impl<'a> Checker<'a> {
         .with_note("Write the channel you meant: `receive from <a channel of …>`.")
     }
 
-    // Binary operators (D-30, S-1/S-3/S-4)
+    // binary operators
 
     fn check_binary(
         &mut self,
@@ -6823,8 +7539,7 @@ impl<'a> Checker<'a> {
         span: Span,
         expected: Option<&Type>,
     ) -> TypedExpr {
-        // Equality: structural, same-typed values (D-30).
-        // `nothing` compares only against options (8.5: no null exists to compare with).
+        // equality is structural for same-typed values; nothing only compares to options (D-30, 8.5)
         if matches!(op, BinOp::Equal | BinOp::NotEqual) {
             let lt = self.check_expr(left, None);
             let rt = self.check_expr(right, None);
@@ -6836,8 +7551,7 @@ impl<'a> Checker<'a> {
                 (a, b) => {
                     unify_numeric(a, b).is_some()
                         || a == b
-                        // R-6: options compare transparently.
-                        // `first of xs is equal to 7` reads the contained value, the same value reading 8.5 gives `say` of an option.
+                        // options compare transparently by their contained value (R-6)
                         || option_holds(a, b)
                         || option_holds(b, a)
                 }
@@ -6863,7 +7577,7 @@ impl<'a> Checker<'a> {
                 ty: Type::Boolean,
             };
         }
-        // Ordering: numbers only (no truthiness, per 8.3).
+        // ordering is numbers only; no truthiness (8.3)
         if matches!(
             op,
             BinOp::Greater | BinOp::Less | BinOp::AtLeast | BinOp::AtMost
@@ -6884,7 +7598,7 @@ impl<'a> Checker<'a> {
                     span,
                 )
                 .with_explanation("Ordering (bigger/smaller) only makes sense for numbers.");
-                // M2 provenance: point at where the non-numeric value was made, so the student sees where it came from rather than only its current type at the comparison.
+                // point at where the non-numeric value was made (M2)
                 for side in [&lt, &rt] {
                     if let Expr::Name { name, .. } = &side.expr {
                         if let Some((sp, label)) =
@@ -6895,7 +7609,7 @@ impl<'a> Checker<'a> {
                     }
                 }
                 if matches!(rt.ty, Type::Text) || matches!(lt.ty, Type::Text) {
-                    // The right side is usually what the student meant to be text, so quote it as the value the literal rewrite keeps.
+                    // quote the right operand as text for the fix
                     let right_text = match &right {
                         Expr::Text { value, .. } => format!("\"{value}\""),
                         _ => String::from("…"),
@@ -6910,21 +7624,15 @@ impl<'a> Checker<'a> {
                 ty: Type::Boolean,
             };
         }
-        // Boolean operators: strictly boolean (S-4, doc 03's open question resolved for M0).
-        // G-22 (docs/14): an `and` whose LEFT side resolves to a call with exactly one argument so far (`split line and ","`) is that call's NEXT POSITIONAL ARGUMENT, not a boolean operator.
-        // The grammar's own exemplars spell two-argument callees exactly this way (00 §7.15: `split text and separator`; the parser reads `split line` as one name run, and the rebuilt call surfaces here).
-        // The frozen teaching rule already forbids a call as a boolean operand (7.9: boolean arguments need parentheses or the `where` suffix), so the reading is total: `and` after a one-argument call is always an argument separator, never a conjunction.
+        // and on a one-arg call is an argument separator, not a conjunction (G-22)
         if op == BinOp::And {
-            // Raw-tree fast path (G-22 completion): when the LEFT side is a bare name run that is NOT a local binding but IS a known callable prefix (`split line`: `split` registered, `line` the argument), the parser's andexpr ladder hands us `split`-and-… and the call's argument list is still OPEN.
-            // Complete it into one call BEFORE any eager sub-checking (checking `split line` first would fire a premature arity error; `split` needs 2).
-            // The existing checked-form arm below still handles calls that arrive already restructured (`say contains "hello" and "ell"` after callee resolution).
+            // bare name run that is a callable prefix: finish the call before checking (G-22)
             if let Expr::Name { name, .. } = left {
                 let full = name.display();
                 if self.lookup(&full).is_none() {
                     for split in (1..name.words.len()).rev() {
                         let head = name.words[..split].join(" ");
                         if self.functions.contains_key(&head) {
-                            // The remaining words are the call's first argument (a plain name read or nested flow).
                             let tail_span = self.tail_words_span(span, &name.words, split);
                             let first_arg = ast::Arg {
                                 expr: Box::new(Expr::Name {
@@ -6949,7 +7657,6 @@ impl<'a> Checker<'a> {
                                 where_expr: None,
                                 span: name.span,
                             };
-                            // Flatten the right side's and-chain into the argument list (the parser left-associates).
                             let mut cursor: &Expr = right;
                             let mut hoisted_using: Option<Box<Expr>> = None;
                             let mut hoisted_where: Option<Box<Expr>> = None;
@@ -6975,7 +7682,7 @@ impl<'a> Checker<'a> {
                                         };
                                     }
                                     other => {
-                                        // The parser closes the final and-arg with the sentence's `using`/`where` suffix; per R-3 it belongs to the outer call, so strip and hoist it.
+                                        // parser closes the final and-arg with using/where; move it to the outer call (R-3)
                                         if let Some((stripped, using, whr)) =
                                             and_arg_with_suffix(other)
                                         {
@@ -7012,7 +7719,6 @@ impl<'a> Checker<'a> {
                     Expr::Call(c) => (**c).clone(),
                     _ => unreachable!(),
                 };
-                // Flatten the right side's remaining `and` chain into arguments (the parser left-associates, so walk the spine).
                 let mut cursor: &Expr = right;
                 let mut hoisted_using: Option<Box<Expr>> = None;
                 let mut hoisted_where: Option<Box<Expr>> = None;
@@ -7026,7 +7732,6 @@ impl<'a> Checker<'a> {
                         } => {
                             let rsp = self.check_expr(r, None);
                             let _ = rsp;
-                            // Checked below via the rebuilt call; stash raw.
                             cursor = l;
                             let rspan = expr_span(r);
                             call.and_args.push(ast::Arg {
@@ -7035,7 +7740,7 @@ impl<'a> Checker<'a> {
                             });
                         }
                         other => {
-                            // The parser closes the final and-arg with the sentence's `using`/`where` suffix; per R-3 it belongs to the outer call, so strip and hoist it.
+                            // hoist the sentence's using/where suffix to the outer call (R-3)
                             if let Some((stripped, using, whr)) = and_arg_with_suffix(other) {
                                 let osp = expr_span(other);
                                 call.and_args.push(ast::Arg {
@@ -7079,13 +7784,10 @@ impl<'a> Checker<'a> {
                 ty: Type::Boolean,
             };
         }
-        // Arithmetic: numeric; mixed promotes to decimal (S-1/S-3); `divided by` always promotes (D-10).
-        // Exception (docs/14 G-20): `plus` on two texts is concatenation (§8.4's normative sentence).
-        // Mixing text with a non-text operand stays an error; interpolation is the teaching form for that (7.7).
+        // arithmetic: numeric; mixed promotes to decimal; text plus text concatenates (G-20)
         let lt = self.check_expr(left, None);
         let rt = self.check_expr(right, expected);
-        // 17.2/17.3: a C boundary type is the value it describes inside Lagom code.
-        // Arithmetic on `C number`/`C decimal` therefore computes the ordinary safe type, so an exported function can add its parameters (17.3's own example) and pass results to helpers that take `number`/`decimal`.
+        // C boundary types compute as their safe underlying type (17.2)
         let lty = c_underlying(&lt.ty);
         let rty = c_underlying(&rt.ty);
         if op == BinOp::Add && matches!(lty, Type::Text) && matches!(rty, Type::Text) {
@@ -7173,8 +7875,7 @@ impl<'a> Checker<'a> {
         if matches!(t.ty, Type::Error) || matches!(want, Type::Error) {
             return;
         }
-        // 17.2: a C boundary value satisfies a builtin expecting the value it describes (`uppercase` takes a `C string` as text, `size of` a `C number` as a number).
-        // The underlying kind is what the builtin actually operates on.
+        // C boundary values satisfy builtins expecting their underlying type (17.2)
         let ok = numeric_or_same(want, &t.ty)
             || (is_c_boundary(&t.ty) && numeric_or_same(want, &c_underlying(&t.ty)));
         if !ok {
@@ -7194,40 +7895,33 @@ impl<'a> Checker<'a> {
         if matches!(want, Type::Error) || matches!(got.ty, Type::Error) {
             return;
         }
-        // The one implicit conversion: a number where a decimal is expected (R-15's literal rule generalized to number→decimal widening reads; decimal→number is NOT implicit, because the teachable case is an error, D-10's "annotated number accumulator receiving decimals" case).
+        // the one implicit conversion: number where decimal is expected (D-10)
         let ok = match (want, &got.ty) {
             (Type::Decimal, Type::Number) | (Type::Decimal, Type::NumericLit) => true,
             (Type::Number, Type::Decimal) | (Type::Number, Type::NumericLit) => false,
-            // `nothing` assigns into any option type (8.5: `nothing` is the absent case of `a T or nothing`); `nothing?`-to-`nothing?` is plain equality via the fallthrough.
+            // nothing assigns into any option type (8.5)
             (Type::Option(_), Type::NothingLit) => true,
-            // 8.5's companion rule: a bare `T` assigns into `a T or nothing`, so the present case lifts implicitly.
-            // 11.3's `give next` protocol reads exactly this way (give back the element or `nothing`), and the runtime's no-wrapper convention makes the lift a no-op at the value level: the present case IS the bare value.
+            // a bare T assigns into T? (8.5); the lift is a no-op at runtime
             (Type::Option(inner), t) if **inner == t.clone() => true,
-            // `anything` is the top type (8.2/12.1: "called T elsewhere", inferred from use).
-            // Every concrete value is assignable into it, and the checker unifies per call site.
+            // anything is the top type (8.2/12.1)
             (Type::Anything, _) => true,
-            // 17.2: a C integer/decimal boundary accepts the safe numeric literals and the corresponding safe value (the declaration says C's type; the call passes the value it describes).
+            // C number accepts safe numbers/literals and converts back at the boundary (17.2)
             (Type::CNumber, Type::Number) | (Type::CNumber, Type::NumericLit) => true,
-            // 17.2: the bridge cuts both ways - a C-typed value is its underlying value inside Lagom code, so a `C number` argument can feed a `number` parameter (17.3's exported helper call).
             (Type::Number, Type::CNumber) => true,
             (Type::Decimal, Type::CDecimal) => true,
             (Type::Text, Type::CString) => true,
             (Type::CDecimal, Type::Decimal)
             | (Type::CDecimal, Type::Number)
             | (Type::CDecimal, Type::NumericLit) => true,
-            // 17.2: a `C string` parameter accepts a Lagom text value; the call marshals it to a NUL-terminated copy for the C call.
+            // C string parameters accept Lagom text and marshal a C copy (17.2)
             (Type::CString, Type::Text) => true,
-            // 10.5: a subclass IS-A base (single inheritance, copy-redirect dispatch), so a `dog` may be passed where the base declares `animal`.
-            // Constructors and field types still demand the exact class, so subclass fields initialize exactly as declared.
+            // subclass is assignable to its base (10.5)
             (Type::Struct(w), Type::Struct(g)) if w != g && self.is_base_of(w, g) => true,
-            // §12.1 inside containers: `takes a list of anything called items` takes a list of concrete values (the checker unifies per call site; monomorphization happens in MIR).
+            // list of anything accepts lists of concrete values (12.1)
             (Type::List(w), Type::List(_)) if matches!(**w, Type::Anything) => true,
-            // 12.3: a constrained parameter (or existential) takes exactly the values that satisfy its interface (the call-site check).
-            // A value with the same constraint passes; a wider one passes too (more values, still a promise).
+            // constrained parameter takes any value satisfying its interface (12.3)
             (Type::Iface(i), t) => self.value_satisfies(i, &t.clone()),
-            // 12.3 inside containers: `a list of some type that does comparable called items`.
-            // The constraint rides the element type, so a `list of numbers` satisfies `list of comparable` and a `list of text` does not.
-            // The violation is reported on the element type.
+            // constraints distribute over list elements (12.3)
             (Type::List(w), Type::List(g))
                 if matches!(&**w, Type::Iface(_)) && !matches!(&**g, Type::Error) =>
             {
@@ -7246,15 +7940,12 @@ impl<'a> Checker<'a> {
             (a, b) => a == b,
         };
         if !ok {
-            // 12.3 violations get their own causal diagnostic (E0383).
-            // A constraint failure is not a wrong-type problem; it is a broken promise about the argument, and its smallest correct fix is different (the fix-why states why the fix addresses it).
+            // E0383 for constraint violations; they need their own causal fix
             if let Type::Iface(i) = want {
                 self.constraint_violation(i, got, what);
                 return;
             }
-            // M2 provenance: when the mismatched value is a binding, name where it was made.
-            // The origin of the wrong type is usually the actual root cause, not the annotated use site.
-            // The fix is the value or the annotation, stated causally (never a bare "drop the annotation so the error goes away").
+            // name the value's origin and give a causal fix (M2)
             let mut d = Diagnostic::error(
                 "E0360",
                 format!("{what} needs {}, but got {}.", want.display(), got.ty.display()),
@@ -7282,8 +7973,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// 12.3: does `t` satisfy interface `iname`?
-    /// The one satisfaction owner: a class satisfies exactly the interfaces it `does` (10.6, no witness protocol), a built-in satisfies per the documented operator table, a same-or-wider `Iface` value satisfies (more values, still a promise), and a list's element type inherits the element constraint.
+    /// Does `t` satisfy interface `iname` (12.3)?
     fn value_satisfies(&self, iname: &str, t: &Type) -> bool {
         match t {
             Type::Error | Type::Anything => true, // recovery keeps checking
@@ -7297,9 +7987,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// The 12.3 violation diagnostic: what/why/smallest-correct-fix.
-    /// The fix is the argument: give the callee a value that actually satisfies the promised interface (make it a conforming class, or pass a type the built-in table covers).
-    /// Never "drop the constraint", which would move the failure into the callee's body where nothing is known.
+    /// 12.3 violation: what failed, why, and the fix (pass a conforming value).
     fn constraint_violation(&mut self, iname: &str, got: &TypedExpr, what: &str) {
         let ty = got.ty.clone();
         let (why, fix, fix_why) = if !self.interfaces.contains_key(iname) {
@@ -7372,9 +8060,7 @@ impl<'a> Checker<'a> {
     }
 }
 
-// Helpers
 
-/// Rebuild a binary expression node (sema preserves the AST shape; HIR owns any desugaring).
 fn e_binary(op: BinOp, left: &Expr, right: &Expr, span: Span) -> Expr {
     Expr::Binary {
         op,
@@ -7384,7 +8070,7 @@ fn e_binary(op: BinOp, left: &Expr, right: &Expr, span: Span) -> Expr {
     }
 }
 
-/// True when `t` is a user-type reference that names neither a declared structure/kind nor another alias, the unknown-target case for aliases.
+/// True when `t` names an undeclared structure/kind and is not an alias.
 fn unknown_alias_ref(t: &Type, raw: &[(String, Type)]) -> Option<String> {
     match t {
         Type::Struct(name) => Some(name.clone()),
@@ -7394,10 +8080,7 @@ fn unknown_alias_ref(t: &Type, raw: &[(String, Type)]) -> Option<String> {
     .filter(|name| !raw.iter().any(|(n, _)| n == name))
 }
 
-/// 12.3's documented built-in table: which frozen built-in types satisfy an interface by their operator behavior.
-/// `comparable`: the ordering operators (`is less than`/`is greater than`/`bigger`/`smaller`) are number/decimal-only by frozen rule; text's order was explicitly rejected (frozen S-61 line).
-/// `addable`: `plus` is defined on number, decimal, and text.
-/// Everything else: a class satisfies exactly the interfaces it `does` (10.6), and no other built-in satisfies anything.
+/// Built-in interface table (12.3): comparable = numeric; addable = number, decimal, text.
 fn builtin_satisfies(iname: &str, ty: &Type) -> bool {
     match (iname, ty) {
         ("comparable", Type::Number | Type::Decimal | Type::NumericLit) => true,
@@ -7406,7 +8089,6 @@ fn builtin_satisfies(iname: &str, ty: &Type) -> bool {
     }
 }
 
-/// The fix text for "use a {T} value here": containers read naturally with the article inside (`a list of numbers`), so the outer article is only added for the words that need it (D-10's reading-first fix text).
 fn article_value(display: String) -> String {
     if display.starts_with("a ") || display.starts_with("an ") || display.ends_with("s") {
         display
@@ -7433,6 +8115,8 @@ fn s_stmt_span(s: &Stmt) -> Span {
         | Stmt::StartTask { span, .. }
         | Stmt::Unsafe { span, .. }
         | Stmt::Within { span, .. }
+        | Stmt::AtomicUpdate { span, .. }
+        | Stmt::CompareAndExchange { span, .. }
         | Stmt::WaitForAllTasks { span } => *span,
         Stmt::Repeat(r) => *repeat_span(r),
     }
@@ -7450,19 +8134,15 @@ fn body_gives_back(block: &ast::Block) -> bool {
     block.stmts.iter().any(|s| stmt_gives_back(s))
 }
 
-/// One statement definitely returns: a `gives back`, or a structural form whose every path returns.
-/// `match` returns when every `when` arm returns; an `otherwise` is not required because exhaustiveness is enforced separately (E0360 fires when cases are missing, 7.12).
-/// `if` returns when every branch returns and an `otherwise` exists (a missing `otherwise` can fall through).
+/// True when every path of the statement returns (E0360 handles missing cases, 7.12).
 fn stmt_gives_back(s: &ast::Stmt) -> bool {
     match s {
         ast::Stmt::GiveBack { .. } | ast::Stmt::FailWith { .. } => true,
-        // Lexical wrappers: a region or an `unsafe` block returns when its body does.
-        // `unsafe because …` is how an exported function wraps a call out to C (17.2/17.3), so the wrapper's `gives back` must count.
+        // regions and unsafe blocks return when their body does
         ast::Stmt::Within { body, .. } | ast::Stmt::Unsafe { body, .. } => {
             body_gives_back(body)
         }
-        // `attempt … if it fails then <block> otherwise <block>` (and the `as name` tail) covers every path when both sides do: the failure path and the success path are exhaustive by construction (13.1), so a `gives back` in the tail counts as a return.
-        // A missing `otherwise` can fall through, so it breaks the guarantee.
+        // attempt with both tails returns when both return; missing otherwise falls through
         ast::Stmt::Attempt {
             tail:
                 Some(ast::AttemptTail::IfItFails {
@@ -7518,8 +8198,7 @@ fn op_word(op: BinOp) -> &'static str {
     }
 }
 
-/// 17.2: the safe type underlying a C boundary type.
-/// C's integer is a number, its double a decimal, and its string a text; operations produce the ordinary type, while declarations may keep the C spelling.
+/// Safe type under a C boundary type (17.2): number, decimal, text.
 fn c_underlying(t: &Type) -> Type {
     match t {
         Type::CNumber => Type::Number,
@@ -7533,8 +8212,7 @@ fn is_c_boundary(t: &Type) -> bool {
     matches!(t, Type::CNumber | Type::CDecimal | Type::CString)
 }
 
-/// C symbols the compiler and runtime already own in every library build.
-/// A source-level export may not claim one: a prefix match can silently override generated code (an export named `rt init once` replaced the runtime's own init and crashed the host), and the exact names collide with the entry, init, shim, and string-release symbols.
+/// Compiler/runtime-owned C symbols an export may not claim.
 fn reserved_c_symbol(symbol: &str) -> Option<&'static str> {
     match symbol {
         "lagom_free_string" => {
@@ -7550,32 +8228,14 @@ fn reserved_c_symbol(symbol: &str) -> Option<&'static str> {
     }
 }
 
-/// C and C++ keywords (the generated header must parse as both).
-/// Names beginning with `_` are reserved to the C implementation, so exported symbols may not start with one either.
+/// C/C++ keywords and leading underscores are reserved for exports.
 fn c_keyword(name: &str) -> bool {
-    matches!(
-        name,
-        "alignas" | "alignof" | "asm" | "auto" | "bool" | "break" | "case" | "catch"
-            | "char" | "char8_t" | "char16_t" | "char32_t" | "class" | "co_await"
-            | "co_return" | "co_yield" | "concept" | "const" | "constexpr" | "consteval"
-            | "constinit" | "const_cast" | "continue" | "decltype" | "default" | "delete"
-            | "do" | "double" | "dynamic_cast" | "else" | "enum" | "explicit" | "export"
-            | "extern" | "false" | "final" | "float" | "for" | "friend" | "goto" | "if"
-            | "import" | "inline" | "int" | "long" | "module" | "mutable" | "namespace"
-            | "new" | "noexcept" | "nullptr" | "operator" | "override" | "private"
-            | "protected" | "public" | "register" | "reinterpret_cast" | "requires"
-            | "restrict" | "return" | "short" | "signed" | "sizeof" | "static"
-            | "static_assert" | "static_cast" | "struct" | "switch" | "template" | "this"
-            | "thread_local" | "throw" | "true" | "try" | "typedef" | "typeid" | "typename"
-            | "union" | "unsigned" | "using" | "virtual" | "void" | "volatile"
-            | "wchar_t" | "while"
-    )
+    lagom_ast::is_c_cpp_keyword(name)
 }
 
-/// Numeric unification (S-3): number+decimal → decimal; equal types stay; NumericLit bends either way (R-15).
+/// Numeric unification: mixed number/decimal promotes; literals bend (S-3, R-15).
 fn unify_numeric(a: &Type, b: &Type) -> Option<Type> {
-    // 17.2/17.3: the bridge type is the value it describes inside Lagom, so `C number` unifies with `number`, `C decimal` with `decimal`, and `C string` with `text`.
-    // Declarations keep the C spelling; operations and comparisons answer the ordinary type.
+    // C boundary types unify as their safe underlying type (17.2)
     let (a, b) = (c_underlying(a), c_underlying(b));
     let (a, b) = (&a, &b);
     match (a, b) {
@@ -7599,7 +8259,7 @@ fn unify_numeric(a: &Type, b: &Type) -> Option<Type> {
     }
 }
 
-/// R-6: does `opt` (possibly an option) hold a value of `v`'s type, the value reading an option comparison takes (`first of xs is equal to 7`).
+/// True when option `opt` holds a value of type `v` (R-6).
 fn option_holds(opt: &Type, v: &Type) -> bool {
     match opt {
         Type::Option(inner) => matches!(v, Type::Option(_) | Type::NothingLit) || **inner == *v,
@@ -7607,8 +8267,7 @@ fn option_holds(opt: &Type, v: &Type) -> bool {
     }
 }
 
-/// 16.2: the constant shapes the M3 pool can embed.
-/// Class instances and closures are deliberately outside it (they carry identity/state).
+/// Value shapes comptime can embed (16.2): no classes or closures.
 fn embeddable(t: &Type) -> bool {
     match t {
         Type::Number | Type::NumericLit | Type::Decimal | Type::Text | Type::Boolean => true,
@@ -7644,14 +8303,11 @@ fn unify_opt(a: Option<Type>, b: Type) -> Type {
     }
 }
 
-/// Acceptable when the types are equal, or both numeric-compatible.
 fn numeric_or_same(want: &Type, got: &Type) -> bool {
     unify_numeric(want, got).is_some() || want == got
 }
 
-/// Simple did-you-mean: prefix/substring match against known names (full edit-distance arrives with the M1 tooling pass).
-/// Candidate names for an unknown-name error, best first: prefix/substring containment (the old rule) plus single-edit distance (one substitution, insertion, deletion, or adjacent transposition) so `scoer` finds `score`.
-/// Distance is capped so unrelated short names are never proposed.
+/// Did-you-mean candidates: containment plus edit distance, best first.
 fn did_you_mean(name: &str, candidates: &[String]) -> Vec<String> {
     let lower = name.to_lowercase();
     let mut scored: Vec<(usize, &String)> = Vec::new();
@@ -7661,12 +8317,10 @@ fn did_you_mean(name: &str, candidates: &[String]) -> Vec<String> {
             continue; // exact match would not have been an error
         }
         let d = one_edit_distance(&lower, &cl);
-        // Containment (`score` in `scores`) only counts for names of at least 3 characters.
-        // A 2-letter name sits inside half the dictionary (`it` in `split`) and the suggestion misleads.
+        // containment only counts for names of at least 3 characters
         let containment =
             (cl.contains(&lower) || lower.contains(&cl)) && lower.chars().count() >= 3;
-        // The distance bar carries the same length logic: an edit distance of 2 on a 2-letter name invents half the word (`it` → M2's net builtin `put`), so the distance must stay below the typo's own length.
-        // A one-letter typo is always a real typo; a two-letter name only earns a suggestion at distance 1.
+        // distance must stay below the typo's length so short names don't suggest nonsense
         let within_length = d < lower.chars().count();
         if containment || (d <= 2 && within_length) {
             scored.push((d, c));
@@ -7677,7 +8331,7 @@ fn did_you_mean(name: &str, candidates: &[String]) -> Vec<String> {
     scored.into_iter().map(|(_, c)| c.clone()).take(3).collect()
 }
 
-/// Optimal-string-alignment distance (Damerau-Levenshtein without adjacent transposition reuse): enough for single-typo name suggestions, and small enough to compute on the scope's names for every error.
+/// Optimal-string-alignment distance for name suggestions.
 fn one_edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
@@ -7689,7 +8343,7 @@ fn one_edit_distance(a: &str, b: &str) -> usize {
         return al;
     }
     let inf = al + bl;
-    // d[i][j]: distance between a[..i] and b[..j]; rows are 1-indexed with a guard row/column of `inf` so the transposition neighbour reads stay in bounds (the classic OSA formulation).
+    // DP rows padded with inf so transposition neighbours stay in bounds
     let mut d = vec![vec![inf; bl + 2]; al + 2];
     for (i, row) in d.iter_mut().enumerate().skip(1) {
         row[1] = i - 1;
@@ -7709,14 +8363,13 @@ fn one_edit_distance(a: &str, b: &str) -> usize {
     d[al + 1][bl + 1]
 }
 
-// Tests: one valid + one invalid program per rule; every diagnostic asserted by code, rendered with a dummy source file so failures read like user output.
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use lagom_parser::parse;
 
-    /// Parse + check; panic with rendered diagnostics if any error appears.
+    /// Parse and check; panic on errors.
     fn check_ok(src: &str) -> CheckedProgram {
         TEST_SRC.with(|s| *s.borrow_mut() = src.to_string());
         let (p, errs) = parse(src);
@@ -7730,7 +8383,7 @@ mod tests {
         out
     }
 
-    /// Parse + check; assert at least one diagnostic with the given code.
+    /// Parse and check; expect a diagnostic with the given code.
     fn check_err(src: &str, code: &str) -> Vec<Diagnostic> {
         TEST_SRC.with(|s| *s.borrow_mut() = src.to_string());
         let (p, errs) = parse(src);
@@ -7751,16 +8404,13 @@ mod tests {
         lagom_diagnostics::render_student(&f, d)
     }
 
-    // 7.0.3 greedy split: nested calls keep their checked form
 
-    /// `say greet who`: the word-run splits into say(greet(who)), so the argument is itself a checked call, not an unchecked multi-word name.
-    /// (Regression: the pre-check clone returned here left the nested call untyped, silently evaluating to nothing on both backends.)
+    /// `say greet who` splits into say(greet(who)); regression: nested call was untyped.
     #[test]
     fn effect_call_with_name_argument_splits_and_checks() {
         let out = check_ok(
             "function greet\n    takes text called name\n    returns a text\n    gives back \"Hello, {name}!\"\n\nmake who equal to \"bo\"\nsay greet who\n",
         );
-        // The main body's last statement is say(greet(who)): a Call whose argument is itself a Call.
         let last = out.items.last().expect("a statement");
         let CheckedItem::Stmt(s) = last else {
             panic!("expected a statement")
@@ -7784,7 +8434,7 @@ mod tests {
         assert_eq!(n.display(), "who");
     }
 
-    /// Interpolation keeps the checked form of its embedded calls too: `say "{greet who}"` is say(format(greet(who))), never an unchecked name.
+    /// Interpolation keeps the checked form of embedded calls (S-9).
     #[test]
     fn interpolation_keeps_checked_call_form() {
         let out = check_ok(
@@ -7814,7 +8464,7 @@ mod tests {
         );
     }
 
-    /// The greedy split reaches builtins through the same path: `say square root of 16` is say(square_root(16)), two calls, one checked tree.
+    /// `say square root of 16` splits into two checked calls.
     #[test]
     fn greedy_split_reaches_builtins() {
         let out = check_ok("use math\nsay square root of 16\n");
@@ -7836,7 +8486,7 @@ mod tests {
         assert_eq!(inner.callee.display(), "square root");
     }
 
-    /// `remainder of a and b` (5.1/S-1) checks as the Rem operator over two numbers; the call form is type-checked like the infix form.
+    /// `remainder of a and b` checks as the Rem operator.
     #[test]
     fn remainder_of_call_form_checks() {
         check_ok("make total equal to 7\nmake rest equal to remainder of total and 2\n");
@@ -7846,7 +8496,6 @@ mod tests {
         );
     }
 
-    // M1: kinds, match, options, closures, combinators
 
     const SHAPE_PROGRAM: &str = "\
 kind shape
@@ -7870,14 +8519,12 @@ say describe f\n";
 
     #[test]
     fn match_missing_variant_diagnoses() {
-        // Dropping the `when blank` arm trips exhaustiveness (7.12).
         let src = "kind shape\n    is a circle with radius of type number\n    is a blank\n\nfunction describe\n    takes shape called s\n    match s\n        when a circle with radius r\n            gives back \"round\"";
         check_err(src, "E0360");
     }
 
     #[test]
     fn variant_lit_unknown_name_and_missing_field() {
-        // Unknown construction name (neither structure nor variant) → the structure diagnostic with the kind teaching note.
         check_err("make x equal to a circle with radius 2", "E0347");
         check_err(
             "kind shape\n    is a circle with radius of type number\nmake x equal to a circle",
@@ -7887,7 +8534,6 @@ say describe f\n";
 
     #[test]
     fn option_types_check() {
-        // `text?` and `a text or nothing` are the same type (8.5/R-18); `first of` produces an option; `nothing` compares only to options.
         check_ok(
             "function head\n    takes text? called maybe\n    returns text?\n    gives back maybe\n\nmake m equal to first of a list of \"x\"\nsay m",
         );
@@ -7899,17 +8545,13 @@ say describe f\n";
         check_ok(
             "make m equal to first of a list of \"x\"\nmatch m\n    when nothing\n        say \"empty\"\n    when something with value v\n        say v",
         );
-        // `something with value` against a non-option is an error (8.5).
         check_err(
             "match 5\n    when something with value v\n        say v\n    otherwise\n        say \"other\"",
             "E0365",
         );
     }
 
-    // Did-you-mean for fields (12.2's bar applied to member reads)
 
-    /// A one-typo field read offers the closest real field, and a faraway miss offers nothing to guess.
-    /// The constructor path (E0348) suggests through the same bar.
     #[test]
     fn field_typos_suggest_the_closest_real_field() {
         let src = "class player\n    has score of type number\n    has name of type text\n\nmake p equal to a new player with score 0 and name \"bo\"\nsay scoer of p\n";
@@ -7927,7 +8569,6 @@ say describe f\n";
             page.contains("field closest in shape"),
             "the why names the type's field table:\n{page}"
         );
-        // A miss nothing is close to teaches with the field list alone; a made-up suggestion would guess (12.2's rule).
         let far =
             "class player\n    has score of type number\n\nmake p equal to a new player with score 0\nsay zzzz of p\n";
         let diags = check_err(far, "E0343");
@@ -7940,7 +8581,6 @@ say describe f\n";
             !page.contains("did you mean"),
             "no suggestion when nothing is close enough:\n{page}"
         );
-        // The constructor path: `scoer` in a `with` clause names the closest real field too.
         let ctor = "class player\n    has score of type number\n\nmake p equal to a new player with scoer 0\n";
         let diags = check_err(ctor, "E0348");
         let page = diags
@@ -7956,9 +8596,7 @@ say describe f\n";
 
     #[test]
     fn pair_patterns_destructure() {
-        // `a pair of x and y` binds the pair's two halves (7.15's `pair` pattern).
-        // `a` is a reserved article, so binding names avoid it.
-        // The sum is computed with `plus` inside a `make` (an ExprStmt would greedily read `say x plus y` as say(x) plus y, per R-4).
+        // `a` is reserved, and an ExprStmt would greedily attach `plus` to `say` (R-4)
         check_ok(
             "make p equal to a pair of 1 and 2\nmatch p\n    when a pair of x and y\n        make total equal to x plus y\n        say total",
         );
@@ -7970,19 +8608,15 @@ say describe f\n";
         check_ok("make raised equal to map a list of 1, 2 using it plus 5");
         check_ok("make passing equal to keep a list of 85, 40 where it is at least 80");
         check_ok("make total equal to combine a list of 1, 2 with start 0 using start plus it");
-        // A bare non-function name as the `using` argument → E0366 (§7.15's lambda production reads a comparison as a per-element function; a bare name is the function-value reading, so a non-function name is the error case).
         check_err(
             "make broken thing equal to 5\nmake also broken equal to map a list of 1 using broken thing",
             "E0366",
         );
-        // Combinator over a non-list → E0370.
         check_err("make broken equal to map 5 using it plus 1", "E0370");
     }
 
     #[test]
     fn type_aliases_are_transparent() {
-        // 8.4: the alias IS the type.
-        // Annotations, params, returns, and list element types all accept it, and it needs no runtime presence.
         check_ok("a type called score is a number\nmake s equal to 15 of type score\nsay s");
         check_ok(
             "a type called score is a number\na type called scores is a list of score\nmake xs equal to a list of 1, 2 of type scores\nsay size of xs",
@@ -7990,18 +8624,15 @@ say describe f\n";
         check_ok(
             "a type called score is a number\n\nfunction total\n    takes score called s\n    returns a score\n    gives back s plus 1\n\nsay total 4",
         );
-        // Chain: an alias of an alias, declared in either order (7.13).
         check_ok(
             "a type called tally is a count\na type called count is a number\nmake t equal to 3 of type tally\nsay t",
         );
         check_ok(
             "a type called count is a number\na type called tally is a count\nmake t equal to 3 of type tally\nsay t",
         );
-        // Transparent: a score IS a number (ordering compares numbers).
         check_ok(
             "a type called score is a number\nmake s equal to 2 of type score\nif s is greater than 1\n    say \"big\"",
         );
-        // Errors: duplicate alias / shadowing a real type / self-reference /a two-alias cycle.
         check_err(
             "a type called score is a number\na type called score is a text",
             "E0371",
@@ -8015,7 +8646,6 @@ say describe f\n";
             "a type called left is a right\na type called right is a left",
             "E0372",
         );
-        // Unknown target: the words after `is a` name no type.
         check_err("a type called gem is a jewel", "E0373");
     }
 
@@ -8024,7 +8654,6 @@ say describe f\n";
         check_ok(
             "use files\nuse json\nattempt write file \"hi\" at \"out.txt\" if it fails then\n    say problem\notherwise\n    say result\nmake data equal to a map from \"a\" to 1\nsay json text from data",
         );
-        // Unhandled can-fail file call → E0302 (13.1's rule applies to stdlib failures too).
         check_err("use files\nwrite file \"hi\" at \"out.txt\"", "E0302");
     }
 
@@ -8035,12 +8664,10 @@ say describe f\n";
         );
     }
 
-    // M1 spec-extract corpus (docs/13 §3/§4 + 00 §7.12/§8.5/§11/§13.1).
-    // One entry per spec sentence/row: the extract is the corpus index, and this block is what makes its M1 rows "specification in executable form" (docs/00 §29's corpus rule).
+    // M1 spec-extract corpus (docs/13 §3/§4, 00 §7.12/§8.5/§11/§13.1).
 
     #[test]
     fn m1_corpus_kind_three_forms() {
-        // 7.12's own exemplar: variant with fields, multi-field variant, fieldless variant.
         check_ok(SHAPE_PROGRAM);
         check_ok(
             "kind shape\n    is a circle with radius of type number\n    is a rectangle with width of type number and height of type number\n    is a blank\n\nfunction describe\n    takes shape called s\n    returns text\n    match s\n        when a circle with radius r\n            gives back \"round, {r}\"\n        when a rectangle with width w and height h\n            gives back \"boxy\"\n        when blank\n            gives back \"empty\"",
@@ -8049,7 +8676,6 @@ say describe f\n";
 
     #[test]
     fn m1_corpus_match_on_every_pattern_form() {
-        // 7.15's pattern production: literal, binding name, variant destructure, nothing, something with value, pair.
         check_ok("match 3\n    when 3\n        say \"three\"\n    when other\n        say other");
         check_ok(SHAPE_PROGRAM);
         check_ok(
@@ -8058,7 +8684,6 @@ say describe f\n";
         check_ok(
             "make p equal to a pair of 1 and 2\nmatch p\n    when a pair of x and y\n        make total equal to x plus y\n        say total",
         );
-        // `otherwise` closes a non-exhaustive literal match (7.15).
         check_ok(
             "match \"go\"\n    when \"stop\"\n        say \"halted\"\n    otherwise\n        say \"rolling\"",
         );
@@ -8066,8 +8691,6 @@ say describe f\n";
 
     #[test]
     fn m1_corpus_exhaustiveness_names_missing_case() {
-        // 7.12: "a `match` that misses a case is a compile error with the missing case named".
-        // The diagnostic text carries the name.
         let src = "kind shape\n    is a circle with radius of type number\n    is a blank\n\nfunction describe\n    takes shape called s\n    match s\n        when a circle with radius r\n            gives back \"round\"";
         let diags = check_err(src, "E0360");
         let shown = diags
@@ -8079,7 +8702,6 @@ say describe f\n";
             shown.contains("blank"),
             "missing case must be named: {shown}"
         );
-        // Option matches must cover both halves (8.5).
         check_err(
             "make m equal to first of a list of \"x\"\nmatch m\n    when nothing\n        say \"empty\"",
             "E0360",
@@ -8088,14 +8710,12 @@ say describe f\n";
 
     #[test]
     fn m1_corpus_option_both_spellings_and_construction() {
-        // 8.5/R-18: `T?` and `a T or nothing` are one type; values are `nothing` (13/8.5) and `something with value v` (docs/14 G-21).
         check_ok(
             "function head\n    takes a list of text called xs\n    returns a text or nothing\n    if size of xs is equal to 0\n        gives back nothing\n    gives back something with value \"head\"\n\nsay head of a list of \"a\"",
         );
         check_ok(
             "function head\n    takes a list of text called xs\n    returns text?\n    gives back nothing\n\nmake m equal to head of a list of \"a\"\nsay m",
         );
-        // `something with value` against a non-option is refused (8.5).
         check_err(
             "match 5\n    when something with value v\n        say v\n    otherwise\n        say \"other\"",
             "E0365",
@@ -8104,7 +8724,6 @@ say describe f\n";
 
     #[test]
     fn m1_corpus_flow_narrowing_and_say_printing() {
-        // 8.5: `say`/interpolation print the contained value or `nothing` (D-34); `is nothing`/`is something` comparisons are legal (S-13).
         check_ok(
             "make m equal to first of a list of \"x\"\nif m is nothing\n    say \"empty\"\notherwise\n    say \"first is {m}\"",
         );
@@ -8113,17 +8732,14 @@ say describe f\n";
 
     #[test]
     fn m1_corpus_lambdas_all_forms() {
-        // 7.15's lambda production: bare name passes the function itself; `it` comparison; `taking … giving back` inline; block lambda.
         check_ok("function double\n    takes number called n\n    returns number\n    gives back n times 2\n\nmake raised equal to map a list of 1, 2 using double");
         check_ok("make raised equal to map a list of 1, 2 using it plus 5");
         check_ok("make raised equal to map a list of 1, 2 using taking n giving back n times 2");
-        // §11.1's block lambda: `a function taking n` opens an indented body.
         check_ok("make double equal to a function taking n\n    gives back n times 2\n\nmake raised equal to map a list of 1, 2 using double");
     }
 
     #[test]
     fn m1_corpus_combinators_with_labeled_start() {
-        // 11.2's four exemplars, including `combine … with start 0 using …`.
         check_ok("make scores equal to a list of 85, 92, 78\nmake raised equal to map scores using it plus 5");
         check_ok("make scores equal to a list of 85, 92, 78\nmake passing equal to keep scores where it is at least 80");
         check_ok("make scores equal to a list of 85, 92, 78\nmake total equal to combine scores with start 0 using start plus it");
@@ -8131,7 +8747,6 @@ say describe f\n";
 
     #[test]
     fn m1_corpus_files_all_operations() {
-        // §19.1 files surface; every op can fail (13.1) and must be handled.
         check_ok(
             "use files\nattempt open file at \"data.txt\" if it fails then\n    say problem\notherwise\n    say result",
         );
@@ -8147,25 +8762,21 @@ say describe f\n";
         check_ok(
             "use files\nmake p equal to \"b.txt\"\nmake here equal to file exists at p\nmake big equal to file size at p\nsay here",
         );
-        // Unhandled can-fail file call → E0302 (13.1's compile error).
         check_err("use files\nwrite file \"hi\" at \"out.txt\"", "E0302");
         check_err("use files\nsay open file at \"gone.txt\"", "E0302");
     }
 
     #[test]
     fn m1_corpus_json_round_trip() {
-        // The json module's two operations (§19.1): `json from text` can fail; `json text from value` formats (S-9's map shape).
-        // The parse input is read from a file (files then json, both can fail), since a JSON object literal inside Lagom text would need `{}` escapes the interpolation grammar reads as placeholders.
+        // json parse input comes from a file: braces clash with interpolation
         check_ok(
             "use files\nuse json\nattempt open file at \"data.json\" if it fails then\n    say problem\notherwise\n    attempt json from result if it fails then\n        say problem\n    otherwise\n        say size of result\nmake data equal to a map from \"a\" to 1\nsay json text from data",
         );
-        // Unhandled parse → E0302.
         check_err("use json\nmake data equal to json from \"bad\"", "E0302");
     }
 
     #[test]
     fn m1_corpus_result_propagation_forms() {
-        // 13.1: the three handling forms, including `and pass the problem on` inside another `can fail` function.
         check_ok(
             "function risky\n    can fail\n    fail with \"boom\"\n\nattempt risky if it fails then\n    say problem\notherwise\n    say result",
         );
@@ -8179,8 +8790,7 @@ say describe f\n";
 
     #[test]
     fn m1_corpus_error_kinds_are_ordinary_kinds() {
-        // 13.4: a `kind` of failures matched in a `when`, the one machinery.
-        // The variant line carries §7.12's article form (`is a missing …`, docs/14 G-24; §13.4's exemplar drops the article, and the normative §7.12 form wins).
+        // variant lines use the article form (7.12; docs/14 G-24)
         check_ok(
             "kind file problem\n    is a missing with path of type text\n    is a denied with path of type text\n\nfunction explain\n    takes file problem called p\n    returns text\n    match p\n        when a missing with path f\n            gives back \"no file at {f}\"\n        when a denied with path f\n            gives back \"denied: {f}\"",
         );
@@ -8188,16 +8798,13 @@ say describe f\n";
 
     #[test]
     fn m1_corpus_call_grammar_suffix_order() {
-        // §7.15's call production: with/using/where suffixes, fixed order, each at most once, plus the `it` reserved word.
         check_ok("make big ones equal to keep a list of \"aaaa\", \"b\" where size of it is greater than 2");
         check_ok("make raised equal to map a list of 1, 2 using it plus 5\nmake doubled equal to map raised using taking n giving back n times 2");
-        // `it` is a reserved word (11.1): the parser rejects it as a declaration name before sema ever sees it.
         check_err("make it equal to 5", "E0208");
     }
 
     #[test]
     fn m1_corpus_diagnostic_surface_covers_new_features() {
-        // The M1 diagnostics: wrong-typed pattern (E0362), field-less variant pattern (E0363), unknown pattern field (E0364), option mismatch (E0365), non-function using (E0366), unknown variant (E0367), missing variant field (E0368), combinator type errors (E0369/E0370).
         check_err(
             "match 5\n    when \"five\"\n        say \"five\"\n    otherwise\n        say \"other\"",
             "E0362",
@@ -8214,7 +8821,6 @@ say describe f\n";
             "kind shape\n    is a circle with radius of type number\nmake s equal to a circle with radius 1\nmatch s\n    when a triangle with side t\n        say t",
             "E0367",
         );
-        // An unknown construction name (neither structure nor variant) is E0347, with a pointer at the variant alternative.
         check_err(
             "kind shape\n    is a circle with radius of type number\nmake s equal to a triangle with side 1",
             "E0347",
@@ -8247,7 +8853,6 @@ say describe f\n";
         );
     }
 
-    // Name resolution (7.0.3)
 
     #[test]
     fn bindings_resolve_and_multiword_names_work() {
@@ -8257,7 +8862,6 @@ say describe f\n";
 
     #[test]
     fn greedy_split_callee_arg() {
-        // `greet name` splits: callee `greet`, argument the binding `name`.
         check_ok("\nfunction greet\n    takes text called name\n    say name\n\nmake name equal to \"bo\"\ngreet name");
     }
 
@@ -8266,9 +8870,7 @@ say describe f\n";
         check_err("say scoer", "E0344");
     }
 
-    /// M2: suggestions must not mislead.
-    /// `it` is contained in `split`, but proposing `split` for an unknown 2-letter name sends the student the wrong way, so containment requires a 3+ character name.
-    /// The typo path (`scoer` → `score`) still suggests.
+    /// 2-letter unknown names get no containment suggestion; typos still suggest (M2).
     #[test]
     fn short_unknown_names_get_no_false_suggestion() {
         let diags = check_err("make split equal to \"a, b\"\nsay it", "E0344");
@@ -8278,7 +8880,6 @@ say describe f\n";
             "no misleading suggestion, got: {:?}",
             e.fix
         );
-        // And the typo path still works.
         let diags = check_err("make score equal to 1\nsay scoer", "E0344");
         let e = diags.iter().find(|d| d.code == "E0344").expect("E0344");
         assert!(
@@ -8298,7 +8899,6 @@ say describe f\n";
         check_err("make x equal to 1\nmake x equal to 2", "E0330");
     }
 
-    // Mutability (7.2)
 
     #[test]
     fn immutable_rebind_diagnoses() {
@@ -8314,7 +8914,6 @@ say describe f\n";
         check_err("make changing t equal to \"hi\"\nincrease t by 1", "E0334");
     }
 
-    // Types & arithmetic (D-10, R-15, S-1/S-3)
 
     #[test]
     fn number_is_the_literal_default() {
@@ -8331,8 +8930,6 @@ say describe f\n";
 
     #[test]
     fn literal_unifies_with_decimal_context() {
-        // R-15: the accumulator case.
-        // `0` binds as decimal in a decimal list.
         check_ok("make scores equal to a list of 1.5, 0\nsay size of scores");
     }
 
@@ -8358,8 +8955,6 @@ say describe f\n";
         check_err("make n equal to \"hi\" of type number", "E0360");
     }
 
-    // G-20 (docs/14): §8.4 wins, so `text plus text` is concatenation.
-    // Mixing text with a non-text operand stays an error (7.7's interpolation is the teaching form for that).
     #[test]
     fn text_plus_text_concatenates() {
         check_ok("make greeting equal to \"Hello, \" plus \"world\"");
@@ -8376,11 +8971,9 @@ say describe f\n";
 
     #[test]
     fn returns_inferred_when_absent() {
-        // §7.8: `returns` is optional; the body's gives back infers it (D-11).
         check_ok("\nfunction count down\n    takes number called n\n    if n is at most 0\n        gives back 0\n    gives back count down n minus 1");
     }
 
-    // Booleans & comparisons (S-4, D-30, 8.3)
 
     #[test]
     fn no_truthiness_for_text() {
@@ -8416,11 +9009,9 @@ say describe f\n";
         check_err("if \"a\" is greater than \"b\"\n    say \"no\"", "E0356");
     }
 
-    // Options (8.5, S-13)
 
     #[test]
     fn first_of_list_is_option() {
-        // `result` is bound only by attempt tails (13.1); a plain `if` sees the option itself, which `say` prints as the value or `nothing`.
         check_ok("make scores equal to a list of 1, 2\nmake maybe equal to first of scores\nif maybe is nothing\n    say \"empty\"\notherwise\n    say maybe");
     }
 
@@ -8437,7 +9028,6 @@ say describe f\n";
         check_ok("make maybe equal to first of a list of \"x\"\nif maybe is something\n    say \"got one\"");
     }
 
-    // Lists/maps/structs (7.6/7.11)
 
     #[test]
     fn list_element_mismatch_diagnoses() {
@@ -8464,7 +9054,6 @@ say describe f\n";
         check_err("make n equal to 5\nset n of p to 1", "E0343");
     }
 
-    // Functions, calls, capability (13.1, S-6)
 
     #[test]
     fn call_arity_and_types() {
@@ -8489,9 +9078,7 @@ say describe f\n";
 
     #[test]
     fn as_binding_and_propagation() {
-        // G-14: the spec example's `returns` corrects to `a decimal` (D-10).
         check_ok("\nfunction divide\n    takes number called top\n    takes number called bottom\n    returns a decimal\n    can fail\n    gives back top divided by bottom\n\nattempt divide 1 and 2 as problem\n    say problem");
-        // Propagation requires the enclosing function to declare can fail.
         check_err("\nfunction divide\n    takes number called top\n    returns a decimal\n    can fail\n    gives back top\n\nfunction inner\n    attempt divide 1 and 2 and pass the problem on", "E0332");
     }
 
@@ -8509,7 +9096,6 @@ say describe f\n";
     #[test]
     fn returns_contract() {
         check_err("\nfunction f\n    returns a number", "E0333");
-        // `gives back` outside a function is the E0336 case; inside a function without `returns`, the type is inferred (7.8/D-11).
         check_err("gives back 1", "E0336");
     }
 
@@ -8523,7 +9109,6 @@ say describe f\n";
         check_err("make n equal to number from 5", "E0359");
     }
 
-    // Loops (7.5, S-12) & tests (5.1)
 
     #[test]
     fn all_three_loop_forms_check() {
@@ -8536,7 +9121,6 @@ say describe f\n";
 
     #[test]
     fn loop_var_scopes() {
-        // Loop variables are immutable bindings (no `changing` form in the frozen grammar); mutating one is the E0339 case.
         check_ok("make things equal to a list of 1\nrepeat for each item in things\n    say item");
         check_err(
             "make things equal to a list of 1\nrepeat for each item in things\n    increase item by 1",
@@ -8563,7 +9147,6 @@ say describe f\n";
         check_err("\ntest \"bad\"\n    check that 5", "E0358");
     }
 
-    // Modules (7.13, G-9)
 
     #[test]
     fn math_requires_use() {
@@ -8591,7 +9174,6 @@ say describe f\n";
 
     #[test]
     fn shadowing_attempt_names_lints() {
-        // §13.1: shadowing `problem`/`result` inside attempt branches is allowed with a lint (W0332), not an error.
         let out = check_ok(
             "\nfunction divide\n    takes number called top\n    returns a decimal\n    can fail\n    gives back top\n\nattempt divide 1 as problem\n    make problem equal to \"x\"\n    say problem\notherwise\n    make result equal to 1\n    say result",
         );
@@ -8602,9 +9184,7 @@ say describe f\n";
     }
 }
 
-/// G-22 (docs/14): does this expression a `call` that has exactly one positional argument and nothing else?
-/// The left operand of an `and` in that shape is a two-argument flowing call in progress (`split line and ","`), not a boolean conjunction.
-/// Nested calls (`say split line and ","`) flatten through the same check when their own shape qualifies.
+/// G-22: true when `e` is a call with exactly one positional arg and nothing else.
 fn is_single_arg_call(e: &Expr) -> bool {
     match e {
         Expr::Call(c) => {
@@ -8620,10 +9200,7 @@ fn is_single_arg_call(e: &Expr) -> bool {
     }
 }
 
-/// G-22 (docs/14): an and-arg the parser wrongly closed with the sentence's `using`/`where` suffix (`combine xs and seen using f`; `starts_argument` treats `using` as an opener, so `seen using f` parses as a call).
-/// Per R-3 those suffixes belong to the WHOLE sentence's call, so an and-arg whose only arguments ARE those suffixes is a plain value read.
-/// Return the suffix and the stripped name.
-/// Returns `None` for anything else.
+/// G-22: strip a wrongly attached using/where suffix from an and-arg (R-3).
 fn and_arg_with_suffix(e: &Expr) -> Option<(Expr, Option<Box<Expr>>, Option<Box<Expr>>)> {
     let Expr::Call(c) = e else { return None };
     if c.first.is_some() || !c.preps.is_empty() || !c.and_args.is_empty() || !c.with_args.is_empty()
@@ -8645,8 +9222,7 @@ fn and_arg_with_suffix(e: &Expr) -> Option<(Expr, Option<Box<Expr>>, Option<Box<
         c.where_expr.clone(),
     ))
 }
-/// Is `callee` a method of a registered class?
-/// (Free fn: borrows the checker without the borrow-checker dance inside the big match.)
+/// Class that owns this method, if any.
 fn method_callee_class(cx: &Checker<'_>, callee: &str) -> Option<String> {
     if !callee.starts_with("method ") {
         return None;
@@ -8654,16 +9230,13 @@ fn method_callee_class(cx: &Checker<'_>, callee: &str) -> Option<String> {
     let rest = &callee["method ".len()..];
     let (cname, mname) = rest.split_once(' ')?;
     let cls = cx.classes.get(cname)?;
-    // The class must own this method (checked via the function table's origin and the class's existence; the name is parser-mangled).
     let _ = mname;
     let _ = cls;
     Some(cname.to_string())
 }
 
 impl Checker<'_> {
-    /// 10.5's copy-redirect: resolve `method <c> <m>` through `<c>`'s base chain (walking toward the root), then through any interface whose default the class copied in.
-    /// The defining class's own method wins over a copied default.
-    /// Returns the callee to actually call.
+    /// Resolve `method <c> <m>` through the base chain (10.5).
     fn resolve_inherited_method(&self, cname: &str, mname: &str) -> Option<String> {
         let mut cur = cname.to_string();
         let mut hops = 0usize;
@@ -8672,7 +9245,6 @@ impl Checker<'_> {
             if self.functions.contains_key(&owner) {
                 return Some(owner);
             }
-            // A default copied from a conformed interface lives under the class's own name already, so nothing extra to find here.
             match self.class_base.get(&cur) {
                 Some((base, _)) if hops <= self.class_base.len() => {
                     cur = base.clone();
@@ -8683,8 +9255,7 @@ impl Checker<'_> {
         }
     }
 
-    /// 10.5: is `base` an ancestor of `derived` (or the same class)?
-    /// The chain is validated acyclic before any body checks, so the walk terminates.
+    /// Is `base` an ancestor of `derived` (or the same class)?
     fn is_base_of(&self, base: &str, derived: &str) -> bool {
         let mut cur = derived;
         let mut hops = 0usize;
@@ -8702,8 +9273,7 @@ impl Checker<'_> {
     }
 }
 
-/// The method-call dispatch arm's guard: the callee is a method AND the checked receiver argument carries that class's type.
-/// When the receiver is an Error (earlier failure), dispatch still succeeds; recovery keeps downstream diagnostics meaningful.
+/// Method dispatch guard: callee is a method and receiver has that class's type.
 fn is_method_call(cx: &Checker<'_>, callee: &str, receiver: Option<&Type>) -> bool {
     let Some(cname) = method_callee_class(cx, callee) else {
         return false;
@@ -8713,6 +9283,27 @@ fn is_method_call(cx: &Checker<'_>, callee: &str, receiver: Option<&Type>) -> bo
         Some(Type::Struct(s)) => *s == cname || cx.classes.contains_key(s),
         Some(Type::Error) => true,
         Some(_) => false,
+    }
+}
+
+/// Round `value` up to a multiple of `align` (power of two).
+fn round_up(value: i64, align: i64) -> i64 {
+    if align <= 1 {
+        value
+    } else {
+        ((value + align - 1) / align) * align
+    }
+}
+
+/// Integer value of a literal, including a negated literal.
+fn int_literal_value(e: &Expr) -> Option<i128> {
+    match e {
+        Expr::Int { value, .. } => Some(*value as i128),
+        Expr::Neg { inner, .. } => match inner.as_ref() {
+            Expr::Int { value, .. } => Some(-(*value as i128)),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -8738,6 +9329,12 @@ pub fn expr_span(e: &Expr) -> Span {
         | Expr::SomeValue { span, .. }
         | Expr::Lambda { span, .. }
         | Expr::AttemptExpr { span, .. }
+        | Expr::Allocate { span, .. }
+        | Expr::RawStore { span, .. }
+        | Expr::ReinterpretPointer { span, .. }
+        | Expr::AtomicNew { span, .. }
+        | Expr::AtomicLoad { span, .. }
+        | Expr::AtomicStore { span, .. }
         | Expr::ChannelLit { span, .. } => *span,
         Expr::Call(c) => c.span,
     }
@@ -8819,7 +9416,6 @@ mod coverage_sema_unit {
         }
     }
 
-    // Type helpers and pure predicates
 
     #[test]
     fn cov_type_display_primitives() {
@@ -9198,23 +9794,17 @@ mod coverage_sema_unit {
         let hits = did_you_mean("scoer", &candidates(&["score", "store", "tally"]));
         assert_eq!(hits.first().map(String::as_str), Some("score"));
         assert!(!hits.iter().any(|h| h == "tally"), "unrelated name suggested: {hits:?}");
-        // Exact match is never suggested (it would not be an error).
         assert!(did_you_mean("score", &candidates(&["score"])).is_empty());
-        // Case-insensitive distance.
         assert_eq!(did_you_mean("SCOR", &candidates(&["score"])), vec!["score"]);
-        // Containment counts only for names of three or more characters.
         assert!(did_you_mean("it", &candidates(&["split", "put"])).is_empty());
         assert_eq!(did_you_mean("sco", &candidates(&["score"])), vec!["score"]);
-        // At most three suggestions, closest first.
         let many = candidates(&["aab", "aaa", "aac", "aad"]);
         let hits = did_you_mean("aax", &many);
         assert_eq!(hits.len(), 3, "{hits:?}");
-        // A two-letter name earns a suggestion only at distance 1: `it` -> `in` yes, `it` -> `so` no.
         assert_eq!(did_you_mean("it", &candidates(&["in"])), vec!["in"]);
         assert!(did_you_mean("it", &candidates(&["so"])).is_empty());
     }
 
-    // Aliases, modules, redeclaration, names
 
     #[test]
     fn cov_alias_chain_resolves_order_free_and_through_structures() {
@@ -9284,7 +9874,6 @@ increase acc by 1
         valid(src);
         assert_eq!(make_type(src, "r"), Type::Decimal);
         assert_eq!(make_type(src, "l"), Type::Text);
-        // A decimal alias rejects a text value at the annotation.
         expect_error(
             "a type called ratio is a decimal\nmake r equal to \"x\" of type ratio",
             "E0360",
@@ -9318,7 +9907,6 @@ increase acc by 1
             ),
             2
         );
-        // A cycle nested inside a container is still a cycle.
         assert!(error_count(
             "a type called loop is a list of loop",
             "E0372"
@@ -9405,7 +9993,6 @@ increase acc by 1
         assert!(!d.labels.is_empty(), "points at the first binding");
         let param_dup = "function f\n    takes number called n\n    takes number called n\n    returns a number\n    gives back n";
         assert_eq!(error_count(param_dup, "E0330"), 1);
-        // Loop variable duplicates a local in the loop scope only.
         assert_eq!(
             error_count(
                 "make things equal to a list of 1\nrepeat for each x in things\n    make x equal to 2\n    say x",
@@ -9447,9 +10034,7 @@ say z
             "E0331",
         );
         assert!(b.message.contains("confused"), "{}", b.message);
-        // Prefix without a word boundary is not ambiguous.
         valid("make top equal to 1\nmake topic equal to 2\nsay top plus topic");
-        // Distinct multi-word names are fine even when sharing a head.
         valid("make top score equal to 1\nmake top bonus equal to 2\nmake sum equal to (top score) plus (top bonus)\nsay sum");
     }
 
@@ -9482,7 +10067,6 @@ say z
             .unwrap_or_else(|| panic!("missing use edge: {:?}", out.resolved_uses));
         assert_eq!(target.start, decl, "points at the declaration: {target:?}");
         assert!(target.end >= decl + "top score".len());
-        // A mutation target records the same edge.
         let src2 = "make changing total equal to 1\nincrease total by 1\n";
         let out2 = valid(src2);
         let decl2 = src2.find("total").unwrap();
@@ -9548,7 +10132,6 @@ say x plus z plus size of ys
         assert!(d.message.contains("not a function"), "{}", d.message);
     }
 
-    // Operators
 
     #[test]
     fn cov_boolean_operators_type_and_strictness() {
@@ -9556,7 +10139,6 @@ say x plus z plus size of ys
         assert_eq!(make_type("make b equal to true or false", "b"), Type::Boolean);
         assert_eq!(make_type("make b equal to not false", "b"), Type::Boolean);
         valid("say ((true and true) and (false or true))");
-        // Non-boolean operands are refused on both sides of and/or and for not.
         expect_error("say (1 and true)", "E0358");
         expect_error("say (true and 1)", "E0358");
         expect_error("say (true and \"x\")", "E0358");
@@ -9569,7 +10151,6 @@ say x plus z plus size of ys
             "{}",
             d.message
         );
-        // `and` links `say` arguments rather than building a conjunction: the bool test needs grouping.
         let src = "make a equal to true\nmake b equal to false\nmake c equal to a and (a or b)\nsay c";
         assert_eq!(make_type(src, "c"), Type::Boolean);
     }
@@ -9588,7 +10169,6 @@ say x plus z plus size of ys
         ] {
             assert_eq!(make_type(src, "b"), Type::Boolean, "{src}");
         }
-        // Comparisons on decimals and mixed numeric literals are accepted.
         valid("say (1.5 is at least 1)\nsay (1 is at most 1.5)\nsay (true is equal to false)\nsay (\"a\" is not equal to \"b\")");
     }
 
@@ -9596,7 +10176,6 @@ say x plus z plus size of ys
     fn cov_ordering_rejects_non_numbers_e0356() {
         let d = expect_error("if \"a\" is greater than \"b\"\n    say 1", "E0356");
         assert!(d.message.contains("needs two numbers"), "{}", d.message);
-        // Text earns an equality fix that keeps the right-hand literal.
         assert!(
             d.fix.as_deref().unwrap_or("").contains("is equal to \"b\""),
             "fix: {:?}",
@@ -9617,7 +10196,6 @@ say x plus z plus size of ys
             "structure p\n    has x of type number\nstructure q\n    has x of type number\nmake a equal to a p with x 1\nmake b equal to a q with x 1\nif a is equal to b\n    say 1",
             "E0355",
         );
-        // Same-typed values compare structurally, options compare transparently, and nothing compares to nothing.
         valid(r#"
 make xs equal to a list of 1, 2
 make ys equal to a list of 1, 2
@@ -9659,7 +10237,6 @@ if m is nothing
         assert_eq!(make_type("make x equal to 5 divided evenly by 2.0", "x"), Type::Decimal);
         assert_eq!(make_type("make x equal to 7.5 remainder of 2", "x"), Type::Decimal);
         assert_eq!(make_type("make x equal to \"a\" plus \"b\"", "x"), Type::Text);
-        // Text only concatenates with plus; other operators or mixed operands fail.
         assert_eq!(error_count("make x equal to \"a\" minus 1", "E0357"), 1);
         assert_eq!(error_count("make x equal to 1 minus \"a\"", "E0357"), 1);
         assert_eq!(error_count("make x equal to \"a\" minus \"b\"", "E0357"), 2);
@@ -9682,7 +10259,6 @@ if m is nothing
         assert_eq!(make_type("make d equal to 1 of type decimal", "d"), Type::Decimal);
         assert_eq!(make_type("make d equal to 1.5", "d"), Type::Decimal);
         expect_error("make n equal to 1.5 of type number", "E0360");
-        // A number widens into decimal, but decimal never narrows into number.
         valid("make d equal to 1.5\nmake e equal to d\nfunction f\n    takes decimal called x\n    returns decimal\n    gives back x\nsay f 2");
         expect_error(
             "function f\n    takes number called x\n    returns a number\n    gives back x\nsay f 1.5",
@@ -9700,7 +10276,6 @@ if m is nothing
         expect_error("use math\nsay square root of 16 and 4", "E0354");
         expect_error("use math\nsay bigger of 3", "E0354");
         expect_error("use math\nsay smaller of 3 and \"x\"", "E0359");
-        // Math names are gated behind `use math`.
         for src in [
             "say floor of 2.5",
             "say bigger of 1 and 2",
@@ -9720,7 +10295,6 @@ if m is nothing
         expect_error("make r equal to remainder of \"x\" and 2", "E0357");
     }
 
-    // Mutability
 
     #[test]
     fn cov_immutable_targets_are_refused_e0339() {
@@ -9731,9 +10305,7 @@ if m is nothing
         expect_error("make score equal to 10\nincrease score by 1", "E0339");
         expect_error("make score equal to 10\ndecrease score by 1", "E0339");
         expect_error("make flag equal to true\nset flag to false", "E0339");
-        // Write through a nested block still sees the immutable declaration.
         expect_error("make score equal to 10\nif true\n    set score to 1", "E0339");
-        // Structs are values: their fields cannot be written through an immutable binding.
         expect_error(
             "structure p\n    has x of type number\nmake changing q equal to a p with x 1\nmake p equal to q\nset x of p to 2",
             "E0339",
@@ -9788,7 +10360,6 @@ set first of ys to 10
             "make xs equal to a list of 1, 2\nset xs at 0 to 9",
             "E0339",
         );
-        // Index types are checked with the target's type: a list index is a number, a map key matches the key type.
         expect_error(
             "make changing xs equal to a list of 1, 2\nset xs at \"a\" to 9",
             "E0359",
@@ -9808,11 +10379,9 @@ set first of ys to 10
         );
     }
 
-    // Functions, returns, capability
 
     #[test]
     fn cov_returns_inference_and_contract() {
-        // `returns` is optional; the body still checks and the call is accepted.
         valid("function two\n    gives back 2\nmake x equal to two\nsay x");
         valid("function half\n    gives back 1 divided by 2\nmake x equal to half\nsay x");
         assert_eq!(
@@ -9832,7 +10401,6 @@ set first of ys to 10
             "E0360",
         );
         valid("function f\n    returns a decimal\n    gives back 2");
-        // A function that declares returns and might fall through is E0333.
         let d = expect_error("function f\n    returns a number", "E0333");
         assert!(d.message.contains("promises to gives back"), "{}", d.message);
         expect_error("function f\n    returns a number\n    say 1", "E0333");
@@ -9886,12 +10454,10 @@ function fallible
     can fail
     fail with "no value"
 "#);
-        // A match that falls through one arm does not satisfy the contract.
         expect_error(
             "kind shape\n    is a blank\n    is a circle with radius of type number\nfunction f\n    takes shape called s\n    returns a number\n    match s\n        when a circle with radius r\n            gives back r\n        when blank\n            say 1",
             "E0333",
         );
-        // An attempt without an otherwise tail can fall through.
         expect_error(
             "function risky\n    returns a number\n    can fail\n    fail with \"x\"\nfunction f\n    returns a number\n    attempt risky if it fails then\n        gives back 0",
             "E0333",
@@ -9910,9 +10476,7 @@ function fallible
         let d = expect_error("function f\n    fail with \"no\"", "E0337");
         assert!(d.message.contains("does not say `can fail`"), "{}", d.message);
         valid("function f\n    can fail\n    fail with \"no\"");
-        // A task body is its own supervision boundary.
         valid("start a task\n    fail with \"task failed\"\nwait for all tasks");
-        // The failure message must be text.
         expect_error(
             "function f\n    can fail\n    fail with 5",
             "E0359",
@@ -9926,7 +10490,6 @@ function fallible
         assert!(d.message.contains("must be wrapped in `attempt`"), "{}", d.message);
         assert!(d.fix.as_deref().unwrap_or("").contains("attempt risky"), "{:?}", d.fix);
         expect_error(&format!("{RISKY}make x equal to risky"), "E0302");
-        // Function-call expression statements also need handling.
         expect_error("function noisy\n    can fail\n    say 1\nnoisy", "E0302");
         valid(&format!("{RISKY}attempt risky if it fails then\n    say problem\notherwise\n    say result"));
         valid(&format!("{RISKY}attempt risky as trouble\n    say trouble"));
@@ -9936,14 +10499,11 @@ function fallible
     #[test]
     fn cov_bare_attempt_and_propagation_need_can_fail_e0332() {
         const RISKY: &str = "function risky\n    returns a number\n    can fail\n    fail with \"boom\"\n";
-        // Bare attempt (no tail) outside a can-fail function.
         expect_error(&format!("make x equal to attempt risky\n{RISKY}"), "E0332");
-        // `and pass the problem on` requires the enclosing function to be can-fail.
         expect_error(
             &format!("function caller\n    attempt risky and pass the problem on\n{RISKY}"),
             "E0332",
         );
-        // Both are legal inside a can-fail function.
         valid(&format!("{RISKY}function caller\n    can fail\n    attempt risky and pass the problem on"));
         valid(&format!("{RISKY}function caller\n    can fail\n    attempt risky\n    say 1"));
     }
@@ -9954,17 +10514,14 @@ function fallible
         valid(&format!(
             "attempt risky if it fails then\n    make label equal to uppercase of problem\n    say label\notherwise\n    make doubled equal to result plus 1\n    say doubled\n{RISKY}"
         ));
-        // `problem` is only bound in the failure branch, `result` only in the success branch.
         expect_error(
             &format!("attempt risky if it fails then\n    say result\notherwise\n    say problem\n{RISKY}"),
             "E0344",
         );
-        // The `as` binding is a text failure value.
         expect_error(
             &format!("attempt risky as err\n    make bad equal to err plus 1\n{RISKY}"),
             "E0357",
         );
-        // The success value has the attempted expression's type.
         valid(&format!(
             "attempt risky as err\n    say err\notherwise\n    make doubled equal to result times 2\n    say doubled\n{RISKY}"
         ));
@@ -9986,7 +10543,6 @@ function fallible
         expect_error(&format!("{ADD}make x equal to add 1 and 2 and 3"), "E0354");
         expect_error(&format!("{ADD}make x equal to add \"a\" and 2"), "E0360");
         valid(&format!("{ADD}make x equal to add 1 and 2\nmake y equal to add x and 3\nsay y"));
-        // A wrong-typed named argument through a prep is still checked.
         expect_error(
             "make n equal to ask 5",
             "E0359",
@@ -10068,13 +10624,11 @@ test "property"
         make total equal to n plus m
         check that total is at least 6
 "#);
-        // Property outside a test is refused.
         let d = expect_error(
             "try many random n from 1 to 10\n    check that n is greater than 0",
             "E0414",
         );
         assert!(d.message.contains("belongs in a test"), "{}", d.message);
-        // Both bounds must be numbers.
         expect_error(
             "test \"t\"\n    try many random n from \"a\" to 10\n        check that true",
             "E0413",
@@ -10083,7 +10637,6 @@ test "property"
             "test \"t\"\n    try many random n from 1 to \"b\"\n        check that true",
             "E0413",
         );
-        // The sampled binding is a number and immutable.
         expect_error(
             "test \"t\"\n    try many random n from 1 to 10\n        increase n by 1",
             "E0339",
@@ -10094,7 +10647,6 @@ test "property"
         );
     }
 
-    // Control flow and patterns
 
     #[test]
     fn cov_conditions_must_be_boolean() {
@@ -10125,7 +10677,6 @@ otherwise
     say 0
 "#;
         valid(src);
-        // Without the is-nothing test, `m` is still an option and cannot do arithmetic.
         expect_error(
             "make m equal to first of a list of 3\nmake n equal to m plus 1",
             "E0357",
@@ -10157,10 +10708,8 @@ repeat for each entry, index in ages
             "repeat 3 times using i\n    increase i by 1",
             "E0339",
         );
-        // Count-loop binding is a number.
         let out = valid("repeat 3 times using i\n    make x equal to i plus 1\nsay 0");
         assert!(!out.node_types.is_empty());
-        // Loop variables do not exist after the loop.
         expect_error(
             "make xs equal to a list of 1\nrepeat for each item in xs\n    say item\nsay item",
             "E0344",
@@ -10169,7 +10718,6 @@ repeat for each entry, index in ages
             "repeat 3 times using i\n    say i\nsay i",
             "E0344",
         );
-        // Nested loop variables are independent.
         valid("repeat 2 times using i\n    repeat 2 times using j\n        say i plus j");
     }
 
@@ -10179,7 +10727,6 @@ repeat for each entry, index in ages
         assert!(d.message.contains("for each` needs a list"), "{}", d.message);
         expect_error("repeat for each item in \"abc\"\n    say item", "E0338");
         expect_error("repeat for each item in true\n    say item", "E0338");
-        // An ordinary class cannot be walked without claiming iterable.
         let d = expect_error(
             "class box\n    has x of type number\nmake b equal to a new box with x 1\nrepeat for each item in b\n    say item",
             "E0338",
@@ -10220,10 +10767,8 @@ repeat for each x in xs
 
     #[test]
     fn cov_match_patterns_and_exhaustiveness() {
-        // Literal and binding patterns.
         valid("match 3\n    when 3\n        say \"three\"\n    when other\n        say other");
         valid("match true\n    when true\n        say 1\n    otherwise\n        say 0");
-        // A literal-only boolean match is not treated as exhaustive without an otherwise.
         expect_error(
             "match true\n    when true\n        say 1\n    when false\n        say 0",
             "E0360",
@@ -10236,23 +10781,19 @@ repeat for each x in xs
             "match 5\n    when nothing\n        say 1\n    otherwise\n        say 2",
             "E0362",
         );
-        // Pattern literal types other than mismatch are accepted.
         valid("match 1.5\n    when 1.5\n        say \"x\"\n    otherwise\n        say \"y\"");
         valid("match \"a\"\n    when \"a\"\n        say 1\n    otherwise\n        say 2");
-        // Options must cover nothing and something.
         let missing_some = "make m equal to first of a list of 1\nmatch m\n    when nothing\n        say 0";
         let d = expect_error(missing_some, "E0360");
         assert!(d.message.contains("something with value"), "{}", d.message);
         let missing_none = "make m equal to first of a list of 1\nmatch m\n    when something with value v\n        say v";
         let d = expect_error(missing_none, "E0360");
         assert!(d.message.contains("nothing"), "{}", d.message);
-        // Pair destructuring covers every pair; it is only valid on a pair.
         valid("make p equal to a pair of 1 and 2\nmatch p\n    when a pair of x and y\n        say x plus y");
         expect_error(
             "match 1\n    when a pair of x and y\n        say x\n    otherwise\n        say 2",
             "E0365",
         );
-        // `something with value` is only valid on an option.
         expect_error(
             "match 5\n    when something with value v\n        say v\n    otherwise\n        say 2",
             "E0365",
@@ -10278,7 +10819,6 @@ repeat for each x in xs
             "match 5\n    when a circle with radius r\n        say r\n    otherwise\n        say 0",
             "E0363",
         );
-        // Pattern bindings are immutable.
         expect_error(
             "match 5\n    when n\n        increase n by 1",
             "E0339",
@@ -10289,15 +10829,12 @@ repeat for each x in xs
     fn cov_match_exhaustiveness_over_kinds() {
         const KIND: &str = "kind shape\n    is a circle with radius of type number\n    is a blank\n";
         valid(&format!("{KIND}make s equal to a circle with radius 1\nmatch s\n    when a circle with radius r\n        say r\n    when blank\n        say 0"));
-        // Missing variant names the missing case.
         let src = format!("{KIND}make s equal to a circle with radius 1\nmatch s\n    when a circle with radius r\n        say r");
         let d = expect_error(&src, "E0360");
         assert!(d.message.contains("blank"), "{}", d.message);
-        // An otherwise arm makes a partial match exhaustive.
         valid(&format!("{KIND}make s equal to a circle with radius 1\nmatch s\n    when a circle with radius r\n        say r\n    otherwise\n        say 0"));
     }
 
-    // Collections, structures, variants, options
 
     #[test]
     fn cov_list_literal_types_and_mixing() {
@@ -10389,18 +10926,15 @@ repeat for each x in xs
         );
         assert_eq!(make_type(&src, "s"), Type::Number);
         assert_eq!(make_type(&src, "n"), Type::Text);
-        // Missing field names the field and suggests the completion.
         let d = expect_error(
             &format!("{S}make p equal to a player with name \"bo\""),
             "E0349",
         );
         assert!(d.message.contains("missing its `score` field"), "{}", d.message);
-        // Duplicate field.
         expect_error(
             &format!("{S}make p equal to a player with name \"a\" and name \"b\" and score 1"),
             "E0350",
         );
-        // Unknown field names the miss and lists the real fields.
         let d = expect_error(
             &format!("{S}make p equal to a player with nmae \"bo\" and score 1"),
             "E0348",
@@ -10411,12 +10945,10 @@ repeat for each x in xs
             "{:?}",
             d.notes
         );
-        // Wrong field value type.
         expect_error(
             &format!("{S}make p equal to a player with name 5 and score 1"),
             "E0360",
         );
-        // Unknown structure name.
         expect_error(
             "make p equal to a player with name \"bo\"",
             "E0347",
@@ -10478,7 +11010,6 @@ repeat for each x in xs
             "make m equal to first of a list of 1\nif m is equal to \"x\"\n    say 1",
             "E0355",
         );
-        // `something with value` checks its payload against the expected option's inner type.
         expect_error(
             "make changing m equal to nothing of type number?\nset m to something with value \"x\"",
             "E0365",
@@ -10511,7 +11042,6 @@ repeat for each x in xs
         );
     }
 
-    // Builtin modules and conversions
 
     #[test]
     fn cov_text_builtin_types_and_errors() {
@@ -10527,7 +11057,6 @@ make label equal to text from 5
 make nums equal to a list of 2, 1
 make sorted equal to sort nums
 "#;
-        // `text` is a reserved word, so rename the first binding.
         let src = src.replace("make text parts", "make parts");
         valid(&src);
         assert_eq!(make_type(&src, "parts"), Type::List(Box::new(Type::Text)));
@@ -10742,7 +11271,6 @@ say formatted
             make_type("use json\nmake t equal to json text from 5", "t"),
             Type::Text
         );
-        // Parsing is can-fail and must be handled.
         expect_error("use json\nmake m equal to json from \"1\"", "E0302");
         expect_error(
             "use json\nattempt json from 5 if it fails then\n    say problem",
@@ -10754,7 +11282,6 @@ say formatted
         );
     }
 
-    // Classes and inheritance
 
     #[test]
     fn cov_class_fields_methods_and_construction() {
@@ -10800,9 +11327,7 @@ say s
             }
             other => panic!("{other:?}"),
         }
-        // An immutable binding still allows field writes through the ARC'd object.
         valid(src);
-        // Bare field reads inside a method body.
         valid(r#"
 class square
     has side of type number
@@ -10812,7 +11337,6 @@ class square
 make s equal to a new square with side 3
 say area of s
 "#);
-        // Construction errors.
         expect_error("class c\n    has count of type number\nmake x equal to a new c", "E0349");
         expect_error(
             "class c\n    has count of type number\nmake x equal to a new c with count 1 and count 2",
@@ -10831,18 +11355,15 @@ say area of s
             "class c\n    has count of type number\nmake x equal to a new c with count \"x\"",
             "E0360",
         );
-        // A method called with a non-class receiver names the class it needs.
         let d = expect_error(
             "class counter\n    has count of type number\n    can bump\n        set count of myself to 1\nmake c equal to 5\nbump c",
             "E0374",
         );
         assert!(d.message.contains("method of class"), "{}", d.message);
-        // Method argument type checking.
         expect_error(
             "class counter\n    has count of type number\n    can add\n        takes number called amount\n        increase count of myself by amount\nmake c equal to a new counter with count 0\nadd \"x\" to c",
             "E0360",
         );
-        // Unknown field read on a class.
         let d = expect_error(
             "class c\n    has count of type number\nmake x equal to a new c with count 0\nsay cuont of x",
             "E0343",
@@ -10871,7 +11392,6 @@ say width of b
             }
             other => panic!("{other:?}"),
         }
-        // The site must name exactly the clause's parameters.
         let d = expect_error(
             "class box\n    has width of type number\n    has height of type number\n    construction\n        takes number called width\n        takes number called height\n        set width of myself to width\n        set height of myself to height\nmake b equal to a new box with width 3",
             "E0375",
@@ -10881,7 +11401,6 @@ say width of b
             "class box\n    has width of type number\n    construction\n        takes number called width\n        set width of myself to width\nmake b equal to a new box with w 3",
             "E0375",
         );
-        // The Swift rule: every field is set once in the clause body.
         let d = expect_error(
             "class box\n    has width of type number\n    construction\n        takes number called width\n        say width\nmake b equal to a new box with width 3",
             "E0349",
@@ -10925,12 +11444,10 @@ say greet d
             .expect("dog class");
         let names: Vec<&str> = dog.iter().map(|(n, _, _)| n.as_str()).collect();
         assert_eq!(names, vec!["name", "tricks"], "inherited fields come first");
-        // A subclass is accepted where its base is expected, never the reverse.
         expect_error(
             "class animal\n    has name of type text\nclass dog extends animal\n    has tricks of type number\nfunction f\n    takes dog called d\n    returns number\n    gives back 1\nmake pet equal to a new animal with name \"x\"\nsay f pet",
             "E0360",
         );
-        // Unknown base and inheritance cycles.
         let d = expect_error(
             "class dog extends animal\n    has x of type number",
             "E0380",
@@ -10944,7 +11461,6 @@ say greet d
         assert!(error_count(cycle, "E0380") >= 1, "cycle rejected");
     }
 
-    // Interfaces, generics, iterable, shared fields, finalizers
 
     #[test]
     fn cov_interface_conformance_and_defaults() {
@@ -10970,7 +11486,6 @@ print b
             "dispatch table: {:?}",
             table
         );
-        // A default body satisfies the requirement and is copied to the class.
         let src2 = r#"
 interface greeter
     can greet
@@ -10989,25 +11504,21 @@ say greet of p
                     && entries.contains(&("person".to_string(), "method person greet".to_string()))),
             "default copied into the dispatch table"
         );
-        // Missing requirement → E0378.
         let d = expect_error(
             "interface printable\n    can print\nclass badge does printable\n    has name of type text",
             "E0378",
         );
         assert!(d.message.contains("has no `can print` method"), "{}", d.message);
-        // Unknown interface.
         let d = expect_error(
             "class sled does vehicle\n    has x of type number",
             "E0379",
         );
         assert!(d.message.contains("no interface called `vehicle`"), "{}", d.message);
-        // Duplicate claim.
         let d = expect_error(
             "interface printable\n    can print\nclass badge does printable and printable\n    can print\n        say 1",
             "E0381",
         );
         assert!(d.message.contains("claims `printable` twice"), "{}", d.message);
-        // Two interface defaults with the same method conflict.
         expect_error(
             "interface walker\n    can go\n        takes number called steps\n        say \"walking\"\ninterface runner\n    can go\n        takes text called path\n        say \"running\"\nclass bot does walker and runner\n    has label of type text\nmake b equal to a new bot with label \"x\"",
             "E0382",
@@ -11025,7 +11536,6 @@ say greet of p
         valid(&format!(
             "{COMPARABLE}make nums equal to a list of 1, 2\nsay biggest item nums"
         ));
-        // Built-in operator interfaces: numbers and text are addable, booleans are not.
         valid(r#"
 function consume
     takes some type that does addable called x
@@ -11037,13 +11547,11 @@ make b equal to consume "s"
             "function consume\n    takes some type that does addable called x\n    say x\nmake a equal to consume true",
             "E0383",
         );
-        // An undeclared constraint interface is a violation too.
         let d = expect_error(
             "function f\n    takes some type that does ghost called x\n    say x\nmake n equal to f 5",
             "E0383",
         );
         assert!(d.message.contains("does `ghost`"), "{}", d.message);
-        // Interface requirements dispatch inside the constrained body; other names are E0384.
         const IFACE: &str = "interface printable\n    can print\nclass badge does printable\n    can print\n        say \"badge\"\n";
         valid(&format!(
             "{IFACE}function show\n    takes some type that does printable called thing\n    print of thing\nmake b equal to a new badge\nshow b"
@@ -11071,27 +11579,22 @@ repeat for each turn in walk
     say x
 "#;
         valid(src);
-        // An iterable walk has no positional index → E0398.
         expect_error(
             &format!("{src}repeat for each turn, i in walk\n    say turn"),
             "E0398",
         );
-        // give next cannot fail.
         let d = expect_error(
             "class bad does iterable\n    can give next\n        returns a number or nothing\n        can fail\n        gives back nothing",
             "E0396",
         );
         assert!(d.message.contains("give next"), "{}", d.message);
-        // give next must return an option.
         let d = expect_error(
             "class bad does iterable\n    can give next\n        returns a number\n        gives back 1",
             "E0397",
         );
         assert!(d.message.contains("option"), "{}", d.message);
-        // The protocol name cannot be redeclared.
         let d = expect_error("interface iterable\n    can give next", "E0395");
         assert!(d.message.contains("built-in iteration protocol"), "{}", d.message);
-        // Claiming iterable without give next is a missing requirement.
         expect_error(
             "class empty does iterable\n    has x of type number",
             "E0378",
@@ -11115,7 +11618,6 @@ repeat for each turn in walk
             &format!("{CLASS}make t equal to a new tally with count 0\nincrease count of t by 1"),
             "E0402",
         );
-        // A subclass's methods hold the guard on inherited shared fields.
         valid(r#"
 class base
     has shared total of type number guarded by a lock
@@ -11147,7 +11649,6 @@ class holder
             "E0377",
         );
         assert!(d.message.contains("may not fail"), "{}", d.message);
-        // An attempt inside the finalizer handles the failure locally and is accepted.
         valid(r#"
 use files
 class holder
@@ -11159,7 +11660,6 @@ say "go"
 "#);
     }
 
-    // Tasks, channels, ownership
 
     #[test]
     fn cov_tasks_region_rules() {
@@ -11167,10 +11667,8 @@ say "go"
         valid("start a task keep going\n    fail with \"x\"\nwait for all tasks");
         let d = expect_error("wait for all tasks\nsay 1", "E0390");
         assert!(d.message.contains("found no `start a task`"), "{}", d.message);
-        // Each function is its own region: a join inside a child cannot wait on a top-level spawn.
         let src = "start a task\n    say 1\nwait for all tasks\nfunction f\n    wait for all tasks\nf";
         assert_eq!(error_count(src, "E0390"), 1);
-        // A spawn inside a function satisfies that function's join.
         valid("function f\n    start a task\n        say 1\n    wait for all tasks\nf");
     }
 
@@ -11197,26 +11695,21 @@ say "go"
         valid(&format!(
             "{MEASURE}within owning\n    make greeting equal to \"hello\"\n    say measure greeting"
         ));
-        // The owning-tier call needs the region.
         let d = expect_error(
             &format!("{MEASURE}make greeting equal to \"hello\"\nsay measure greeting"),
             "E0406",
         );
         assert!(d.message.contains("uses ownership modes"), "{}", d.message);
-        // An owned argument moves: the caller may not use the binding again.
         let d = expect_error(
             &format!("{MEASURE}within owning\n    make greeting equal to \"hello\"\n    say measure greeting\n    say greeting"),
             "E0404",
         );
         assert!(d.message.contains("given away"), "{}", d.message);
-        // Passing the same binding twice is a second use of the moved value.
         expect_error(
             &format!("{MEASURE}within owning\n    make greeting equal to \"hello\"\n    say measure greeting\n    say measure greeting"),
             "E0404",
         );
-        // A literal temporary needs no move tracking.
         valid(&format!("{MEASURE}within owning\n    say measure \"hello\""));
-        // Borrowed values are loaned, not moved: the caller keeps them.
         let borrowed = "function look\n    takes a borrowed text called s\n    returns a number\n    within owning\n        gives back size of s\n";
         valid(&format!(
             "{borrowed}within owning\n    make greeting equal to \"hello\"\n    say look greeting\n    say greeting"
@@ -11230,13 +11723,10 @@ say "go"
             "E0405",
         );
         assert!(d.message.contains("borrowed value cannot be given back"), "{}", d.message);
-        // Returning an owned parameter is allowed: ownership moved into the callee.
         valid("function retain\n    takes an owned text called s\n    returns text\n    gives back s");
-        // A non-returned borrowed parameter is fine even outside giving back it directly.
         valid("function look\n    takes a borrowed text called s\n    returns a number\n    within owning\n        gives back size of s");
     }
 
-    // Unsafe, FFI, exports, comptime
 
     #[test]
     fn cov_unsafe_regions_and_foreign_calls() {
@@ -11254,7 +11744,6 @@ say "go"
         valid(&format!(
             "{LIBC}unsafe because absolute value\n    say labs 42"
         ));
-        // A C symbol that differs from the Lagom name is accepted.
         valid(r#"
 from the C library "libsqlite3"
     function sqlite version
@@ -11263,7 +11752,6 @@ from the C library "libsqlite3"
 unsafe because reading the version
     say sqlite version
 "#);
-        // C boundary types act as their underlying values inside Lagom code.
         valid(r#"
 function bump
     takes a C number called n
@@ -11309,7 +11797,6 @@ export function twice
             "E0416",
         );
         assert!(d.message.contains("return value"), "{}", d.message);
-        // Reserved generated surface names.
         for name in [
             "lagom_free_string",
             "lagom_main",
@@ -11323,13 +11810,11 @@ export function twice
             let d = expect_error(&src, "E0418");
             assert!(d.message.contains("reserved"), "{name}: {}", d.message);
         }
-        // A C keyword cannot name an exported symbol.
         let d = expect_error(
             "export function int\n    takes a C number called n\n    returns a C number\n    gives back n",
             "E0420",
         );
         assert!(d.message.contains("not usable as a C function name"), "{}", d.message);
-        // Two Lagom names with the same C symbol collide.
         let d = expect_error(
             "export function same name\n    takes a C number called n\n    returns a C number\n    gives back n\nexport function same_name\n    takes a C number called n\n    returns a C number\n    gives back n",
             "E0419",
@@ -11379,7 +11864,6 @@ say count
             find("pt"),
             Type::Pair(Box::new(Type::Number), Box::new(Type::Text))
         );
-        // Functions declared inside the region are callable there.
         valid(r#"
 at compile time
     function triple
@@ -11389,7 +11873,6 @@ at compile time
     make limit equal to triple 14
 say limit
 "#);
-        // Non-embeddable values are refused.
         expect_error(
             "structure p\n    has x of type number\nat compile time\n    make pt equal to a p with x 1",
             "E0409",
@@ -11402,7 +11885,6 @@ say limit
             "class c\n    has x of type number\nat compile time\n    make o equal to a new c with x 1",
             "E0409",
         );
-        // An inferred/unknown export type is refused with its own code.
         let d = expect_error(
             "at compile time\n    function f\n        gives back 1\n    make x equal to f",
             "E0411",
@@ -11410,7 +11892,6 @@ say limit
         assert!(d.message.contains("type of `x` is unknown"), "{}", d.message);
     }
 
-    // Side tables, tests, generics, remaining branches
 
     #[test]
     fn cov_side_tables_lambda_bodies_and_node_types() {
@@ -11456,7 +11937,6 @@ if total is greater than 1
         assert_eq!(tests.len(), 2);
         assert!(tests.iter().all(|t| !t.body.is_empty()));
         assert!(out.items.iter().any(|i| matches!(i, CheckedItem::Stmt(_))));
-        // A test body runs in its own scope.
         expect_error(
             "test \"t\"\n    make only here equal to 1\nsay only here",
             "E0344",
@@ -11482,7 +11962,6 @@ function caller
     make x equal to attempt risky
     gives back x
 "#);
-        // A bare attempt expression in a finalizer cannot propagate (E0377).
         let d = expect_error(
             "use files\nclass holder\n    has gem of type text\n    before last reference disappears\n        make content equal to attempt open file at \"x\"",
             "E0377",
@@ -11571,7 +12050,6 @@ make m equal to counter a list of "a"
             );
             assert!(d.span.end >= d.span.start, "{code} has a valid span");
         }
-        // Fix-bearing codes carry a fix and a causal footer.
         let d = expect_error("make x equal to 1\nset x to 2", "E0339");
         assert!(d.fix.is_some());
         assert!(d.fix_why.is_some());
@@ -11611,7 +12089,6 @@ class plain
                 ("zed".to_string(), "method zed print".to_string()),
             ]
         );
-        // An inherited method satisfies a conforming subclass's contract.
         let out = valid(r#"
 interface printable
     can print

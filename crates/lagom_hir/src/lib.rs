@@ -2,21 +2,7 @@
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
 //! The Lagom HIR (desugared, still high-level), M0 subset.
-//!
-//! Spec anchor: 00 §22.1, §21.1 (pipeline stage 5), doc 08 §2 (the HIR span-retention contract).
-//! All sugar eliminated:
-//!
-//! - clauses → typed signatures (HIR is the canonical holder for backends),
-//! - flowing reads/calls → ordinary call/field/index nodes (sema's rebuilt calls are classified here: reads were rebuilt as `Call`s with one prepositional argument; HIR turns them back into `Field`/`Index` nodes),
-//! - string interpolation → a `format`-parts node (S-9's printing applies at runtime, in one place, with no per-type special cases),
-//! - `make`/`set`/`increase`/`decrease` → binding/mutation statements (`increase`/`decrease` keep the one-mutation-form invariant by MIR),
-//! - operator words → operator nodes (7.3's ladder, already flat),
-//! - `of type` annotations → checked-and-dropped (the binding's type is the contract; the annotation lives in the checked type),
-//! - option narrowing is not HIR work: M0 sees it as the ordinary comparison `x is equal to nothing` (8.5's narrowing is enforced by sema's comparability rules; M1 adds flow typing as its own pass).
-//!
-//! Span retention (doc 08 §2): every node keeps the span of the source it came from, including desugared pieces.
-//! Static types ride on every expression node, read from sema's per-node type table (keyed by span).
-//! The Cranelift backend needs per-node types; the interpreter can dispatch on values but reads the same table for provenance.
+//! Spec anchor: 00 §22.1, §21.1; doc 08 §2 (span retention and per-node types).
 
 use std::collections::{HashMap, HashSet};
 
@@ -26,23 +12,18 @@ use lagom_sema::{
     CheckedAttemptTail, CheckedItem, CheckedProgram, CheckedStmt, CheckedStmtKind, Type, TypedExpr,
 };
 
-// Program structure
+// program structure
 
 #[derive(Debug, Clone)]
 pub struct HirProgram {
     pub items: Vec<HirItem>,
-    /// 10.4 finalizers: `(class name, deinit function name)` in declaration order.
-    /// The backends hook each to the last-reference drop of its class.
+    // 10.4: (class, deinit function) in declaration order
     pub deinits: Vec<(String, String)>,
-    /// 12.3: interface → `(class, method callee)` dispatch tables, passed through from sema.
-    /// Both backends register them for body-side method calls on constrained parameters (the 10.6 vtable).
+    // 12.3: interface -> (class, callee) dispatch tables (10.6 vtable)
     pub iface_dispatch: Vec<(String, Vec<(String, String)>)>,
-    /// 17.2: foreign functions in declaration order.
-    /// Calls resolve by the display name; the library + C symbol are what the backend needs.
     pub foreign: Vec<HirForeign>,
 }
 
-/// One C function declaration (17.2) as HIR carries it.
 #[derive(Debug, Clone)]
 pub struct HirForeign {
     pub name: String,
@@ -57,20 +38,16 @@ pub enum HirItem {
     Use { module: String, span: Span },
     Function(HirFunction),
     Structure(HirStructure),
-    /// A test body is a zero-parameter function (`lagom test` calls each).
     Test(HirFunction),
-    /// `kind` (7.12): the sum-type declaration, carried for the backends' variant tables (tag assignment, constructor generation).
+    // 7.12: variant table for the backends
     Kind(HirKind),
-    /// A top-level statement.
-    /// The driver concatenates these into the program entry at M0 (§19.1's script model).
+    // top-level script statement, concatenated into main (19.1)
     Main(HirStmt),
-    /// 16.2: a compile-time region lowered to a zero-parameter body.
-    /// It is evaluated during compilation and never runs at program start.
+    // 16.2: runs at compile time, not at startup
     Comptime(HirComptime),
 }
 
-/// One `at compile time` region (16.2).
-/// `exports` names the bindings whose values are embedded into the program as constants; their runtime slots are declared by placeholder `Bind`s emitted alongside this item.
+// 16.2: exports become embedded constants
 #[derive(Debug, Clone)]
 pub struct HirComptime {
     pub name: String,
@@ -79,11 +56,9 @@ pub struct HirComptime {
     pub span: Span,
 }
 
-/// A kind (7.12): name + variants in declaration order.
 #[derive(Debug, Clone)]
 pub struct HirKind {
     pub name: String,
-    /// (variant name, fields (name, type, span), decl span).
     pub variants: Vec<(String, Vec<(String, Type, Span)>, Span)>,
 }
 
@@ -94,9 +69,9 @@ pub struct HirFunction {
     pub params: Vec<(String, Type, Span)>,
     pub ret: Type,
     pub can_fail: bool,
-    /// 17.3: `export function`: the C-ABI entry point flag carried to the native backend (the interpreter runs it like any other function).
+    // 17.3: C-ABI export flag
     pub exported: bool,
-    /// False = inferred from the body's `gives back` (7.8's optional `returns`).
+    // false = return type inferred from the body
     pub ret_declared: bool,
     pub body: Vec<HirStmt>,
     pub span: Span,
@@ -105,11 +80,13 @@ pub struct HirFunction {
 #[derive(Debug, Clone)]
 pub struct HirStructure {
     pub name: String,
-    /// (name, type, decl span) in declaration order.
     pub fields: Vec<(String, Type, Span)>,
+    // 17.3/M4: only set for C structures
+    pub c_layout: Option<lagom_sema::CLayout>,
+    pub exported: bool,
 }
 
-// Statements
+// statements
 
 #[derive(Debug, Clone)]
 pub struct HirStmt {
@@ -119,22 +96,19 @@ pub struct HirStmt {
 
 #[derive(Debug, Clone)]
 pub enum HirStmtKind {
-    /// `make`/`make changing`: a binding.
     Bind {
         mutable: bool,
         name: String,
         name_span: Span,
         value: HirExpr,
     },
-    /// `set <target> to <value>`.
     Assign {
         target: HirPlace,
         value: HirExpr,
     },
-    /// `increase`/`decrease`: kept as a distinct op through MIR (the runtime needs the read-modify-write origin for LOM events and overflow traps).
+    // distinct op through MIR: LOM events need the read-modify-write origin
     AssignOp {
         target: HirPlace,
-        /// true = add (`increase`), false = subtract (`decrease`).
         increase: bool,
         value: HirExpr,
     },
@@ -142,7 +116,6 @@ pub enum HirStmtKind {
         branches: Vec<(HirExpr, Vec<HirStmt>, Span)>,
         otherwise: Option<Vec<HirStmt>>,
     },
-    /// `repeat 10 times using i`: MIR lowers to init/test/inc.
     RepeatCount {
         times: i64,
         times_span: Span,
@@ -157,8 +130,7 @@ pub enum HirStmtKind {
         item: (String, Span),
         index: Option<(String, Span)>,
         iter: HirExpr,
-        /// 11.3: `Some(elem)`: the walk polls a `does iterable` class and ends when `give next` gives back `nothing`; `None` walks a list/map by position.
-        /// The type system lives in sema.
+        // Some: iterable class poll (11.3); None: list/map by position
         poll_elem: Option<lagom_sema::Type>,
         body: Vec<HirStmt>,
     },
@@ -167,75 +139,60 @@ pub enum HirStmtKind {
     Return {
         value: HirExpr,
     },
-    /// `fail with <text>`: the failure form (13.1).
     Fail {
         message: HirExpr,
     },
-    /// `attempt <expr> [tail]`: the capability boundary, statement form.
     Attempt {
         inner: HirExpr,
         tail: Option<HirAttemptTail>,
     },
-    /// `check that <expr>`: a test assertion (5.1).
-    /// The runtime renders the comparison on failure (docs/13 G-4).
-    /// When the expression is a comparison, its operator and operand expressions ride along (cloned) so the runtime can render doc 13's G-4 failure format naming both sides.
+    // 5.1: cmp carries both sides for the G-4 failure message
     Check {
         expr: HirExpr,
         cmp: Option<(BinOp, Box<HirExpr>, Box<HirExpr>)>,
     },
-    /// The sampled bindings a property check reports on failure.
-    /// Lowered by `try many random`; every `Check` inside gets the sampled values.
+    // sampled bindings for try many random (reported on failure)
     PropertyContext {
         bindings: Vec<(String, HirExpr)>,
         body: Vec<HirStmt>,
     },
-    /// An expression evaluated for effect (`say …`, a bare call).
     Effect(HirExpr),
-    /// `start a task` (14.2): the task body as a zero-param block lambda (the same `HirExprKind::Lambda` the closure machinery lowers); `keep_going` selects the supervision mode at the join.
+    // 14.2: task body as a zero-param block lambda
     StartTask {
         task: HirExpr,
         keep_going: bool,
     },
-    /// `wait for all tasks` (14.2): join every task this function spawned so far; a task's failure (unless `keep going`) re-raises here.
+    // 14.2: re-raises a task failure unless keep going
     WaitAllTasks,
-    /// `send <v> to <ch>` (14.3): queue a deep-copied value on the channel.
+    // 14.3: queues a deep copy
     SendToChannel {
         value: Box<HirExpr>,
         channel: Box<HirExpr>,
     },
-    /// `match <scrutinee>` (7.12): checked arms + optional `otherwise`.
-    /// Arm order is source order; MIR lowers to a tag switch.
+    // 7.12: arms in source order; MIR lowers to a tag switch
     Match {
         scrutinee: HirExpr,
         arms: Vec<(HirPattern, Vec<HirStmt>)>,
         otherwise: Option<Vec<HirStmt>>,
     },
-    /// `unsafe [because …]` (18.1): the accountability region.
-    /// It has no runtime representation (MIR emits its body inline), but the node survives so a later raw-operation slice can gate operations at the region boundary without re-parsing.
+    // 18.1: no runtime effect; kept so raw ops can be gated at the boundary
     Unsafe {
         body: Vec<HirStmt>,
     },
-    /// `within owning` (9.6): the ownership region.
-    /// The tier changes annotations and runtime cost, never results (9.1), so the runtime node is transparent (MIR emits its body inline), while the boundary stays in HIR for a later borrow/drop elaboration to hang on.
+    // 9.6/9.8: owning is inline; an arena emits enter/exit ops
     Within {
+        arena: Option<String>,
         body: Vec<HirStmt>,
     },
 }
 
-/// A checked `when` pattern (7.12/7.15's pattern production).
 #[derive(Debug, Clone)]
 pub enum HirPattern {
-    /// A literal comparison (`when 0`, `when "quit"`, `when nothing`).
     Literal { value: HirPatternLiteral, span: Span },
-    /// A variant tag test with destructured fields (`when a circle with radius r`); the field list is in declaration order.
     Variant { kind: String, variant: String, fields: Vec<(String, HirPattern)> },
-    /// `something with value <pattern>` (8.5).
     Something { inner: Box<HirPattern>, span: Span },
-    /// `a pair of <pattern> and <pattern>` (7.15 pair).
     Pair { first: Box<HirPattern>, second: Box<HirPattern>, span: Span },
-    /// A catch-all binding name.
     Binding { name: String, span: Span },
-    /// `_` (if spelled); M1 programs use named bindings.
     Wildcard,
 }
 
@@ -250,14 +207,12 @@ pub enum HirPatternLiteral {
 
 #[derive(Debug, Clone)]
 pub enum HirAttemptTail {
-    /// `and pass the problem on`.
     Propagate,
-    /// `if it fails then … otherwise …`: binds `problem` / `result` (13.1).
+    // 13.1: binds problem / result
     IfItFails {
         then_block: Vec<HirStmt>,
         otherwise: Option<Vec<HirStmt>>,
     },
-    /// `as <name> …`: binds the error under a chosen name.
     As {
         name: String,
         name_span: Span,
@@ -266,28 +221,23 @@ pub enum HirAttemptTail {
     },
 }
 
-// Places (assignment targets)
+// places
 
-/// An assignment target: a local, or a path through containers/structs.
-/// HIR keeps the path; MIR lowers to explicit load/store sequences.
 #[derive(Debug, Clone)]
 pub struct HirPlace {
     pub base: String,
     pub base_span: Span,
-    /// Accessor path in source order.
     pub path: Vec<HirAccess>,
     pub span: Span,
 }
 
 #[derive(Debug, Clone)]
 pub enum HirAccess {
-    /// `at <expr>`: list index or map key.
     Index(HirExpr),
-    /// `of <field>`: struct field.
     Field(String, Span),
 }
 
-// Expressions
+// expressions
 
 #[derive(Debug, Clone)]
 pub struct HirExpr {
@@ -302,35 +252,28 @@ pub enum HirExprKind {
     Float(f64),
     Text(String),
     Bool(bool),
-    /// The option sentinel (8.5).
     Nothing,
-    /// A local binding read.
     Local(String),
-    /// An ordinary call: user function or builtin, arguments in call order.
-    /// All sugar (flowing form, `and`-args, `with`-labels) is gone.
     Call {
         callee: String,
         callee_span: Span,
         args: Vec<HirExpr>,
     },
-    /// A flowing field read: `name of p`.
     Field {
         base: Box<HirExpr>,
         field: String,
         field_span: Span,
     },
-    /// A flowing index read: `things at 2`.
     Index {
         base: Box<HirExpr>,
         index: Box<HirExpr>,
     },
-    /// Struct construction: `a player with name "bo" and score 0`, fields in declaration order (7.11 makes construction order-insensitive; the checker validated completeness).
+    // fields in declaration order
     StructLit {
         name: String,
         fields: Vec<(String, HirExpr, Span)>,
     },
-    /// Class construction (10.2): `a new counter with count 5`.
-    /// Same field shape as struct construction, but the backends build an ARC'd reference object (9.3), not a value.
+    // 9.3: builds an ARC'd reference object
     NewObject {
         name: String,
         fields: Vec<(String, HirExpr, Span)>,
@@ -347,48 +290,36 @@ pub enum HirExprKind {
         left: Box<HirExpr>,
         right: Box<HirExpr>,
     },
-    /// Interpolation desugared to format-parts (7.7): literal chunks plus operand expressions.
-    /// The runtime's `format` applies S-9's per-type printing in one place.
     Format {
         parts: Vec<HirFormatPart>,
     },
-    /// A bare attempt in expression position (13.1/R-20.1): evaluates to the success value; propagation is the enclosing function's `can fail`.
     Attempt(Box<HirExpr>),
-    /// Variant construction (7.12): `a circle with radius 5`.
-    /// The kind is the checked type; `variant` names the tag.
     VariantLit {
         variant: String,
-        /// (field name, value) in source order.
         fields: Vec<(String, HirExpr)>,
     },
-    /// A lambda (11.1): parameters (inferred types from the use site), body.
-    /// The block form's statements ride in `body_stmts`; an inline lambda has exactly one `Return`-shaped value expression in `body`.
+    // 11.1: block form keeps stmts in body_stmts; inline form has one body expr
     Lambda {
         params: Vec<(String, Type, Span)>,
         ret: Type,
         body: Box<HirExpr>,
-        /// The block form's checked statements (§11.1: a full function); empty for the inline form.
         body_stmts: Vec<HirStmt>,
         span: Span,
-        /// Stable name for the synthetic closure function (the MIR pending queue and codegen's lambda table key on it; None = auto-number).
+        // synthetic closure function name; None = auto-number
         name: Option<String>,
     },
-    /// `a channel of T` (14.3): construct a typed FIFO channel value.
-    /// The element type only types the queue; both backends build the same runtime shape.
     NewChannel { span: Span },
-    /// `send <v> to <ch>` (14.3): queue a deep-copied value on the channel.
     SendToChannel {
         value: Box<HirExpr>,
         channel: Box<HirExpr>,
     },
-    /// `receive from <ch>` (14.3): dequeue one message (the empty-wait rule: the join barrier runs first, then the dequeue fails on still-empty).
+    // 14.3: joins pending tasks first, then fails if still empty
     ReceiveFrom { channel: Box<HirExpr>, span: Span },
 }
 
 #[derive(Debug, Clone)]
 pub enum HirFormatPart {
     Lit(String),
-    /// An interpolated expression (the LOM provenance names it as "the `{total}` in this text").
     Value(HirExpr),
 }
 
@@ -398,8 +329,7 @@ pub enum UnOp {
     Not,
 }
 
-/// The M0 operator set (7.3).
-/// `Div` promotes (D-10); `DivEvenly` floors.
+// Div promotes (D-10); DivEvenly floors
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
     Add,
@@ -418,10 +348,17 @@ pub enum BinOp {
     AtMost,
 }
 
-// Lowering
+// lowering
 
-/// Lower a checked program to HIR.
 pub fn lower(program: CheckedProgram) -> HirProgram {
+    let mut c_sizes: HashMap<String, i64> = HashMap::new();
+    for item in &program.items {
+        if let CheckedItem::Structure(s) = item {
+            if let Some(layout) = &s.c_layout {
+                c_sizes.insert(s.name.clone(), layout.size);
+            }
+        }
+    }
     let LowerTables { types, callee_spans, reads, lambda_bodies } = LowerTables {
         types: program.node_types,
         callee_spans: program.callee_spans,
@@ -433,6 +370,7 @@ pub fn lower(program: CheckedProgram) -> HirProgram {
         callee_spans: &callee_spans,
         reads: &reads,
         lambda_bodies: &lambda_bodies,
+        c_sizes: &c_sizes,
     };
     let mut items = Vec::new();
     let mut deinits: Vec<(String, String)> = Vec::new();
@@ -445,17 +383,19 @@ pub fn lower(program: CheckedProgram) -> HirProgram {
             CheckedItem::Structure(s) => items.push(HirItem::Structure(HirStructure {
                 name: s.name,
                 fields: s.fields,
+                c_layout: s.c_layout,
+                exported: s.exported,
             })),
-            // A class lowers to its field-table Structure (the backends' field indexing is positional and shared) plus its methods as the receiver-first functions they were checked into (R-2).
+            // class: fields as a Structure + methods as receiver-first functions (R-2)
             CheckedItem::Class { name, fields, methods, constructions, deinit } => {
-                items.push(HirItem::Structure(HirStructure { name: name.clone(), fields }));
+                items.push(HirItem::Structure(HirStructure { name: name.clone(), fields, c_layout: None, exported: false }));
                 for (_, m) in methods {
                     items.push(HirItem::Function(lx.function(m)));
                 }
                 for c in constructions {
                     items.push(HirItem::Function(lx.function(c)));
                 }
-                // 10.4: the finalizer rides as an ordinary function; the (class → finalizer) table tells the backends to hook it to the last-reference drop.
+                // 10.4: finalizer hooked to the last-reference drop via the deinit table
                 if let Some(d) = deinit {
                     deinits.push((name.clone(), d.name.clone()));
                     items.push(HirItem::Function(lx.function(d)));
@@ -474,12 +414,10 @@ pub fn lower(program: CheckedProgram) -> HirProgram {
                 }
             }
             CheckedItem::Comptime { functions, body, exports, span } => {
-                // The region's functions are ordinary functions.
                 for f in functions {
                     items.push(HirItem::Function(lx.function(f)));
                 }
-                // One placeholder bind per exported name: the driver replaces its value with the compile-time constant after evaluation.
-                // The local (and its type) must exist in main's scope either way, because runtime code reads the name.
+                // placeholder bind per export; the driver fills in the constant
                 for (name, ty) in &exports {
                     let value = placeholder_expr(ty, span);
                     items.push(HirItem::Main(HirStmt {
@@ -507,8 +445,7 @@ pub fn lower(program: CheckedProgram) -> HirProgram {
     HirProgram { items, deinits, iface_dispatch: program.iface_dispatch, foreign }
 }
 
-/// 16.2: a default value of `ty`, used to declare the runtime slot of a compile-time export.
-/// The driver replaces the value with the evaluated constant; the shape and type here only need to be valid MIR.
+/// Default value for a comptime export's slot; the driver replaces it.
 fn placeholder_expr(ty: &Type, span: Span) -> HirExpr {
     let kind = match ty {
         Type::Number | Type::NumericLit => HirExprKind::Int(0),
@@ -527,7 +464,6 @@ fn placeholder_expr(ty: &Type, span: Span) -> HirExpr {
     HirExpr { kind, ty: ty.clone(), span }
 }
 
-/// Owned side tables from sema; the `Lowerer` borrows them.
 struct LowerTables {
     types: HashMap<Span, Type>,
     callee_spans: HashMap<Span, Span>,
@@ -540,11 +476,12 @@ struct Lowerer<'t> {
     callee_spans: &'t HashMap<Span, Span>,
     reads: &'t HashSet<Span>,
     lambda_bodies: &'t HashMap<Span, Vec<CheckedStmt>>,
+    // C structure byte sizes for `size of`
+    c_sizes: &'t HashMap<String, i64>,
 }
 
 impl<'t> Lowerer<'t> {
-    /// The checked type of the node at `span`.
-    /// The type table covers every node sema checked; interpolation bodies re-lex with local spans, so those children may be absent; they fall back to the node default (`Error`), which the interpreter handles and the backend never sees in a clean program.
+    // type at span; interpolation children may be missing and use the fallback
     fn ty(&self, span: Span, fallback: Type) -> Type {
         self.types.get(&span).cloned().unwrap_or(fallback)
     }
@@ -624,7 +561,8 @@ impl<'t> Lowerer<'t> {
             CheckedStmtKind::Unsafe { body } => HirStmtKind::Unsafe {
                 body: body.into_iter().map(|s| self.stmt(s)).collect(),
             },
-            CheckedStmtKind::Within { body } => HirStmtKind::Within {
+            CheckedStmtKind::Within { arena, body } => HirStmtKind::Within {
+                arena,
                 body: body.into_iter().map(|s| self.stmt(s)).collect(),
             },
             CheckedStmtKind::Stop => HirStmtKind::Stop,
@@ -640,7 +578,7 @@ impl<'t> Lowerer<'t> {
                 tail: tail.map(|t| self.tail(t)),
             },
             CheckedStmtKind::CheckThat { expr } => {
-                // Extract the comparison shape (G-4) before consuming expr: when the checked expression IS a comparison, lower it once and reuse the two operand nodes for both the boolean value and the failure report's sides.
+                // G-4: lower the comparison once and reuse its operands for the failure sides
                 let cmp_shape = match &expr.expr {
                     lagom_ast::Expr::Binary { op, left, right, .. } => {
                         match op {
@@ -748,14 +686,11 @@ impl<'t> Lowerer<'t> {
             CheckedStmtKind::ExprStmt { expr } => {
                 HirStmtKind::Effect(self.expr(expr))
             }
-            // 14.2: the task body rides the lambda side table exactly like a block lambda; MIR enqueues the synthetic function and emits the spawn.
-            // `keep_going` selects the supervision mode at the join.
+            // 14.2: task body lowered like a block lambda
             CheckedStmtKind::StartTask {
                 lambda_span,
                 keep_going,
             } => {
-                // The task body IS a zero-param block lambda: reuse the block form's lowering (checked statements from the side table, full-function semantics) so a task body can do anything a function can.
-                // The closure value is discarded at the spawn.
                 let lspan = lambda_span;
                 let (lbody, _ret, body_stmts) = match self.lambda_bodies.get(&lspan) {
                     Some(stmts) => {
@@ -780,8 +715,7 @@ impl<'t> Lowerer<'t> {
                             name: None,
                         },
                         ty: Type::Error,
-                        // The closure VALUE is built at the spawn statement; its body's first line belongs to the synthetic function, not to the enclosing frame.
-                        // Keeping lspan here made a breakpoint on a task-body line stop in the spawner before the task ever ran.
+                        // span stays the spawn statement: a task-body breakpoint must not hit the spawner
                         span,
                     },
                     keep_going,
@@ -792,8 +726,7 @@ impl<'t> Lowerer<'t> {
         HirStmt { kind, span }
     }
 
-    /// Lower a checked pattern.
-    /// Field sub-patterns keep their spans; binding spans are the binding's own (the MIR uses them for the local slot).
+    // field sub-patterns keep spans; bindings use their own span
     fn pattern(&mut self, p: lagom_sema::CheckedPattern) -> HirPattern {
         match p {
             lagom_sema::CheckedPattern::Literal { value, span } => {
@@ -890,7 +823,7 @@ impl<'t> Lowerer<'t> {
                     .collect(),
             },
             lagom_ast::Expr::Group { inner, .. } => {
-                // Parenthesization is not semantic; the inner expression is lowered with the group's own span preserved on the child.
+                // group is not semantic; keep the child span
                 let ispan = lagom_sema::expr_span(&inner);
                 let ity = self.ty(ispan, Type::Error);
                 let mut lowered = self.expr(TypedExpr { expr: *inner, ty: ity });
@@ -932,7 +865,6 @@ impl<'t> Lowerer<'t> {
                     right: Box::new(r),
                 }
             }
-            // 14.3: `a channel of T`: the element type types the queue only; the runtime value is the channel itself.
             lagom_ast::Expr::ChannelLit { span, .. } => HirExprKind::NewChannel { span },
             lagom_ast::Expr::ListLit { elements, .. } => HirExprKind::List(
                 elements
@@ -1020,8 +952,7 @@ impl<'t> Lowerer<'t> {
                     .collect(),
             },
             lagom_ast::Expr::Lambda { params, body, span } => {
-                // Inline lambdas carry their value expression; the block form (§11.1: a full function) carries its checked statements.
-                // Sema records them in the `lambda_bodies` side table keyed by the lambda's span, and MIR lowers them inside the synthetic closure function.
+                // inline: one expr; block: statements from the lambda_bodies side table
                 let (lbody, ret, body_stmts) = match body {
                     lagom_ast::LambdaBody::Inline(inner) => {
                         let ispan = lagom_sema::expr_span(&inner);
@@ -1035,7 +966,6 @@ impl<'t> Lowerer<'t> {
                             Some(stmts) => {
                                 let lowered: Vec<HirStmt> =
                                     stmts.clone().into_iter().map(|s| self.stmt(s)).collect();
-                                // The checked return type rides the lambda's node type (recorded at the lambda's span).
                                 let rty = self.ty(span, Type::Error);
                                 let r = match rty {
                                     Type::Function(_, r) => (*r).clone(),
@@ -1068,26 +998,93 @@ impl<'t> Lowerer<'t> {
                 }
             }
             lagom_ast::Expr::SomeValue { value, .. } => {
-                // G-21: the option construction IS the value (options are value-or-`nothing` at the value level, D-34), so no wrapper instruction is needed on either backend.
+                // G-21: option construction is the value (D-34)
                 let vspan = lagom_sema::expr_span(&value);
                 let vty = self.ty(vspan, Type::Error);
                 let mut lowered = self.expr(TypedExpr { expr: *value, ty: vty });
                 lowered.span = vspan;
                 lowered.kind
             }
+            lagom_ast::Expr::Allocate { size, span, .. } => {
+                let sspan = lagom_sema::expr_span(&size);
+                let sty = self.ty(sspan, Type::Number);
+                let mut s = self.expr(TypedExpr { expr: *size, ty: sty });
+                s.span = sspan;
+                HirExprKind::Call {
+                    callee: "allocate".to_string(),
+                    callee_span: span,
+                    args: vec![s],
+                }
+            }
+            lagom_ast::Expr::RawStore { value, pointer, span } => {
+                let vspan = lagom_sema::expr_span(&value);
+                let vty = self.ty(vspan, Type::Error);
+                let mut v = self.expr(TypedExpr { expr: *value, ty: vty });
+                v.span = vspan;
+                let pspan = lagom_sema::expr_span(&pointer);
+                let pty = self.ty(pspan, Type::Error);
+                let mut p = self.expr(TypedExpr { expr: *pointer, ty: pty });
+                p.span = pspan;
+                HirExprKind::Call {
+                    callee: "store raw".to_string(),
+                    callee_span: span,
+                    args: vec![v, p],
+                }
+            }
+            lagom_ast::Expr::ReinterpretPointer { value, span, .. } => {
+                let vspan = lagom_sema::expr_span(&value);
+                let vty = self.ty(vspan, Type::Error);
+                let mut v = self.expr(TypedExpr { expr: *value, ty: vty });
+                v.span = vspan;
+                HirExprKind::Call {
+                    callee: "reinterpret".to_string(),
+                    callee_span: span,
+                    args: vec![v],
+                }
+            }
+            lagom_ast::Expr::AtomicNew { boolean, span } => HirExprKind::Call {
+                callee: if boolean { "new atomic boolean".to_string() } else { "new atomic number".to_string() },
+                callee_span: span,
+                args: Vec::new(),
+            },
+            lagom_ast::Expr::AtomicLoad { target, span, .. } => {
+                let tspan = lagom_sema::expr_span(&target);
+                let tty = self.ty(tspan, Type::Error);
+                let mut t = self.expr(TypedExpr { expr: *target, ty: tty });
+                t.span = tspan;
+                HirExprKind::Call {
+                    callee: "atomic load".to_string(),
+                    callee_span: span,
+                    args: vec![t],
+                }
+            }
+            lagom_ast::Expr::AtomicStore { value, target, span, .. } => {
+                let tspan = lagom_sema::expr_span(&target);
+                let tty = self.ty(tspan, Type::Error);
+                let mut t = self.expr(TypedExpr { expr: *target, ty: tty });
+                t.span = tspan;
+                let vspan = lagom_sema::expr_span(&value);
+                let vty = self.ty(vspan, Type::Error);
+                let mut v = self.expr(TypedExpr { expr: *value, ty: vty });
+                v.span = vspan;
+                HirExprKind::Call {
+                    callee: "atomic store".to_string(),
+                    callee_span: span,
+                    args: vec![t, v],
+                }
+            }
             lagom_ast::Expr::Call(call) => self.call(*call),
         }
     }
 
-    /// Classify a resolved call.
-    /// Sema tags flowing reads precisely (`read_spans`): `name of p` becomes `Field`, `things at 2` becomes `Index`; everything else is an ordinary `Call`, args in call order.
+    // sema's read_spans mark flowing reads as Field/Index; everything else is a Call
     fn call(&mut self, call: lagom_ast::CallExpr) -> HirExprKind {
         let callee = call.callee.display();
         let callee_span = *self
             .callee_spans
             .get(&call.span)
             .unwrap_or(&call.callee.span);
-        // 14.3 channel builtins: `send v to ch` (a statement-shaped call) and `receive from ch` (a value-producing read) lower to dedicated ops so both backends share the queue semantics, not ordinary calls.
+        // 14.3: send/receive lower to dedicated ops, not ordinary calls
         if callee == "send" {
             let first = call.first.as_ref().map(|a| (*a.expr).clone());
             let chan = call
@@ -1137,8 +1134,7 @@ impl<'t> Lowerer<'t> {
                 };
             }
             if let Some(at) = call.preps.iter().find(|(p, _)| *p == lagom_ast::Prep::At) {
-                // `at` read: the callee is the base name, the `at` argument the index (`things at 2`).
-                // The parser puts prepositional arguments in `preps`, not `first`.
+                // `at` arg is the index; the parser puts preps in `preps`, not `first`
                 let base_ty = self.ty(call.callee.span, Type::Error);
                 let base = HirExpr {
                     kind: HirExprKind::Local(callee.clone()),
@@ -1154,7 +1150,6 @@ impl<'t> Lowerer<'t> {
                 };
             }
         }
-        // Ordinary call: gather args in call order.
         let mut args: Vec<lagom_ast::Expr> = Vec::new();
         if let Some(first) = call.first {
             args.push(*first.expr);
@@ -1168,8 +1163,7 @@ impl<'t> Lowerer<'t> {
         for (_, a) in call.with_args {
             args.push(*a.expr);
         }
-        // The `using` lambda survives sema's rebuild (the desugared inline lambda is the checked form) and is the trailing argument (R-3's fixed suffix order).
-        // Append it so MIR's combinator ops see the closure value as their function operand.
+        // the using lambda is the trailing argument (R-3)
         if let Some(lam) = call.using_arg {
             args.push(*lam);
         }
@@ -1183,6 +1177,14 @@ impl<'t> Lowerer<'t> {
                 l
             })
             .collect();
+        // 17.3/M4: size of a C structure folds to its byte size
+        if callee == "size" && lowered.len() == 1 {
+            if let Type::Struct(sname) = &lowered[0].ty {
+                if let Some(size) = self.c_sizes.get(sname) {
+                    return HirExprKind::Int(*size);
+                }
+            }
+        }
         HirExprKind::Call { callee, callee_span, args: lowered }
     }
 }
@@ -1223,8 +1225,6 @@ mod extra_tests {
     use lagom_diagnostics::Span;
     use lagom_sema::CheckedPattern;
 
-    /// Parse, check and lower a complete program; panics with the diagnostic list
-    /// when a stage rejects the test source.
     fn lower_src(src: &str) -> HirProgram {
         let (program, diags) = lagom_parser::parse(src);
         assert!(
@@ -1308,7 +1308,6 @@ mod extra_tests {
         }
     }
 
-    // ---- direct helper coverage ----
 
     #[test]
     fn lower_binop_maps_every_ast_operator_distinctly() {
@@ -1359,11 +1358,13 @@ mod extra_tests {
         let callee_spans = HashMap::new();
         let reads = HashSet::new();
         let lambda_bodies = HashMap::new();
+        let c_sizes = HashMap::new();
         let mut lx = Lowerer {
             types: &types,
             callee_spans: &callee_spans,
             reads: &reads,
             lambda_bodies: &lambda_bodies,
+            c_sizes: &c_sizes,
         };
         assert!(matches!(lx.pattern(CheckedPattern::Wildcard), HirPattern::Wildcard));
         match lx.pattern(CheckedPattern::Binding { name: "x".into(), span: Span::new(1, 2) }) {
@@ -1403,7 +1404,7 @@ mod extra_tests {
                     if matches!(a.kind, HirExprKind::Int(0))
                         && matches!(&b.kind, HirExprKind::Text(t) if t.is_empty()))
             }),
-            // Types sema refuses as exports still produce a valid placeholder shape.
+            // unsupported export types still get a valid placeholder
             (Type::Struct("player".into()), |k| matches!(k, HirExprKind::Int(0))),
             (Type::Error, |k| matches!(k, HirExprKind::Int(0))),
         ];
@@ -1415,7 +1416,6 @@ mod extra_tests {
         }
     }
 
-    // ---- binary and unary operators ----
 
     #[test]
     fn every_binary_operator_lowers_to_its_own_hir_operator() {
@@ -1477,7 +1477,7 @@ make n equal to 1 is at most 2
 
     #[test]
     fn boolean_operators_keep_precedence_and_short_circuit_nodes_distinct() {
-        // or binds looser than and, and not binds tighter than and.
+        // precedence: or < and < not
         let p = lower_src(
             "make a equal to true or false and true\n\
              make b equal to true and false or true\n\
@@ -1510,7 +1510,7 @@ make n equal to 1 is at most 2
         }
         assert!(matches!(r.kind, HirExprKind::Bool(false)));
 
-        // `not (true and false)` is a Unary over the grouped And, not a Bool.
+        // group applies before not
         match &binding(&p, "d").kind {
             HirExprKind::Unary { op: UnOp::Not, inner } => {
                 let (inner_op, _, _) = binary_of(inner);
@@ -1573,7 +1573,6 @@ make n equal to 1 is at most 2
         assert_eq!(binding(&p, "b").ty, Type::Boolean);
     }
 
-    // ---- check that / comparisons ----
 
     #[test]
     fn check_that_extracts_every_comparison_operator() {
@@ -1643,7 +1642,6 @@ make n equal to 1 is at most 2
         }
     }
 
-    // ---- bindings, mutation targets, control flow ----
 
     #[test]
     fn bindings_keep_mutability_and_types_and_erase_annotations() {
@@ -1946,7 +1944,6 @@ make n equal to 1 is at most 2
             other => panic!("{other:?}"),
         }
         let stmts = mains(&p);
-        // First Main of the script is the if-it-fails attempt.
         let attempted: Vec<&HirStmt> = stmts
             .iter()
             .copied()
@@ -2067,7 +2064,6 @@ make n equal to 1 is at most 2
         }
     }
 
-    // ---- patterns, options, collections ----
 
     #[test]
     fn match_lowers_every_pattern_form_and_literal_kind() {
@@ -2115,7 +2111,6 @@ make n equal to 1 is at most 2
              \x20       say \"no\"\n",
         );
         let stmts = mains(&p);
-        // First match: kind patterns.
         match &stmts[1].kind {
             HirStmtKind::Match { scrutinee, arms, otherwise } => {
                 assert!(matches!(scrutinee.kind, HirExprKind::Local(ref n) if n == "s"));
@@ -2142,7 +2137,6 @@ make n equal to 1 is at most 2
             }
             other => panic!("{other:?}"),
         }
-        // Literal patterns of each type, one match per scrutinee type.
         match &stmts[2].kind {
             HirStmtKind::Match { arms, otherwise, .. } => {
                 assert!(otherwise.is_some());
@@ -2169,7 +2163,6 @@ make n equal to 1 is at most 2
             }
             other => panic!("{other:?}"),
         }
-        // Option match.
         match &stmts[7].kind {
             HirStmtKind::Match { arms, .. } => {
                 assert!(matches!(&arms[0].0, HirPattern::Literal { value: HirPatternLiteral::Nothing, .. }));
@@ -2182,7 +2175,6 @@ make n equal to 1 is at most 2
             }
             other => panic!("{other:?}"),
         }
-        // Pair pattern.
         if let HirStmtKind::Match { arms, otherwise, .. } = &stmts[8].kind {
             match &arms[0].0 {
                 HirPattern::Pair { first, second, .. } => {
@@ -2300,7 +2292,6 @@ make n equal to 1 is at most 2
         );
     }
 
-    // ---- declarations ----
 
     #[test]
     fn structures_and_kinds_carry_fields_and_variants_in_order() {
@@ -2350,7 +2341,6 @@ make n equal to 1 is at most 2
         assert_eq!(kind.variants[2].1[1].0, "height");
         assert_eq!(kind.variants[2].1[1].1, Type::Number);
 
-        // Construction preserves source field order and lowers to StructLit.
         match &binding(&p, "pt").kind {
             HirExprKind::StructLit { name, fields } => {
                 assert_eq!(name, "point");
@@ -2394,7 +2384,6 @@ make n equal to 1 is at most 2
              make twice equal to a function taking n\n\
              \x20   gives back n times 2\n",
         );
-        // Inline lambda is the trailing call argument.
         let (callee, args) = call_of(binding(&p, "ys"));
         assert_eq!(callee, "map");
         assert_eq!(args.len(), 2);
@@ -2411,7 +2400,6 @@ make n equal to 1 is at most 2
             }
             other => panic!("{other:?}"),
         }
-        // where desugars to an inline lambda over `it`.
         let (callee, args) = call_of(binding(&p, "zs"));
         assert_eq!(callee, "keep");
         match &args[1].kind {
@@ -2424,7 +2412,6 @@ make n equal to 1 is at most 2
             }
             other => panic!("{other:?}"),
         }
-        // Block lambda keeps its statements and computed return type.
         match &binding(&p, "twice").kind {
             HirExprKind::Lambda { params, ret, body_stmts, body, .. } => {
                 assert_eq!(params.len(), 1);
@@ -2498,8 +2485,6 @@ make n equal to 1 is at most 2
         assert_eq!(construction.params[1].0, "start");
         assert_eq!(construction.params[1].1, Type::Number);
 
-        // `a new counter with start 5` becomes a call to the construction clause:
-        // the synthesized object receiver first, then the constructor's arguments.
         match &binding(&p, "c").kind {
             HirExprKind::Call { callee, args, .. } => {
                 assert_eq!(callee, "construction counter");
@@ -2518,14 +2503,12 @@ make n equal to 1 is at most 2
         }
         assert_eq!(binding(&p, "c").ty, Type::Struct("counter".into()));
 
-        // Method call carries the receiver as the first argument.
         let stmts = mains(&p);
         let (callee, args) = call_of(effect_expr(&stmts[1]));
         assert_eq!(callee, "method counter bump");
         assert_eq!(args.len(), 1);
         assert!(matches!(&args[0].kind, HirExprKind::Local(n) if n == "c"));
 
-        // Flowing field read becomes a Field node.
         let (callee, args) = call_of(effect_expr(&stmts[2]));
         assert_eq!(callee, "say");
         match &args[0].kind {
@@ -2682,7 +2665,6 @@ make n equal to 1 is at most 2
              \n\
              say limit\n",
         );
-        // Order: placeholder Main bind, then the Comptime item, then the script statement.
         let placeholder = match &p.items[0] {
             HirItem::Main(s) => s,
             other => panic!("expected placeholder Main first, got {other:?}"),
@@ -2711,7 +2693,6 @@ make n equal to 1 is at most 2
             }
             other => panic!("expected Comptime item, got {other:?}"),
         }
-        // The runtime reads the placeholder through an ordinary script statement.
         assert!(matches!(p.items[2], HirItem::Main(_)));
         let (callee, args) = call_of(effect_expr(&mains(&p)[1]));
         assert_eq!(callee, "say");
@@ -2766,7 +2747,6 @@ make n equal to 1 is at most 2
         }
     }
 
-    // ---- tasks, channels, regions ----
 
     #[test]
     fn tasks_and_channels_lower_to_dedicated_nodes() {
@@ -2856,7 +2836,7 @@ make n equal to 1 is at most 2
             other => panic!("{other:?}"),
         }
         match &stmts[1].kind {
-            HirStmtKind::Within { body } => {
+            HirStmtKind::Within { body, .. } => {
                 assert_eq!(body.len(), 1);
                 assert!(matches!(body[0].kind, HirStmtKind::Bind { .. }));
             }
