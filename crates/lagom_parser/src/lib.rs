@@ -1,17 +1,12 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The Lagom parser (M0 subset).
-//!
-//! Spec anchor: 00 §7.15 (normative grammar), docs/13 §1–2 (M0 extract).
-//!
-//! Recursive descent over the lexer's item stream, with block structure from Indent/Dedent.
-//! Error recovery: on a statement-level error the parser skips to the next Newline (region commits, 21.1) so one bad line does not hide the errors in the rest of the program.
-//! There is no backtracking: the one documented backtrack point (the `takes` filler-`of`, R-14 of doc 11) needs none at M0 because the type grammar cannot fail after its head word.
+//! The Lagom parser: recursive descent over the lexer's items.
+//! Spec: 00 §7.15, docs/13 §1-2. Errors skip to the next line; no backtracking.
 
 use lagom_ast as ast;
 use lagom_ast::{
-    Arg, AttemptTail, BinOp, Block, CLibraryDecl, CallExpr, ClassDecl, ComptimeDecl, Expr, FieldDecl,
+    Arg, AtomicOrdering, AttemptTail, BinOp, Block, CLibraryDecl, CallExpr, ClassDecl, ComptimeDecl, Expr, FieldDecl,
     ForeignFunction, FunctionDecl, InterfaceDecl, InterpPart, KindDecl, LambdaBody, Name, Param,
     ParamMode, Pattern, PatternLiteral, Prep, Program, Repeat, Stmt, StructureDecl, Target, TestDecl,
     TryBinding, TypeExpr, UseDecl, VariantDecl,
@@ -19,11 +14,9 @@ use lagom_ast::{
 use lagom_diagnostics::{Diagnostic, Span};
 use lagom_lexer::{lex, Item, Kw, Tok};
 
-/// The AST's top-level item type.
-/// The lexer's `Item` (token-level) shadows it in this module, so the AST type is used through this alias.
+/// Alias because the lexer's `Item` shadows the AST type here.
 type AstItem = ast::Item;
 
-/// Parse a source file into a [`Program`] plus any diagnostics.
 pub fn parse(src: &str) -> (Program, Vec<Diagnostic>) {
     let lexed = lex(src);
     let mut p = Parser {
@@ -39,28 +32,26 @@ pub fn parse(src: &str) -> (Program, Vec<Diagnostic>) {
 }
 
 struct Parser<'src> {
-    /// The original source, for slicing exact text into teaching diagnostics.
     src: &'src str,
     items: Vec<(Item, Span)>,
-    /// Returned by `peek` at one-past-the-end (defensive Eof).
+    /// Returned by `peek` past the last item.
     sentinel: (Item, Span),
     pos: usize,
     errors: Vec<Diagnostic>,
-    /// Set while a layout block's closing Dedent is being consumed (block lambdas: 11.1).
-    /// A `gives back` body statement eats its own trailing newline, so after the Dedent there is no Newline left for the enclosing statement's `end_of_line`; it may legitimately end at the Dedent.
+    /// True while a block's closing Dedent is consumed; `end_of_line` accepts it (11.1).
     closing_dedent: bool,
 }
 
-/// Sentinel for error recovery: parse functions return `Err(())` after pushing a diagnostic; statement-level callers then skip to the next Newline.
+/// `Err(())` after a diagnostic; statement-level callers skip to the next line.
 type PResult<T> = Result<T, ()>;
 
 impl<'src> Parser<'src> {
-    // Item stream helpers
+    // item stream helpers
 
     fn peek(&self) -> (&Item, Span) {
         match self.items.get(self.pos) {
             Some((item, span)) => (item, *span),
-            // Defensive: bump() keeps pos <= len, so this is only the position after the final Eof; treat it as Eof via the stored sentinel.
+            // past the end: use the sentinel
             None => (&self.sentinel.0, self.sentinel.1),
         }
     }
@@ -72,7 +63,6 @@ impl<'src> Parser<'src> {
         }
     }
 
-    /// The item `n` positions ahead of the cursor (0 = the current item).
     fn peek_at(&self, n: usize) -> (&Item, Span) {
         match self.items.get(self.pos + n) {
             Some((item, span)) => (item, *span),
@@ -150,7 +140,6 @@ impl<'src> Parser<'src> {
         matches!(self.peek().0, Item::Tok(Tok::Dedent))
     }
 
-    /// Skip past the current logical line (error recovery, 21.1).
     fn skip_to_line_end(&mut self) {
         loop {
             match self.peek().0 {
@@ -166,8 +155,7 @@ impl<'src> Parser<'src> {
         }
     }
 
-    // Program & top level (docs/13 §1: toplevel = use | function | structure
-    // | test | doccomment statement)
+    // program and top level
 
     fn program(&mut self) -> Program {
         let mut items = Vec::new();
@@ -181,13 +169,16 @@ impl<'src> Parser<'src> {
                     Ok(f) => items.push(AstItem::Function(f)),
                     Err(()) => self.skip_decl(),
                 },
-                // 17.3: `export function …`, the C-ABI entry point.
                 Item::Kw(Kw::Export) => {
                     if let Some(item) = self.export_decl() {
                         items.push(item);
                     }
                 }
-                Item::Kw(Kw::Structure) => match self.structure_decl() {
+                Item::Kw(Kw::Structure) => match self.structure_decl(false, false) {
+                    Ok(s) => items.push(AstItem::Structure(s)),
+                    Err(()) => self.skip_decl(),
+                },
+                Item::Kw(Kw::CStructure) => match self.structure_decl(true, false) {
                     Ok(s) => items.push(AstItem::Structure(s)),
                     Err(()) => self.skip_decl(),
                 },
@@ -203,7 +194,6 @@ impl<'src> Parser<'src> {
                     Ok(k) => items.push(AstItem::Kind(k)),
                     Err(()) => self.skip_decl(),
                 },
-                // `a type called score is a number` (8.4): the alias statement.
                 Item::Kw(Kw::A)
                     if matches!(self.items.get(self.pos + 1), Some((Item::Tok(Tok::WordRun(w)), _)) if w == &["type"]) =>
                 {
@@ -220,12 +210,10 @@ impl<'src> Parser<'src> {
                     Ok(u) => items.push(AstItem::Use(u)),
                     Err(()) => self.skip_to_line_end(),
                 },
-                // 17.2: `from the C library "name"`, the FFI block.
                 Item::Kw(Kw::From) => match self.c_library_decl() {
                     Ok(c) => items.push(AstItem::CLibrary(c)),
                     Err(()) => self.skip_decl(),
                 },
-                // 16.2: `at compile time`, a value-level comptime region.
                 Item::Kw(Kw::AtCompileTime) => match self.comptime_decl() {
                     Ok(c) => items.push(AstItem::Comptime(c)),
                     Err(()) => self.skip_decl(),
@@ -240,7 +228,6 @@ impl<'src> Parser<'src> {
         Program { items }
     }
 
-    /// Recovery for a failed declaration: skip balanced lines/blocks until the dedent back to top level (declarations own an indented block).
     fn skip_decl(&mut self) {
         let mut depth = 0usize;
         loop {
@@ -264,12 +251,9 @@ impl<'src> Parser<'src> {
         }
     }
 
-    // Types (7.10, M0 subset; docs/13 §2 `type`)
+    // types
 
-    /// `type = ["a"|"an"] ( "number" | "decimal" | "text" | "boolean" | "a list of" type
-    ///      | "a map from" type "to" type | "a pair of" type "and" type | usertype )`
     fn parse_type(&mut self, expecting: &str) -> PResult<TypeExpr> {
-        // optional article (`takes a list of numbers called scores`, `returns a number`, but `takes number called x` too)
         self.eat_kw(Kw::A);
         self.eat_kw(Kw::An);
         match self.peek_kw() {
@@ -313,7 +297,6 @@ impl<'src> Parser<'src> {
                 let v = self.parse_type("After `to`, write the value type.")?;
                 Ok(TypeExpr::Map(Box::new(k), Box::new(v)))
             }
-            // 14.3: `a channel of T`, the typed FIFO channel.
             Some(Kw::AChannelOf) => {
                 self.bump();
                 let elem = self.parse_type("After `a channel of`, write the message type.")?;
@@ -327,8 +310,44 @@ impl<'src> Parser<'src> {
                 Ok(TypeExpr::Pair(Box::new(a), Box::new(b)))
             }
             _ => {
-                // The type parameter (12.1/12.2): `takes anything called x` and `takes some type called x` are the frozen word spellings of one concept.
-                // Both arrive as WordRuns (no reserved Kw), so recognize them before the User-name fallback; otherwise `some type called items` is eaten as a two-word name.
+                // fixed-size C types: `signed 32 bit number`, `a 32 bit decimal`
+                if let (Item::Tok(Tok::WordRun(w)), _) = self.peek() {
+                    if w.as_slice() == ["unsigned"].as_slice() || w.as_slice() == ["signed"].as_slice() {
+                        if let (Item::Tok(Tok::Int(bits)), _) = self.peek_at(1) {
+                            let bits_word = matches!(self.peek_at(2).0, Item::Tok(Tok::WordRun(bw)) if bw.as_slice() == ["bit"].as_slice() || bw.as_slice() == ["bits"].as_slice());
+                            if bits_word && matches!(self.peek_at(3).0, Item::Kw(Kw::Number)) {
+                                let signed = w[0] == "signed";
+                                let bits = *bits;
+                                for _ in 0..4 {
+                                    self.bump();
+                                }
+                                return self.parse_option_suffix(TypeExpr::FixedNumber { signed, bits });
+                            }
+                        }
+                    }
+                }
+                if let (Item::Tok(Tok::Int(bits)), _) = self.peek() {
+                    let bits_word = matches!(self.peek_at(1).0, Item::Tok(Tok::WordRun(bw)) if bw.as_slice() == ["bit"].as_slice() || bw.as_slice() == ["bits"].as_slice());
+                    if bits_word && matches!(self.peek_at(2).0, Item::Kw(Kw::Decimal)) {
+                        let bits = *bits;
+                        for _ in 0..3 {
+                            self.bump();
+                        }
+                        return self.parse_option_suffix(TypeExpr::FixedDecimal { bits });
+                    }
+                }
+                // 18.3: `byte` and `a raw pointer to T` (both arrive as WordRuns)
+                if matches!(self.peek(), (Item::Tok(Tok::WordRun(w)), _) if w.as_slice() == ["byte"].as_slice()) {
+                    self.bump();
+                    return self.parse_option_suffix(TypeExpr::Byte);
+                }
+                if matches!(self.peek(), (Item::Tok(Tok::WordRun(w)), _) if w.as_slice() == ["raw", "pointer"].as_slice()) {
+                    self.bump();
+                    self.expect_kw(Kw::To, "the word `to` (a raw pointer names its element type)")?;
+                    let elem = self.parse_type("After `a raw pointer to`, write the element type.")?;
+                    return self.parse_option_suffix(TypeExpr::RawPointer(Box::new(elem)));
+                }
+                // 12.1/12.2: `anything` and `some type` must match before user names
                 let is_type_param = matches!(self.peek(), (Item::Tok(Tok::WordRun(w)), _)
                     if w == ["anything"].as_slice()
                         || w == ["some", "type"].as_slice()
@@ -339,9 +358,7 @@ impl<'src> Parser<'src> {
                                 _ => false,
                             }));
                 if is_type_param {
-                    // One bump: the WordRun already carries both words of `some type` (word runs break only at keywords).
-                    // 12.3's constraint suffix: `that does <interface>`.
-                    // `that` is no keyword either, so it rides the same run (`anything that does …`); split it back out first so the suffix parser sees a clean `that` run.
+                    // `that` rides the same run; split it back out for the constraint suffix
                     let trailing_that = matches!(&self.peek().0,
                         Item::Tok(Tok::WordRun(w)) if w.last().map(|s| s.as_str()) == Some("that"));
                     let run_span = self.peek().1;
@@ -351,10 +368,8 @@ impl<'src> Parser<'src> {
                             .insert(self.pos, (Item::Tok(Tok::WordRun(vec!["that".to_string()])), run_span));
                     }
                     let iface = self.parse_constraint_suffix()?;
-                    // The option tail composes with type parameters too (`returns some type?`: the option of whatever the call site's element type is).
                     return self.parse_option_suffix(TypeExpr::TypeParam { iface });
                 }
-                // usertype: any name word run
                 match self.peek_tok() {
                     Some(Tok::WordRun(_)) => {
                         let name = self.parse_name(expecting)?;
@@ -374,8 +389,7 @@ impl<'src> Parser<'src> {
         }
     }
 
-    /// 12.3's constraint suffix on a type parameter: `that does <interface>` (optional).
-    /// `that` and `does` arrive as WordRuns (`does` is a keyword only inside class headers' `does` lists; here it follows a plain word), so the suffix is matched by word shape: run "that", keyword `does`, then the interface's name run.
+    /// Optional `that does <interface>` suffix (12.3); `that` arrives as a word run.
     fn parse_constraint_suffix(&mut self) -> PResult<Option<(String, Span)>> {
         let at = self.peek().1;
         let is_that = matches!(self.peek(), (Item::Tok(Tok::WordRun(w)), _)
@@ -399,8 +413,7 @@ impl<'src> Parser<'src> {
         Ok(Some((name.display(), at.to(name.span))))
     }
 
-    /// The option-type suffixes (8.5, R-18): after a type, `?` or the word form `or nothing` spells the same optional type.
-    /// Applied to atomic heads (number?, text?) and user types (shape? / a shape or nothing); the compound heads (`a list of …`) carry their own option tail inside their element type.
+    /// Consume a trailing `?` or `or nothing` (8.5).
     fn parse_option_suffix(&mut self, ty: TypeExpr) -> PResult<TypeExpr> {
         if self.eat_tok(&Tok::QuestionMark).is_some() {
             return Ok(TypeExpr::OptionT(Box::new(ty)));
@@ -412,13 +425,11 @@ impl<'src> Parser<'src> {
         Ok(ty)
     }
 
-    // Declarations (7.8 clauses, 7.11 structures, 5.1 tests, 7.13 use)
+    // declarations
 
-    /// `a type called <name> is a <type>` (8.4, M1–M2): one line, no block.
-    /// The name is an ordinary name (multi-word allowed, like any name); the type is the full type grammar (aliases of aliases compose).
     fn type_alias_decl(&mut self) -> PResult<ast::TypeAliasDecl> {
         let start = self.expect_kw(Kw::A, "the word `a` (as in `a type called score is a number`)")?;
-        // The `type` head word: not a keyword, so it arrived as a one-word name-run, so take it directly.
+        // `type` is not a keyword, so it is a one-word run
         match self.peek() {
             (Item::Tok(Tok::WordRun(w)), span) if w == &["type"] => {
                 self.bump();
@@ -447,9 +458,7 @@ impl<'src> Parser<'src> {
         Ok(ast::TypeAliasDecl { name, ty, span })
     }
 
-    /// The `is a` phrase absorbs the article of a compound type head: `is a list of number` lexes as IsA, `"list"`, `of` (likewise map/pair).
-    /// Splice the two tokens back into the single `a list of` phrase token so `parse_type` sees the ordinary grammar.
-    /// This is parser-local: the frozen phrase set is untouched (docs/13 §2).
+    /// Rejoin `is a` with a compound type head (`list of`, `map from`, `pair of`).
     fn splice_absorbed_type_article(&mut self) {
         let merged = match self.items.get(self.pos) {
             Some((Item::Tok(Tok::WordRun(w)), _)) if w == &["list"] => Some(Kw::AListOf),
@@ -458,8 +467,6 @@ impl<'src> Parser<'src> {
             _ => None,
         };
         let Some(kw) = merged else { return };
-        // The head's companion preposition must follow (`list of`, `map from`, `pair of`).
-        // Anything else is not a type head.
         let companion = matches!(self.items.get(self.pos + 1).map(|(i, _)| i), Some(Item::Kw(Kw::Of | Kw::From)));
         let correct = match kw {
             Kw::AMapFrom => matches!(self.items.get(self.pos + 1).map(|(i, _)| i), Some(Item::Kw(Kw::From))),
@@ -473,12 +480,10 @@ impl<'src> Parser<'src> {
         self.items.splice(self.pos..self.pos + 2, [(Item::Kw(kw), start.to(end))]);
     }
 
-    /// `function name {clause} block` (7.8, M0 clauses: takes/returns/can fail).
-    /// Clause order is fixed (7.8: trivially parseable, which is the point).
     fn function_decl(&mut self) -> PResult<FunctionDecl> {
         let start = self.expect_kw(Kw::Function, "the word `function`")?;
         let name = self.parse_name("`function` must be followed by a name")?;
-        // 10.3: the receiver word is the construction's first parameter, so a user function may not collide with the mangled construction name.
+        // `construction` is reserved for class constructors (10.3)
         if name.words.len() == 2 && name.words[0] == "construction" {
             self.errors.push(Diagnostic::error(
                 "E0201",
@@ -487,8 +492,6 @@ impl<'src> Parser<'src> {
             ));
             return Err(());
         }
-        // 7.8 layout: the header line ends, then the body block opens.
-        // The `takes`/`returns`/`can fail` clauses live at the top of that same block, at body indent (7.8's example: clauses and statements share it).
         self.eat_newline_before_indent();
         let block_open = self.eat_tok(&Tok::Indent);
         if block_open.is_none() {
@@ -528,8 +531,7 @@ impl<'src> Parser<'src> {
         Ok(FunctionDecl { name, params, returns, can_fail, exported: false, body, span })
     }
 
-    /// 17.3: `export function <name> …`: a function emitted with C ABI and a public C symbol (its words joined by underscores).
-    /// Structures are not exported yet: their C layout needs the M4 alignment/packing rules (18.3), and emitting a guessed layout would be worse than refusing.
+    /// `export function` (17.3); structures wait for the M4 layout rules.
     fn export_decl(&mut self) -> Option<AstItem> {
         let start = self.expect_kw(Kw::Export, "the word `export`").ok()?;
         match self.peek_kw() {
@@ -544,22 +546,20 @@ impl<'src> Parser<'src> {
                     None
                 }
             },
-            Some(Kw::Structure) => {
-                // Leave the structure for the normal item parser; one clear diagnostic is better than cascading errors.
-                let (_, span) = self.peek();
-                self.errors.push(
-                    Diagnostic::error(
-                        "E0201",
-                        "`export` marks a function in this build; exporting a structure needs the layout rules that arrive at M4.",
-                        span,
-                    )
-                    .with_explanation(
-                        "A C caller must agree with the structure's exact field offsets and alignment. Lagom's `is packed to`/`is aligned to` layout controls are M4 (18.3), so the compiler will not guess a C layout before then.",
-                    )
-                    .with_fix("export functions that take C number, C decimal, or C string values"),
-                );
-                None
-            }
+            Some(Kw::Structure) => match self.structure_decl(false, true) {
+                Ok(s) => Some(AstItem::Structure(s)),
+                Err(()) => {
+                    self.skip_decl();
+                    None
+                }
+            },
+            Some(Kw::CStructure) => match self.structure_decl(true, true) {
+                Ok(s) => Some(AstItem::Structure(s)),
+                Err(()) => {
+                    self.skip_decl();
+                    None
+                }
+            },
             _ => {
                 let (item, span) = self.peek();
                 self.errors.push(
@@ -580,8 +580,7 @@ impl<'src> Parser<'src> {
         }
     }
 
-    /// The statements of an already-opened block (function bodies: clauses have been consumed at the top of the block).
-    /// Consumes the closing Dedent.
+    /// Parse statements until Dedent, which it consumes.
     fn block_after_open(&mut self, is: Span) -> PResult<Block> {
         let mut stmts = Vec::new();
         loop {
@@ -603,11 +602,9 @@ impl<'src> Parser<'src> {
         Ok(Block { stmts, span })
     }
 
-    /// One `takes` clause (7.8): `takes number called x`, `takes a list of numbers called scores`, `takes number of correct answers` (filler `of`, name `correct answers`).
     fn takes_clause(&mut self) -> PResult<Param> {
         let start = self.peek().1;
-        // 9.6: the mode word sits between the article and the type: `takes an owned buffer called input`, `takes a borrowed text …`.
-        // The article is lookahead only; a plain `takes a number` still hands its article to the type parser.
+        // 9.6: the mode word sits between the article and the type
         let mode = match (self.peek_kw(), self.peek_at(1).0) {
             (Some(Kw::A) | Some(Kw::An), Item::Kw(Kw::Owned)) => {
                 self.bump();
@@ -622,8 +619,7 @@ impl<'src> Parser<'src> {
             _ => ParamMode::None,
         };
         let ty = self.parse_type("After `takes`, write a type (like `a number`).")?;
-        // filler `of` (7.8): only after a complete atomic type.
-        // That is exactly the bounded backtrack point of R-14, and at M0 it needs no backtrack: every compound type here consumes its own `of`/`to`/`and` first.
+        // filler `of` (7.8): only after an atomic type, so no backtracking is needed
         self.eat_kw(Kw::Of);
         self.eat_kw(Kw::Called);
         let name = self.parse_name("`takes` needs a name for this parameter")?;
@@ -632,7 +628,6 @@ impl<'src> Parser<'src> {
         Ok(Param { name, ty, mode, span })
     }
 
-    /// `at compile time` (16.2): an indented block of statements and function declarations the compiler evaluates before the program exists.
     fn comptime_decl(&mut self) -> PResult<ComptimeDecl> {
         let start = self.expect_kw(Kw::AtCompileTime, "`at compile time`")?;
         self.end_of_line("the `at compile time` header")?;
@@ -684,8 +679,6 @@ impl<'src> Parser<'src> {
         })
     }
 
-    /// `from the C library "name"` (17.2): an indented block of foreign function declarations.
-    /// The header is fixed English; only the library name is a value.
     fn c_library_decl(&mut self) -> PResult<CLibraryDecl> {
         let start = self.expect_kw(Kw::From, "the word `from`")?;
         let the = self.parse_name("`from` must be followed by `the C library`")?;
@@ -773,11 +766,9 @@ impl<'src> Parser<'src> {
         })
     }
 
-    /// One foreign function: `function sqlite3 libversion` + indented `takes`/`returns` clauses.
-    /// No body: the symbol is C's (17.2).
     fn foreign_function(&mut self) -> PResult<ForeignFunction> {
         let start = self.expect_kw(Kw::Function, "the word `function`")?;
-        // The C symbol is written as words and joined with underscores; C names may contain words that are Lagom keywords (`sqlite3 libversion number`), so read the rest of the line as words rather than through the ordinary name production.
+        // C names may contain Lagom keywords (`sqlite3 libversion number`), so collect words directly
         let name_span = self.peek().1;
         let mut words: Vec<String> = Vec::new();
         while !self.at_newline() && !self.at_eof() {
@@ -839,7 +830,6 @@ impl<'src> Parser<'src> {
                     self.bump();
                     params.push(self.takes_clause()?);
                 }
-                // `is called "sqlite3_libversion_number"`: the C symbol when the Lagom name differs from the C name.
                 Some(Kw::Is) => {
                     self.bump();
                     self.expect_kw(Kw::Called, "the word `called`")?;
@@ -906,21 +896,23 @@ impl<'src> Parser<'src> {
         })
     }
 
-    /// `structure name ⏎ INDENT { has <name> of type <type> ⏎ } DEDENT` (7.11).
-    fn structure_decl(&mut self) -> PResult<StructureDecl> {
-        let start = self.expect_kw(Kw::Structure, "the word `structure`")?;
+    fn structure_decl(&mut self, is_c: bool, exported: bool) -> PResult<StructureDecl> {
+        let start = if is_c {
+            self.expect_kw(Kw::CStructure, "the words `C structure`")?
+        } else {
+            self.expect_kw(Kw::Structure, "the word `structure`")?
+        };
         let name = self.parse_name("`structure` must be followed by a name")?;
         self.end_of_line("the structure header")?;
-        let fields = self.fields_block()?;
+        let (fields, packed, align) = self.fields_block(is_c || exported)?;
         let end = fields
             .last()
             .map(|f: &FieldDecl| f.span)
             .unwrap_or(start);
-        Ok(StructureDecl { name, fields, span: start.to(end) })
+        Ok(StructureDecl { name, fields, is_c, exported, packed, align, span: start.to(end) })
     }
 
-    /// `interface name ⏎ INDENT { can <name> [body] } DEDENT` (10.6).
-    /// A `can` line without a body is a requirement; with a body it is a default implementation (10.6: "default methods included via `can` bodies"), synthesized as a receiver-first function of the interface's own name; sema re-targets copies to the conforming class.
+    /// A `can` line with a body is a default implementation (10.6).
     fn interface_decl(&mut self) -> PResult<InterfaceDecl> {
         let start = self.expect_kw(Kw::Interface, "the word `interface`")?;
         let name = self.parse_name("`interface` must be followed by the interface's name")?;
@@ -948,22 +940,18 @@ impl<'src> Parser<'src> {
                     let mstart = self.peek().1;
                     self.bump();
                     let mut mname = self.parse_name("`can` must be followed by the method's name")?;
-                    // Same `to`-tail rule as class methods (§70's `can compare to`).
                     if self.peek_kw() == Some(Kw::To) {
                         let to_span = self.bump().1;
                         mname.words.push("to".to_string());
                         mname.span = mname.span.to(to_span);
                     }
-                    // 11.3's frozen method name `give next`: `next` is also the `next round` keyword, so a bare header would end the name at `give`.
-                    // Like the `to` case, a trailing `next` on the header line cannot open any clause, so it joins the name.
-                    // The call-site path has matched since the protocol landed.
+                    // 11.3: `give next` keeps a trailing `next` on the header
                     if self.peek_kw() == Some(Kw::Next) {
                         let next_span = self.bump().1;
                         mname.words.push("next".to_string());
                         mname.span = mname.span.to(next_span);
                     }
                     self.end_of_line("the method header")?;
-                    // The body is optional: absent = requirement, present = default (same block layout as a class method's).
                     self.eat_newline_before_indent();
                     let Some(block_open) = self.eat_tok(&Tok::Indent) else {
                         methods.push((mname, None));
@@ -1032,12 +1020,10 @@ impl<'src> Parser<'src> {
         Ok(InterfaceDecl { name, methods, span: start.to(end) })
     }
 
-    /// `class name ⏎ INDENT { has … | can <name> … block } DEDENT` (10.2).
-    /// Methods are parsed straight into receiver-first functions (R-2: "methods are functions that take the object first"): the receiver param is named `myself` (10.2's reserved receiver word) and typed by the class's own name, so field reads on `myself` type-check like any struct's.
+    /// `class` block; methods become receiver-first functions with `myself` first (R-2).
     fn class_decl(&mut self) -> PResult<ClassDecl> {
         let start = self.expect_kw(Kw::Class, "the word `class`")?;
         let name = self.parse_name("`class` must be followed by the class's name")?;
-        // Header suffixes (10.5/10.6): `extends <class>` and `does <interface>, <interface>`, comma or `and` separated.
         let mut extends = None;
         let mut does = Vec::new();
         loop {
@@ -1087,9 +1073,7 @@ impl<'src> Parser<'src> {
                 Some(Kw::Has) => {
                     let fstart = self.peek().1;
                     self.bump();
-                    // 14.4: `has [shared] <name> of type <T> [guarded by a lock]`.
-                    // The two halves are a pair: a shared field without its guard has no protection to promise, and a guard with no shared field protects nothing.
-                    // Both are refused here, where the reader can point at the field line.
+                    // 14.4: `shared` and `guarded by a lock` must appear together
                     let shared = self.eat_kw(Kw::Shared).is_some();
                     let fname = self.parse_name("`has` must be followed by the field's name")?;
                     self.expect_kw(Kw::OfType, "the words `of type`")?;
@@ -1157,9 +1141,7 @@ impl<'src> Parser<'src> {
                     fields.push(FieldDecl { name: fname, ty, span: fstart.to(tspan), shared });
                 }
                 Some(Kw::Construction) => {
-                    // 10.3: `construction`, a named constructor.
-                    // The clause body parses exactly like a function's (takes-clauses, then the indented block); the parser synthesizes a receiver-first function (R-2) named `construction <class>` whose implicit tail is `gives back myself` (10.3: the construction hands back the new object).
-                    // Sema enforces the Swift rule on the body and dispatches the call by argument names (D-14).
+                    // 10.3: synthesize `construction <class>` ending in `gives back myself`
                     let cstart = self.peek().1;
                     self.bump();
                     self.end_of_line("the `construction` header")?;
@@ -1195,8 +1177,6 @@ impl<'src> Parser<'src> {
                         }
                     }
                     let body = self.block_after_open(block_open)?;
-                    // Implicit tail: the construction hands back the new object (10.3).
-                    // The span is the body's so it lowers with the body.
                     let body_stmts = body.stmts.clone();
                     constructions.push(FunctionDecl {
                         name: Name {
@@ -1228,9 +1208,7 @@ impl<'src> Parser<'src> {
                     });
                 }
                 Some(Kw::BeforeLastReferenceDisappears) => {
-                    // 10.4: the finalizer clause.
-                    // The parser synthesizes a receiver-first function (R-2) named `deinit <class>`; sema enforces R-20.3 (finalizers cannot fail) and the backends hook it to the last-reference drop.
-                    // There is no `takes`/`returns`/`can fail` grammar on a finalizer here: cleanup takes nothing, returns nothing, cannot fail.
+                    // 10.4: synthesize `deinit <class>`; no clauses, cannot fail
                     let dstart = self.peek().1;
                     self.bump();
                     self.end_of_line("the `before last reference disappears` header")?;
@@ -1276,26 +1254,19 @@ impl<'src> Parser<'src> {
                     let mstart = self.peek().1;
                     self.bump();
                     let mut mname = self.parse_name("`can` must be followed by the method's name")?;
-                    // §70's frozen form `can compare to`: the method name may end in the reserved word `to`.
-                    // When the header line ends right after a dangling `to`, the word cannot open any clause, so it joins the name (mirrors the call-site rule in `finish_call`).
-                    // §70's frozen form `can compare to`: the method name may end in the reserved word `to`.
-                    // The lexer's join rule (`joins_previous`) leaves such a header un-joined, so the dangling `to` sits at end-of-line; it cannot open any clause, so it joins the name.
+                    // `can compare to`: a dangling `to` joins the method name
                     if self.peek_kw() == Some(Kw::To) {
                         let to_span = self.bump().1;
                         mname.words.push("to".to_string());
                         mname.span = mname.span.to(to_span);
                     }
-                    // 11.3's frozen method name `give next`: `next` is also the `next round` keyword, so a bare header would end the name at `give`.
-                    // Like the `to` case, a trailing `next` on the header line cannot open any clause, so it joins the name.
-                    // The call-site path has matched since the protocol landed.
+                    // 11.3: `give next` keeps a trailing `next` on the header
                     if self.peek_kw() == Some(Kw::Next) {
                         let next_span = self.bump().1;
                         mname.words.push("next".to_string());
                         mname.span = mname.span.to(next_span);
                     }
                     self.end_of_line("the method header")?;
-                    // Method body with the function clause system (10.2: `can` methods may declare `can fail`).
-                    // Same layout as 7.8.
                     self.eat_newline_before_indent();
                     let block_open = self.eat_tok(&Tok::Indent);
                     let Some(block_open) = block_open else {
@@ -1308,7 +1279,6 @@ impl<'src> Parser<'src> {
                         return Err(());
                     };
                     let mut params = Vec::new();
-                    // R-2 lowering: the receiver leads the parameter list, so `myself` is in scope in the body exactly like any parameter (10.2's reserved receiver word).
                     params.push(Param {
                         name: Name { words: vec!["myself".to_string()], span: mname.span },
                         ty: TypeExpr::User(name.clone()),
@@ -1339,8 +1309,6 @@ impl<'src> Parser<'src> {
                         }
                     }
                     let body = self.block_after_open(block_open)?;
-                    // R-2 lowering: the receiver leads the parameter list.
-                    // The mangled name is unspellable as a user call head (`method` is reserved once a class exists); sema dispatches method calls on the receiver's type.
                     let full_name = format!("method {} {}", name.display(), mname.display());
                     let fd = FunctionDecl {
                         name: Name { words: vec![full_name], span: mname.span },
@@ -1375,8 +1343,7 @@ impl<'src> Parser<'src> {
         Ok(ClassDecl { name, fields, constructions, methods, extends, does, deinit, span: start.to(end) })
     }
 
-    /// The `has name of type T` field lines under a structure header (7.11).
-    fn fields_block(&mut self) -> PResult<Vec<FieldDecl>> {
+    fn fields_block(&mut self, is_c: bool) -> PResult<(Vec<FieldDecl>, Option<i64>, Option<i64>)> {
         let indent = self.eat_tok(&Tok::Indent);
         let Some(_is) = indent else {
             let (_, span) = self.peek();
@@ -1388,6 +1355,8 @@ impl<'src> Parser<'src> {
             return Err(());
         };
         let mut fields = Vec::new();
+        let mut packed = None;
+        let mut align = None;
         loop {
             if self.at_dedent() || self.at_eof() {
                 break;
@@ -1397,6 +1366,49 @@ impl<'src> Parser<'src> {
                 continue;
             }
             let fstart = self.peek().1;
+            if self.peek_kw() == Some(Kw::Is) && is_c {
+                self.bump();
+                let clause = self.parse_name("After `is`, write `packed` or `aligned`.")?;
+                self.expect_kw(Kw::To, "the word `to` (the layout clause's size)")?;
+                let (n, nspan) = match self.peek() {
+                    (Item::Tok(Tok::Int(n)), span) => {
+                        let n = *n;
+                        self.bump();
+                        (n, span)
+                    }
+                    _ => {
+                        let span = self.peek().1;
+                        self.errors.push(Diagnostic::error(
+                            "E0201",
+                            "After `to`, write a whole number of bytes.",
+                            span,
+                        ));
+                        return Err(());
+                    }
+                };
+                if let (Item::Tok(Tok::WordRun(w)), _) = self.peek() {
+                    if w.as_slice() == ["byte"].as_slice() || w.as_slice() == ["bytes"].as_slice() {
+                        self.bump();
+                    }
+                }
+                self.end_of_line("the layout clause")?;
+                match clause.display().as_str() {
+                    "packed" => packed = Some(n),
+                    "aligned" => align = Some(n),
+                    _ => {
+                        self.errors.push(
+                            Diagnostic::error(
+                                "E0201",
+                                format!("A layout clause reads `is packed to N byte(s)` or `is aligned to N bytes`, not `is {}`.", clause.display()),
+                                clause.span,
+                            )
+                            .with_note(format!("the size must be a whole number; found at column {}", nspan.start)),
+                        );
+                        return Err(());
+                    }
+                }
+                continue;
+            }
             if self.eat_kw(Kw::Has).is_none() {
                 let (item, span) = self.peek();
                 self.errors.push(
@@ -1414,11 +1426,9 @@ impl<'src> Parser<'src> {
             fields.push(FieldDecl { name: fname, ty, span: fstart.to(tspan), shared: false });
         }
         self.expect_tok(Tok::Dedent, "the end of this structure's field list (un-dent)")?;
-        Ok(fields)
+        Ok((fields, packed, align))
     }
 
-    /// `kind name ⏎ INDENT { is a variant [with f of type T …] ⏎ } DEDENT` (7.12): the sum-type declaration.
-    /// One variant per line; field lines mirror `structure`'s `of type` annotations.
     fn kind_decl(&mut self) -> PResult<KindDecl> {
         let start = self.expect_kw(Kw::Kind, "the word `kind`")?;
         let name = self.parse_name("`kind` must be followed by a name")?;
@@ -1445,7 +1455,6 @@ impl<'src> Parser<'src> {
             self.expect_kw(Kw::IsA, "the words `is a` (each kind variant starts with `is a`)")?;
             let vname = self.parse_name("`is a` must be followed by the variant's name")?;
             let mut fields = Vec::new();
-            // `with radius of type number and height of type number`: the same with/and spelling as construction (7.12's own example).
             while self.peek_kw() == Some(Kw::With) || self.peek_kw() == Some(Kw::And) {
                 self.bump();
                 let fname = self.parse_name("the variant field needs a name")?;
@@ -1463,8 +1472,6 @@ impl<'src> Parser<'src> {
         Ok(KindDecl { name, variants, span: start.to(end) })
     }
 
-    /// `test "name" block` (5.1, 26.3).
-    /// `try many random a from 1 to 10, b from 1 to 10` + indented body.
     fn try_many_stmt(&mut self) -> PResult<Stmt> {
         let start = self.expect_kw(Kw::Try, "the word `try`")?;
         let times = if self.eat_kw(Kw::Many).is_some() {
@@ -1542,10 +1549,15 @@ impl<'src> Parser<'src> {
         Ok(TestDecl { name, name_span, body, span })
     }
 
-    /// `use math for square root, floor` / `use drawing` (7.13).
     fn use_decl(&mut self) -> PResult<UseDecl> {
         let start = self.expect_kw(Kw::Use, "the word `use`")?;
-        let module = self.parse_name("`use` must be followed by a module name")?;
+        // `text` is also a stdlib module name
+        let module = if self.peek_kw() == Some(Kw::Text) {
+            let span = self.bump().1;
+            Name { words: vec!["text".to_string()], span }
+        } else {
+            self.parse_name("`use` must be followed by a module name")?
+        };
         let imports = if self.eat_kw(Kw::For).is_some() {
             let mut names = vec![self.parse_name("`use … for` needs at least one name")?];
             while self.eat_tok(&Tok::Comma).is_some() {
@@ -1560,11 +1572,10 @@ impl<'src> Parser<'src> {
         Ok(UseDecl { module, imports, span: start.to(end) })
     }
 
-    // Blocks & statements (docs/13 §1)
+    // blocks and statements
 
     fn block(&mut self, missing_msg: &str) -> PResult<Block> {
-        // The lexer emits Newline at the end of the header line, then the Indent of the body.
-        // Skip the Newline first (7.0.2 layout).
+        // header newline, then Indent (7.0.2)
         self.eat_newline_before_indent();
         let Some(is) = self.eat_tok(&Tok::Indent) else {
             let (_, span) = self.peek();
@@ -1587,22 +1598,19 @@ impl<'src> Parser<'src> {
                 Err(()) => self.skip_to_line_end(),
             }
         }
-        // Layout (7.0.2): a block's last statement eats its own trailing newline, so after the Dedent there may be no Newline left for the enclosing statement's `end_of_line`.
-        // Leave the flag set so that `end_of_line` accepts this position (11.1's block lambda: `make f equal to a function taking n …` followed by more lines).
+        // keep closing_dedent set so `end_of_line` accepts this position (11.1)
         self.closing_dedent = true;
         self.expect_tok(Tok::Dedent, "the end of this block (un-dent)")?;
         let span = is.to(self.peek().1);
         Ok(Block { stmts, span })
     }
 
-    /// Skip one Newline that sits between a header and its body's Indent.
     fn eat_newline_before_indent(&mut self) {
         if self.at_newline() {
             self.bump();
         }
     }
 
-    /// Consume the Newline that ends a logical line (clauses, headers).
     fn end_of_line(&mut self, what: &str) -> PResult<()> {
         if self.at_newline() {
             self.bump();
@@ -1610,13 +1618,9 @@ impl<'src> Parser<'src> {
         } else if self.at_dedent() || self.at_eof() {
             Ok(())
         } else if self.closing_dedent {
-            // Just closed an indented block inside an expression: the newline was the body's last statement's own.
-            // The line ends here.
             self.closing_dedent = false;
             Ok(())
         } else if self.peek_tok() == Some(&Tok::Comma) {
-            // 7.9: a comma is an argument separator inside a call, so a stray one at line end almost always means the head's word-run swallowed the call (`say greet who, "!"` reads as one name run).
-            // Say what happened and how to say it, instead of a bare "end of line" error.
             let (_, span) = self.peek();
             self.errors.push(
                 Diagnostic::error(
@@ -1625,10 +1629,8 @@ impl<'src> Parser<'src> {
                     span,
                 )
                 .with_note("the call's name and its first argument read as one name — the comma arrived too late to split them")
-                // The why: parens close the greedy name-run where the call should end, so the comma separates two arguments again.
                 .with_fix_why("parentheses close the name-run where the call should end — after `say (greet who)` the comma separates two real arguments, instead of arriving after one name that swallowed the first")
                 .with_fix("wrap the call in parentheses: say (greet who), \"!\"")
-                // The why: parens close the greedy name-run where the call should end, so the comma separates two arguments again.
                 .with_fix_why("parentheses close the name-run where the call should end — `say (greet who)`, `\"!\"` is then two arguments the comma can separate, instead of one name that swallowed the first"),
             );
             Err(())
@@ -1646,10 +1648,8 @@ impl<'src> Parser<'src> {
         }
     }
 
-    /// Parse one statement.
-    /// Returns Ok(None) for skipped trivia.
     fn statement(&mut self) -> PResult<Option<Stmt>> {
-        // Scope the just-closed-block flag to one statement: it is consumed by this statement's own `end_of_line`, never leaks to the next.
+        // scope the just-closed-block flag to this statement
         self.closing_dedent = false;
         let (item, span) = self.peek();
         match item {
@@ -1658,7 +1658,6 @@ impl<'src> Parser<'src> {
                 Ok(None)
             }
             Item::Tok(Tok::Eof) | Item::Tok(Tok::Dedent) => Ok(None),
-            // Doc comments are trivia at M0 (attached to items in a later pass).
             Item::Tok(Tok::Doc(_)) => {
                 self.bump();
                 Ok(None)
@@ -1695,6 +1694,12 @@ impl<'src> Parser<'src> {
             Item::Kw(Kw::StartTask) => self.start_task_stmt().map(Some),
             Item::Kw(Kw::Unsafe) => self.unsafe_stmt().map(Some),
             Item::Kw(Kw::Within) => self.within_stmt().map(Some),
+            Item::Tok(Tok::WordRun(w))
+                if w.as_slice() == ["compare"].as_slice()
+                    && matches!(self.peek_at(1).0, Item::Kw(Kw::And)) =>
+            {
+                self.compare_exchange_stmt().map(Some)
+            }
             Item::Kw(Kw::WaitForAllTasks) => {
                 self.bump();
                 self.end_of_line("`wait for all tasks`")?;
@@ -1709,7 +1714,6 @@ impl<'src> Parser<'src> {
                 Ok(Some(Stmt::CheckThat { expr, span: full }))
             }
             Item::Kw(Kw::Try) => self.try_many_stmt().map(Some),
-            // Any expression-shaped start: a flowing call used for effect (`say …`, `ask …`, `bump c`) or a bare name (exprstmt, 7.15).
             _ => {
                 let expr = self.expr()?;
                 self.end_of_line("this line")?;
@@ -1719,12 +1723,9 @@ impl<'src> Parser<'src> {
         }
     }
 
-    /// `make [changing] name equal to expr [of type T]` (7.2 + 7.10's annotation form, docs/14 G-11).
     fn make_stmt(&mut self) -> PResult<Stmt> {
         let start = self.expect_kw(Kw::Make, "the word `make`")?;
         let mutable = self.eat_kw(Kw::Changing).is_some();
-        // `make a list of 1, 2, 3`: the container phrase landed in the name slot.
-        // A `make` line reads `make <name> equal to <value>`.
         if self.peek_kw() == Some(Kw::AListOf) {
             let (_, span) = self.peek();
             self.errors.push(container_phrase_error(
@@ -1738,11 +1739,8 @@ impl<'src> Parser<'src> {
             return Err(());
         }
         let name = self.parse_name("`make` must be followed by a name")?;
-        // `make list of stuff equal to …`: the phrase's first word took the name slot and its connector follows.
-        // The phrase describes the value, so it belongs after `equal to`.
         if let Some((phrase, value)) = container_phrase_misplaced(&name.words, self.peek_kw()) {
             let (_, span) = self.peek();
-            // The name the student was reaching for is the word run right after the connector, when they wrote one.
             let wanted = match self.peek_at(1).0 {
                 Item::Tok(Tok::WordRun(words)) => words.join(" "),
                 _ => "stuff".to_string(),
@@ -1759,7 +1757,6 @@ impl<'src> Parser<'src> {
         }
         self.expect_kw(Kw::EqualTo, "the words `equal to`")?;
         let value = self.expr()?;
-        // Optional `of type` annotation (7.10).
         let annotation = if self.peek_kw() == Some(Kw::OfType) {
             self.bump();
             Some(self.parse_type("After `of type`, write the value's type.")?)
@@ -1771,7 +1768,6 @@ impl<'src> Parser<'src> {
         Ok(Stmt::Make { mutable, name, value, annotation, span })
     }
 
-    /// `set target to expr` (7.2/7.6).
     fn set_stmt(&mut self) -> PResult<Stmt> {
         let start = self.expect_kw(Kw::Set, "the word `set`")?;
         let target = self.parse_target()?;
@@ -1782,13 +1778,28 @@ impl<'src> Parser<'src> {
         Ok(Stmt::Set { target, value, span })
     }
 
-    /// `increase target by expr` / `decrease target by expr` (7.2).
     fn change_stmt(&mut self, decrease: bool) -> PResult<Stmt> {
         let start = if decrease {
             self.expect_kw(Kw::Decrease, "the word `decrease`")?
         } else {
             self.expect_kw(Kw::Increase, "the word `increase`")?
         };
+        // 14.5: `increase atomic <name> ...`; the word run starts with `atomic`
+        if !decrease {
+            if let (Item::Tok(Tok::WordRun(words)), span) = self.peek() {
+                if words.len() >= 2 && words[0] == "atomic" {
+                    let words = words.clone();
+                    self.bump();
+                    let target = Name { words: words[1..].to_vec(), span };
+                    self.expect_kw(Kw::By, "the word `by`")?;
+                    let value = self.value_before_ordering()?;
+                    let ordering = self.parse_ordering_suffix()?;
+                    self.end_of_line("this line")?;
+                    let full = start.to(expr_span(&value));
+                    return Ok(Stmt::AtomicUpdate { target, value, ordering, span: full });
+                }
+            }
+        }
         let target = self.parse_target()?;
         self.expect_kw(Kw::By, "the word `by`")?;
         let value = self.expr()?;
@@ -1797,7 +1808,6 @@ impl<'src> Parser<'src> {
         Ok(Stmt::Change { decrease, target, value, span })
     }
 
-    /// `target = name { prep additive }` (7.15): `things at 2`, `score of p`.
     fn parse_target(&mut self) -> PResult<Target> {
         let base = self.parse_name("`set`/`increase` need a name to change")?;
         let mut accessors = Vec::new();
@@ -1822,7 +1832,6 @@ impl<'src> Parser<'src> {
         Ok(Target { base, accessors, span })
     }
 
-    /// `if expr block {otherwise if expr block} [otherwise block]` (7.4).
     fn if_stmt(&mut self) -> PResult<Stmt> {
         let start = self.expect_kw(Kw::If, "the word `if`")?;
         let mut branches = Vec::new();
@@ -1854,11 +1863,8 @@ impl<'src> Parser<'src> {
         Ok(Stmt::If { branches, otherwise, span: start.to(end) })
     }
 
-    /// All three loop forms (7.5).
-    /// The frozen M0 grammar (docs/13 §1): `count = number "times"`: a literal count (G-3: variable counts use `repeat while` with a mutable counter).
     fn repeat_stmt(&mut self) -> PResult<Stmt> {
         let start = self.expect_kw(Kw::Repeat, "the word `repeat`")?;
-        // The count arm must test the token stream: `10` is a Tok::Int, and peek_kw() is None for it.
         if let Some(Tok::Int(v)) = self.peek_tok().cloned() {
             let vspan = self.bump().1;
             self.expect_kw(Kw::TimesWord, "the word `times`")?;
@@ -1886,7 +1892,6 @@ impl<'src> Parser<'src> {
             }
             Some(Kw::ForEach) => {
                 self.bump();
-                // M0 pattern = name, or the two-name index form (G-1, docs/13 §1).
                 let item = self.parse_name("`for each` must be followed by a name")?;
                 let index = if self.eat_tok(&Tok::Comma).is_some() {
                     Some(self.parse_name("after the comma, write the position's name")?)
@@ -1910,8 +1915,6 @@ impl<'src> Parser<'src> {
                     .with_fix(
                         "Write one of: repeat 10 times using i | repeat while <condition> | repeat for each item in <list>",
                     )
-                    // The why: the three forms are the only loop shapes the language defines.
-                    // The header must pick one, or the body has nothing to count, check, or walk.
                     .with_fix_why(
                         "the header must say which loop shape runs the body — how many times, until when, or over what — otherwise there is nothing to count, check, or walk",
                     )
@@ -1922,9 +1925,6 @@ impl<'src> Parser<'src> {
         }
     }
 
-    /// `start a task [keep going]` (14.2): one spawn per statement.
-    /// The `keep going` suffix rides the spawn's header line, before the body block (the demo's frozen surface).
-    /// The body is the task's region.
     fn start_task_stmt(&mut self) -> PResult<Stmt> {
         let start = self.expect_kw(Kw::StartTask, "the words `start a task`")?;
         let keep_going = if self.peek_kw() == Some(Kw::KeepGoing) {
@@ -1938,9 +1938,7 @@ impl<'src> Parser<'src> {
         Ok(Stmt::StartTask { body, keep_going, span })
     }
 
-    /// `unsafe [because "<reason>"]` block (18.1).
-    /// The justification is optional in the grammar and required by the checker (E0401).
-    /// The parser only rejects a `because` with no quoted reason (E0400), which is a malformed line rather than an unaccountable region.
+    /// `unsafe [because "reason"]` block; a bare `because` is E0400 (18.1).
     fn unsafe_stmt(&mut self) -> PResult<Stmt> {
         let start = self.expect_kw(Kw::Unsafe, "the word `unsafe`")?;
         let at_line_end = |p: &Self| {
@@ -1968,8 +1966,7 @@ impl<'src> Parser<'src> {
                 );
                 return Err(());
             }
-            // The documented style writes the justification as words (`unsafe because calling a C function …`, 18.1's example); a quoted reason is also accepted (7.15 spells the slot as a text literal).
-            // Both store the same unquoted reason, so the checker and formatter have one representation.
+            // accept bare words or a quoted reason; both store the unquoted text
             let quoted = match (self.peek().0, self.peek_at(1).0) {
                 (
                     Item::Tok(Tok::Text(text)),
@@ -1999,32 +1996,185 @@ impl<'src> Parser<'src> {
         Ok(Stmt::Unsafe { because, body, span })
     }
 
-    /// `within owning` block (9.6).
-    /// M3 ships the ownership region; arenas (9.8) are M4, so `within arena …` gets its own teaching refusal here rather than parsing as a mysterious name.
+    /// The lexer leaves `arena <name>` as one word run (9.8).
     fn within_stmt(&mut self) -> PResult<Stmt> {
         let start = self.expect_kw(Kw::Within, "the word `within`")?;
-        if self.eat_kw(Kw::Owning).is_none() {
+        if self.eat_kw(Kw::Owning).is_some() {
+            let body = self.block("After `within owning`, indent the region's body.")?;
+            let span = start.to(body.span);
+            return Ok(Stmt::Within { arena: None, body, span });
+        }
+        let run = match self.peek() {
+            (Item::Tok(Tok::WordRun(w)), span) if w.first().map(String::as_str) == Some("arena") => {
+                (w.clone(), span)
+            }
+            _ => {
+                let (_, span) = self.peek();
+                self.errors.push(
+                    Diagnostic::error(
+                        "E0407",
+                        "After `within`, write `owning` or `arena <name>`.",
+                        span,
+                    )
+                    .with_explanation(
+                        "`within owning` is the ownership tier (9.6); `within arena <name>` is an allocator-backed arena region (9.8) whose name is used by `free all at <name>`.",
+                    )
+                    .with_fix("within owning"),
+                );
+                return Err(());
+            }
+        };
+        let (words, name_span) = run;
+        if words.len() < 2 {
             let (_, span) = self.peek();
+                            self.errors.push(
+                    Diagnostic::error(
+                        "E0407",
+                        "`within arena` needs a name for the arena.",
+                        span,
+                    )
+                    .with_explanation("`within arena <name>` names the arena so `free all at <name>` can release its allocations.")
+                    .with_fix("within arena scratch"),
+                );
+            return Err(());
+        }
+        self.bump();
+        self.end_of_line("the `within arena <name>` line")?;
+        let arena = Name { words: words[1..].to_vec(), span: name_span };
+        let body = self.block("After `within arena <name>`, indent the region's body.")?;
+        let span = start.to(body.span);
+        Ok(Stmt::Within { arena: Some(arena), body, span })
+    }
+
+    fn compare_exchange_stmt(&mut self) -> PResult<Stmt> {
+        let start = self.peek().1;
+        self.bump(); // compare
+        self.expect_kw(Kw::And, "the word `and`")?;
+        let (words, wspan) = match self.peek() {
+            (Item::Tok(Tok::WordRun(w)), span) if w.first().map(String::as_str) == Some("exchange") => {
+                (w.clone(), span)
+            }
+            _ => {
+                let (_, span) = self.peek();
+                self.errors.push(
+                    Diagnostic::error(
+                        "E0201",
+                        "After `compare and`, write `exchange <name> from <expected> to <replacement>`.",
+                        span,
+                    )
+                    .with_fix("compare and exchange state from 0 to 1 with relaxed ordering"),
+                );
+                return Err(());
+            }
+        };
+        self.bump();
+        let target = if words.len() >= 2 {
+            Name { words: words[1..].to_vec(), span: wspan }
+        } else {
+            self.parse_name("After `compare and exchange`, write the atomic's name.")?
+        };
+        self.expect_kw(Kw::From, "the word `from`")?;
+        let expected = self.value_until_to()?;
+        self.expect_kw(Kw::To, "the word `to`")?;
+        let replacement = self.value_before_ordering()?;
+        let ordering = self.parse_ordering_suffix()?;
+        self.end_of_line("the `compare and exchange` line")?;
+        let span = start.to(expr_span(&replacement));
+        Ok(Stmt::CompareAndExchange { target, expected, replacement, ordering, span })
+    }
+
+    fn ordering_suffix_at(&self, offset: usize) -> bool {
+        matches!(self.peek_at(offset).0, Item::Kw(Kw::With))
+            && matches!(self.peek_at(offset + 1).0, Item::Tok(Tok::WordRun(w)) if w.last().map(String::as_str) == Some("ordering"))
+    }
+
+    fn parse_ordering_suffix(&mut self) -> PResult<AtomicOrdering> {
+        self.expect_kw(Kw::With, "the words `with <ordering> ordering`")?;
+        let (words, span) = match self.peek() {
+            (Item::Tok(Tok::WordRun(w)), span) => (w.clone(), span),
+            _ => {
+                let (_, span) = self.peek();
+                self.errors.push(
+                    Diagnostic::error(
+                        "E0201",
+                        "After `with`, write an atomic ordering and the word `ordering`.",
+                        span,
+                    )
+                    .with_explanation(
+                        "An ordering is `relaxed`, `acquire`, `release`, `acquire release`, or `seq cst` (C11/Rust names).",
+                    )
+                    .with_fix("with relaxed ordering"),
+                );
+                return Err(());
+            }
+        };
+        let Some((last, prefix)) = words.split_last() else {
+            unreachable!()
+        };
+        if last != "ordering" {
             self.errors.push(
                 Diagnostic::error(
-                    "E0407",
-                    "M3 understands `within owning`; arenas arrive at M4.",
+                    "E0201",
+                    "The atomic ordering phrase ends with the word `ordering`.",
                     span,
                 )
-                .with_explanation(
-                    "The ownership region (9.6) is the expert tier's zero-cost region: values have one owner and borrows are checked. Allocator-backed arenas (9.8) are a later layer, so this build refuses the region rather than pretending the allocations inside go to one.",
-                )
-                .with_fix("within owning"),
+                .with_fix("with relaxed ordering"),
             );
             return Err(());
         }
-        let body = self.block("After `within owning`, indent the region's body.")?;
-        let span = start.to(body.span);
-        Ok(Stmt::Within { body, span })
+        let ordering = match prefix.join(" ").as_str() {
+            "relaxed" => AtomicOrdering::Relaxed,
+            "acquire" => AtomicOrdering::Acquire,
+            "release" => AtomicOrdering::Release,
+            "acquire release" => AtomicOrdering::AcquireRelease,
+            "seq cst" => AtomicOrdering::SeqCst,
+            other => {
+                self.errors.push(
+                    Diagnostic::error(
+                        "E0201",
+                        format!("`{other}` is not an atomic ordering."),
+                        span,
+                    )
+                    .with_explanation(
+                        "The orderings are `relaxed`, `acquire`, `release`, `acquire release`, and `seq cst`.",
+                    )
+                    .with_fix("with relaxed ordering"),
+                );
+                return Err(());
+            }
+        };
+        self.bump();
+        Ok(ordering)
     }
 
-    /// `attempt orexpr [tail]`: one production for statement and expression position (R-20.1).
-    /// The propagation tail is statement-only (7.15).
+    /// A plain word run before `with ... ordering` is the value, not a label.
+    fn value_before_ordering(&mut self) -> PResult<Expr> {
+        if self.ordering_suffix_at(1) && matches!(self.peek().0, Item::Tok(Tok::WordRun(_))) {
+            let (w, span) = match self.peek() {
+                (Item::Tok(Tok::WordRun(w)), span) => (w.clone(), span),
+                _ => unreachable!(),
+            };
+            self.bump();
+            return Ok(Expr::Name { name: Name { words: w, span }, span });
+        }
+        self.additive()
+    }
+
+    /// A plain word run before `to` is the value, not a prep.
+    fn value_until_to(&mut self) -> PResult<Expr> {
+        if matches!(self.peek().0, Item::Tok(Tok::WordRun(_))) && matches!(self.peek_at(1).0, Item::Kw(Kw::To)) {
+            let (w, span) = match self.peek() {
+                (Item::Tok(Tok::WordRun(w)), span) => (w.clone(), span),
+                _ => unreachable!(),
+            };
+            if !self.ordering_suffix_at(1) {
+                self.bump();
+                return Ok(Expr::Name { name: Name { words: w, span }, span });
+            }
+        }
+        self.additive()
+    }
+
     fn attempt_stmt(&mut self) -> PResult<Stmt> {
         let start = self.expect_kw(Kw::Attempt, "the word `attempt`")?;
         let inner = self.orexpr()?;
@@ -2053,7 +2203,6 @@ impl<'src> Parser<'src> {
         }
     }
 
-    /// The attempt tails (7.15): propagation / if-it-fails / as-binding.
     fn attempt_tail(&mut self, inner: &Expr) -> PResult<Option<AttemptTail>> {
         match self.peek_kw() {
             Some(Kw::AndPassTheProblemOn) => {
@@ -2085,15 +2234,12 @@ impl<'src> Parser<'src> {
                 Ok(Some(AttemptTail::As { name, block, otherwise }))
             }
             _ => {
-                // Bare attempt: in statement position this is a discard of the result; sema decides whether the capability rule allows it.
                 let _ = inner;
                 Ok(None)
             }
         }
     }
 
-    /// `match expr ⏎ INDENT { when pattern ⏎ block } [otherwise ⏎ block] DEDENT` (7.12/7.15).
-    /// Patterns and their bodies are block-structured: each `when` line is followed by its indented block.
     fn match_stmt(&mut self) -> PResult<Stmt> {
         let start = self.expect_kw(Kw::Match, "the word `match`")?;
         let scrutinee = self.expr()?;
@@ -2148,18 +2294,14 @@ impl<'src> Parser<'src> {
         Ok(Stmt::Match { scrutinee, arms, otherwise, span: start.to(end) })
     }
 
-    /// One `match` pattern (7.15's `pattern` production): literal | name | `a <usertype> [with <field> <pattern> and …]`
-    /// | `nothing` | `something with value <pattern>` | `a pair of <pattern> and <pattern>`.
     fn parse_pattern(&mut self) -> PResult<Pattern> {
         let (item, span) = self.peek();
         match item {
-            // `when nothing` (8.5).
             Item::Kw(Kw::Nothing) => {
                 self.bump();
                 Ok(Pattern::Literal { value: PatternLiteral::Nothing, span })
             }
-            // `when something` / `when something with value <pattern>` (8.5).
-            // The phrase-token `something with value` lexes as ONE item, so it is matched before the bare `something` word.
+            // `something with value` is one token, so match it before bare `something`
             Item::Kw(Kw::SomethingWithValue) => {
                 self.bump();
                 let inner = self.parse_pattern()?;
@@ -2171,7 +2313,6 @@ impl<'src> Parser<'src> {
                 let name = Name { words: vec!["something".to_string()], span };
                 Ok(Pattern::Name { name })
             }
-            // Literals.
             Item::Tok(Tok::Int(v)) => {
                 let v = *v;
                 self.bump();
@@ -2195,7 +2336,6 @@ impl<'src> Parser<'src> {
                 self.bump();
                 Ok(Pattern::Literal { value: PatternLiteral::Bool(false), span })
             }
-            // `a pair of <pattern> and <pattern>`: pair destructuring.
             Item::Kw(Kw::APairOf) => {
                 self.bump();
                 let first = self.parse_pattern()?;
@@ -2204,7 +2344,6 @@ impl<'src> Parser<'src> {
                 let end = pattern_span(&second);
                 Ok(Pattern::Pair { first: Box::new(first), second: Box::new(second), span: span.to(end) })
             }
-            // Article: a variant destructure (`a circle with radius r`) or the article-as-name fallback (7.9's contextual articles).
             Item::Kw(Kw::A) | Item::Kw(Kw::An) => {
                 if matches!(self.items.get(self.pos + 1), Some((Item::Tok(Tok::WordRun(_)), _))) {
                     self.bump();
@@ -2213,9 +2352,7 @@ impl<'src> Parser<'src> {
                     while self.peek_kw() == Some(Kw::With) || self.peek_kw() == Some(Kw::And) {
                         self.bump();
                         let fname = self.parse_name("the pattern field needs a name")?;
-                        // §7.12's pattern grammar: `with` takes name pairs: the field is the leading words, the binding the last word when they differ (`with radius r` = field `radius`, binding `r`).
-                        // A single word means the binding is the field (`with radius`).
-                        // The §7.12 examples spell it both ways.
+                        // `with radius r`: leading words are the field, the last word the binding
                         let (fname, sub): (Name, Pattern) = if fname.words.len() >= 2 {
                             let last = fname.words.last().unwrap().clone();
                             let span = fname.span;
@@ -2239,7 +2376,7 @@ impl<'src> Parser<'src> {
                     Ok(Pattern::Name { name })
                 }
             }
-            // A bare name: binding, variant literal, or a multi-word variant name whose fields follow (`when a rectangle with …` is handled above; `when rectangle` stays a binding-shaped variant match).
+            // bare name: binding or variant tag
             Item::Tok(Tok::WordRun(_)) => {
                 let name = self.parse_name("a pattern")?;
                 Ok(Pattern::Name { name })
@@ -2255,13 +2392,12 @@ impl<'src> Parser<'src> {
         }
     }
 
-    // Expressions (docs/13 §2 precedence ladder)
+    // expressions
 
     fn expr(&mut self) -> PResult<Expr> {
         self.orexpr()
     }
 
-    /// `orexpr = andexpr { "or" andexpr }`
     fn orexpr(&mut self) -> PResult<Expr> {
         let mut left = self.andexpr()?;
         while self.peek_kw() == Some(Kw::Or) {
@@ -2278,7 +2414,6 @@ impl<'src> Parser<'src> {
         Ok(left)
     }
 
-    /// `andexpr = notexpr { "and" notexpr }`
     fn andexpr(&mut self) -> PResult<Expr> {
         let mut left = self.notexpr()?;
         while self.peek_kw() == Some(Kw::And) {
@@ -2295,7 +2430,6 @@ impl<'src> Parser<'src> {
         Ok(left)
     }
 
-    /// `notexpr = ["not"] comparison`
     fn notexpr(&mut self) -> PResult<Expr> {
         if self.peek_kw() == Some(Kw::Not) {
             let span = self.bump().1;
@@ -2307,14 +2441,11 @@ impl<'src> Parser<'src> {
         }
     }
 
-    /// `comparison = additive [("is" cmpword | cmpword) additive]`
     fn comparison(&mut self) -> PResult<Expr> {
         let left = self.additive()?;
         self.continue_comparison(left)
     }
 
-    /// The comparison operators that may follow an additive expression (`left` already parsed by the caller).
-    /// Shared by `comparison` and by `finish_call`'s first argument.
     fn continue_comparison(&mut self, left: Expr) -> PResult<Expr> {
         let op = match self.peek_kw() {
             Some(Kw::CmpEqualTo) => Some(BinOp::Equal),
@@ -2323,7 +2454,6 @@ impl<'src> Parser<'src> {
             Some(Kw::CmpLessThan) => Some(BinOp::Less),
             Some(Kw::CmpAtLeast) => Some(BinOp::AtLeast),
             Some(Kw::CmpAtMost) => Some(BinOp::AtMost),
-            // option comparisons (M0 basic options, 8.5/D-34)
             Some(Kw::IsNothing) => {
                 self.bump();
                 let span = expr_span(&left);
@@ -2356,7 +2486,6 @@ impl<'src> Parser<'src> {
         }
     }
 
-    /// `additive = multiplicative { (+|plus) mult | (-|minus) mult }`
     fn additive(&mut self) -> PResult<Expr> {
         let mut left = self.multiplicative()?;
         loop {
@@ -2385,14 +2514,13 @@ impl<'src> Parser<'src> {
         Ok(left)
     }
 
-    /// `multiplicative = unary { (*|times) u | (/|divided by) u | divided evenly by u | (remainder of|modulo) u }`
     fn multiplicative(&mut self) -> PResult<Expr> {
         let mut left = self.unary()?;
         loop {
             let op = match (self.peek_tok(), self.peek_kw()) {
                 (Some(Tok::Star), _) => Some(BinOp::Mul),
                 (Some(Tok::Slash), _) => Some(BinOp::Div),
-                // `times` doubles as the count-loop word (7.5); in expression position after an operand it is multiplication (7.3).
+                // `times` after an operand is multiplication (7.3)
                 (None, Some(Kw::TimesWord)) => Some(BinOp::Mul),
                 (None, Some(Kw::DividedBy)) => Some(BinOp::Div),
                 (None, Some(Kw::DividedEvenlyBy)) => Some(BinOp::DivEvenly),
@@ -2418,15 +2546,13 @@ impl<'src> Parser<'src> {
         Ok(left)
     }
 
-    /// `unary = "-" primary | primary`
     fn unary(&mut self) -> PResult<Expr> {
         if let Some(s) = self.eat_tok(&Tok::Minus) {
             let inner = self.primary()?;
             let full = s.to(expr_span(&inner));
             Ok(Expr::Neg { inner: Box::new(inner), span: full })
         } else if self.peek_kw() == Some(Kw::RemainderOf) {
-            // 5.1/S-1: the leading call form `remainder of total and 2`, the word operator opening an expression, reading as a call.
-            // The infix form (`total remainder of 2`) is handled in multiplicative.
+            // `remainder of a and b` in prefix form is Rem (5.1/S-1)
             let rem_span = self.peek().1;
             self.bump();
             let left = self.unary()?;
@@ -2444,7 +2570,6 @@ impl<'src> Parser<'src> {
         }
     }
 
-    /// `primary = literal | name | call | ( expr ) | listlit | maplit | pairlit | attempt`
     fn primary(&mut self) -> PResult<Expr> {
         let (item, span) = self.peek();
         match item {
@@ -2478,31 +2603,26 @@ impl<'src> Parser<'src> {
             Item::Kw(Kw::AListOf) => self.list_lit(),
             Item::Kw(Kw::AMapFrom) => self.map_lit(),
             Item::Kw(Kw::APairOf) => self.pair_lit(),
-            // 14.3: `a channel of T` in value position: the type phrase is the construction; the element type must still parse.
             Item::Kw(Kw::AChannelOf) => {
                 let start = self.expect_kw(Kw::AChannelOf, "the words `a channel of`")?;
                 let elem = self.parse_type("After `a channel of`, write the message type.")?;
                 let span = start.to(ty_span(&elem));
                 Ok(Expr::ChannelLit { elem: Box::new(elem), span })
             }
-            // The block lambda (11.1): `a function [taking n and m …] block`.
             Item::Kw(Kw::A) | Item::Kw(Kw::An)
                 if matches!(self.items.get(self.pos + 1), Some((Item::Kw(Kw::Function), _))) =>
             {
                 self.block_lambda()
             }
-            // The inline lambda (11.1): `taking n giving back <comparison>`, opened by `taking` in expression position.
             Item::Kw(Kw::Taking) => self.inline_lambda(),
-            // The option construction (8.5/G-21): `something with value v`.
-            // It is §8.5's value sentence made expression-shaped.
-            // The phrase lexes as ONE token; the value binds at the additive level (R-4: `and` stays an argument separator).
+            // `something with value v`: the value binds additively (R-4)
             Item::Kw(Kw::SomethingWithValue) => {
                 let start = self.bump().1;
                 let value = self.additive()?;
                 let end = expr_span(&value);
                 Ok(Expr::SomeValue { value: Box::new(value), span: start.to(end) })
             }
-            // `it` is a reserved word (11.1): the implicit combinator parameter, in scope only where a lambda binds it (sema checks).
+            // `it`: implicit lambda parameter (11.1)
             Item::Kw(Kw::It) => {
                 self.bump();
                 Ok(Expr::Name { name: Name { words: vec!["it".to_string()], span }, span })
@@ -2510,7 +2630,7 @@ impl<'src> Parser<'src> {
             Item::Kw(Kw::Attempt) => {
                 self.bump();
                 let inner = self.orexpr()?;
-                // Expression-position attempt may not take a tail (7.15: tails appear in statement position; `as`/`if it fails` make the attempt statement-shaped).
+                // expression-position attempt takes no tail (7.15)
                 let full = span.to(expr_span(&inner));
                 Ok(Expr::AttemptExpr { expr: Box::new(inner), span: full })
             }
@@ -2520,20 +2640,44 @@ impl<'src> Parser<'src> {
                 let end = self.expect_tok(Tok::RParen, "a closing parenthesis")?;
                 Ok(Expr::Group { inner: Box::new(inner), span: span.to(end) })
             }
-            // Class construction (10.2/10.3): `a new counter with count 5`, the same reader shape as struct construction; sema checks full field initialization (the Swift rule) against the class table.
             Item::Kw(Kw::ANew) => self.new_object(),
             Item::Tok(Tok::WordRun(_)) => self.try_name_or_call(),
-            // Conversion heads are type words used as call heads: `number from answer` (D-39).
             Item::Kw(Kw::Number)
             | Item::Kw(Kw::Decimal)
             | Item::Kw(Kw::Text)
             | Item::Kw(Kw::Boolean)
             | Item::Kw(Kw::Random) => self.try_call_from_head(),
-            // Construction (7.11 structlit / 7.12 variantlit): `a player with name "bo" and score 0`, the same reader shape.
-            // Sema resolves which table (structure or kind variant) owns the name.
-            // An article followed by a name opens a construction; otherwise the article is itself a one-word name (7.9: `bigger of a and b`).
+            // article + name: construction; otherwise `a` is a name (7.9)
             Item::Kw(Kw::A) | Item::Kw(Kw::An) => {
-                if matches!(self.items.get(self.pos + 1), Some((Item::Tok(Tok::WordRun(_)), _))) {
+                let next_run: Option<Vec<String>> = match self.items.get(self.pos + 1) {
+                    Some((Item::Tok(Tok::WordRun(w)), _)) => Some(w.clone()),
+                    _ => None,
+                };
+                if let Some(w) = &next_run {
+                    if w.as_slice() == ["atomic", "number"].as_slice() || w.as_slice() == ["atomic", "boolean"].as_slice() {
+                        let boolean = w[1] == "boolean";
+                        self.bump();
+                        let end = self.bump().1;
+                        return Ok(Expr::AtomicNew { boolean, span: span.to(end) });
+                    }
+                    if w.as_slice() == ["atomic"].as_slice() {
+                        let boolean = match self.peek_at(2).0 {
+                            Item::Kw(Kw::Number) => Some(false),
+                            Item::Kw(Kw::Boolean) => Some(true),
+                            _ => None,
+                        };
+                        if let Some(boolean) = boolean {
+                            self.bump(); // article
+                            self.bump(); // `atomic`
+                            let end = self.bump().1; // number/boolean
+                            return Ok(Expr::AtomicNew { boolean, span: span.to(end) });
+                        }
+                    }
+                    if w.as_slice() == ["raw", "pointer"].as_slice() {
+                        return self.raw_pointer_alloc();
+                    }
+                }
+                if next_run.is_some() {
                     self.struct_lit()
                 } else {
                     let name = self.parse_name("a value")?;
@@ -2550,7 +2694,38 @@ impl<'src> Parser<'src> {
         }
     }
 
-    /// Build a text expression, parsing `{expr}` interpolation (7.7).
+    fn raw_pointer_alloc(&mut self) -> PResult<Expr> {
+        let start = self.peek().1;
+        self.bump(); // article
+        self.bump(); // `raw pointer` run
+        self.expect_kw(Kw::To, "the word `to` (a raw pointer names its element type)")?;
+        let elem = self.parse_type("After `a raw pointer to`, write the element type.")?;
+        self.expect_kw(Kw::With, "the words `with size <n>`")?;
+        let (words, lspan) = match self.peek() {
+            (Item::Tok(Tok::WordRun(w)), span) if w.first().map(String::as_str) == Some("size") => {
+                (w.clone(), span)
+            }
+            _ => {
+                let (_, span) = self.peek();
+                self.errors.push(
+                    Diagnostic::error("E0201", "After `with`, write `size` and the size in bytes.", span)
+                        .with_fix("with size 64"),
+                );
+                return Err(());
+            }
+        };
+        self.bump();
+        if words.len() >= 2 {
+            self.items.insert(
+                self.pos,
+                (Item::Tok(Tok::WordRun(words[1..].to_vec())), lspan),
+            );
+        }
+        let size = self.additive()?;
+        let span = start.to(expr_span(&size));
+        Ok(Expr::Allocate { elem: Box::new(elem), size: Box::new(size), span })
+    }
+
     fn text_expr(&mut self, raw: String, span: Span) -> PResult<Expr> {
         if !raw.contains('{') {
             return Ok(Expr::Text { value: raw, span });
@@ -2589,9 +2764,7 @@ impl<'src> Parser<'src> {
                         }
                     }
                 }
-                // Re-lex and parse the interpolation body as an expression.
-                // The body is re-parsed as its own source fragment, so its spans start at 0.
-                // Pad the fragment with the newlines that precede the string in the real file and every diagnostic inside `{…}` lands on the true line and column (M2's "exactly where" contract; multi-line strings included).
+                // re-parse the fragment; pad with leading newlines so diagnostics land on the true line
                 let pad = "\n".repeat(span.start.min(self.src.len()));
                 let padded = format!("{pad}{inner}");
                 let (program, mut errs) = parse(&padded);
@@ -2642,7 +2815,6 @@ impl<'src> Parser<'src> {
         Ok(Expr::Interp { parts, span })
     }
 
-    /// `a list of expr {, expr}` (7.6).
     fn list_lit(&mut self) -> PResult<Expr> {
         let start = self.expect_kw(Kw::AListOf, "the words `a list of`")?;
         let mut elements = vec![self.expr()?];
@@ -2653,7 +2825,6 @@ impl<'src> Parser<'src> {
         Ok(Expr::ListLit { elements, span: start.to(end) })
     }
 
-    /// `a map from primary to primary {, primary to primary}`: keys are primaries (R-5: `home to work` is the pair, never a call).
     fn map_lit(&mut self) -> PResult<Expr> {
         let start = self.expect_kw(Kw::AMapFrom, "the words `a map from`")?;
         let mut entries = Vec::new();
@@ -2670,10 +2841,9 @@ impl<'src> Parser<'src> {
         Ok(Expr::MapLit { entries, span: start.to(end) })
     }
 
-    /// `a pair of expr and expr` (7.6).
     fn pair_lit(&mut self) -> PResult<Expr> {
         let start = self.expect_kw(Kw::APairOf, "the words `a pair of`")?;
-        // Pair elements are additive-level: the joining `and` stays the pair's own separator, and boolean operands need parentheses (7.9's rule).
+        // pair elements are additive-level, so `and` stays the pair's separator
         let first = self.additive()?;
         self.expect_kw(Kw::And, "the word `and` (joining the pair)")?;
         let second = self.additive()?;
@@ -2681,18 +2851,196 @@ impl<'src> Parser<'src> {
         Ok(Expr::PairLit { first: Box::new(first), second: Box::new(second), span })
     }
 
-    /// A WordRun is a name; it becomes a call if an argument follows (7.15 `flowcall = name [additive] { prep additive } { "and" additive }`).
-    /// Does a flowcall argument open after a name run?
-    /// `and` does not start one: the andexpr ladder owns boolean `and` at parse level, and sema's G-22 arm splits `split line and ","` into call arguments when callee resolution calls for it (the parser cannot know bound names).
+    /// True when a flowcall argument opens after a name run; `and` is left to the andexpr ladder.
     fn starts_flowcall_argument(&self) -> bool {
         self.starts_argument()
     }
 
+    fn at_ahead(&self) -> bool {
+        let mut i = 0;
+        loop {
+            match self.peek_at(i).0 {
+                Item::Tok(Tok::Newline | Tok::Dedent | Tok::Eof) => return false,
+                Item::Kw(Kw::At) => return true,
+                _ => i += 1,
+            }
+        }
+    }
+
+    fn line_ends_after_one(&self) -> bool {
+        matches!(
+            self.peek_at(1).0,
+            Item::Tok(Tok::Newline | Tok::Dedent | Tok::Eof)
+        )
+    }
+
     fn try_name_or_call(&mut self) -> PResult<Expr> {
         let callee = self.parse_name("a value or a call")?;
-        // 14.3: `send` is reserved channel vocabulary, not a user call head.
-        // A bound value must not be absorbed into the multi-word run: `send note to messages` splits into `send(note) to messages` here, while the literal forms (`send "hello" to messages`) already split naturally.
-        // Parentheses remain the way to send a larger expression.
+        // M4: `starts with <text> and <prefix>`; a leading run word stays the outer callee
+        if callee.words.len() >= 1
+            && (callee.words.last().map(String::as_str) == Some("starts")
+                || callee.words.last().map(String::as_str) == Some("ends"))
+            && self.peek_kw() == Some(Kw::With)
+        {
+            let start = callee.span;
+            let last = callee.words.len() - 1;
+            let query_word = callee.words[last].clone();
+            self.bump();
+            let text = self.additive()?;
+            self.expect_kw(Kw::And, "the word `and` (write the text first, then the prefix or suffix)")?;
+            let affix = self.additive()?;
+            let text_span = expr_span(&text);
+            let affix_span = expr_span(&affix);
+            let full = Name {
+                words: vec![query_word, "with".to_string()],
+                span: callee.span,
+            };
+            let inner = Expr::Call(Box::new(CallExpr {
+                callee: full,
+                first: Some(Box::new(Arg { expr: Box::new(text), span: text_span })),
+                preps: Vec::new(),
+                and_args: vec![Arg { expr: Box::new(affix), span: affix_span }],
+                with_args: Vec::new(),
+                using_arg: None,
+                where_expr: None,
+                span: start.to(affix_span),
+            }));
+            if last == 0 {
+                return Ok(inner);
+            }
+            let outer = Name { words: callee.words[..last].to_vec(), span: callee.span };
+            let inner_span = expr_span(&inner);
+            return Ok(Expr::Call(Box::new(CallExpr {
+                callee: outer,
+                first: Some(Box::new(Arg { expr: Box::new(inner), span: inner_span })),
+                preps: Vec::new(),
+                and_args: Vec::new(),
+                with_args: Vec::new(),
+                using_arg: None,
+                where_expr: None,
+                span: start.to(affix_span),
+            })));
+        }
+        if callee.words[0] == "load" && self.ordering_suffix_at(0) {
+            let target = if callee.words.len() >= 2 {
+                let name = Name { words: callee.words[1..].to_vec(), span: callee.span };
+                Expr::Name { name: name.clone(), span: name.span }
+            } else {
+                let (_, span) = self.peek();
+                self.errors.push(
+                    Diagnostic::error("E0201", "After `load`, write the atomic's name.", span)
+                        .with_fix("load count with relaxed ordering"),
+                );
+                return Err(());
+            };
+            let ordering = self.parse_ordering_suffix()?;
+            let span = callee.span.to(expr_span(&target));
+            return Ok(Expr::AtomicLoad { target: Box::new(target), ordering, span });
+        }
+        if callee.words[0] == "allocate" {
+            let mut rest = callee.words[1..].to_vec();
+            let mut had_bytes = false;
+            if rest.last().map(String::as_str) == Some("bytes") {
+                rest.pop();
+                had_bytes = true;
+            }
+            if !rest.is_empty() {
+                self.items.insert(self.pos, (Item::Tok(Tok::WordRun(rest.clone())), callee.span));
+            }
+            if !self.starts_additive() {
+                let (_, span) = self.peek();
+                self.errors.push(
+                    Diagnostic::error("E0201", "After `allocate`, write how many bytes to reserve.", span)
+                        .with_fix("allocate 64 bytes"),
+                );
+                return Err(());
+            }
+            let size = self.additive()?;
+            let end = expr_span(&size);
+            if !had_bytes
+                && matches!(self.peek(), (Item::Tok(Tok::WordRun(w)), _) if w.as_slice() == ["bytes"].as_slice())
+            {
+                self.bump();
+            }
+            let span = callee.span.to(end);
+            return Ok(Expr::Allocate { elem: Box::new(TypeExpr::Byte), size: Box::new(size), span });
+        }
+        // 18.3/14.5: `store <value> at <pointer>` only when an `at` follows the value
+        if callee.words[0] == "store" && (callee.words.len() == 1 || self.at_ahead()) {
+            let store_span = callee.span;
+            let head = Name { words: vec!["store".to_string()], span: store_span };
+            let mut first_expr: Option<Expr> = None;
+            if callee.words.len() >= 2 {
+                let tail = Name { words: callee.words[1..].to_vec(), span: callee.span };
+                let boundary = matches!(
+                    self.peek_kw(),
+                    Some(Kw::At | Kw::With | Kw::Of | Kw::From | Kw::To)
+                ) || self.at_newline()
+                    || self.at_eof()
+                    || self.at_dedent();
+                if boundary {
+                    first_expr = Some(Expr::Name { name: tail, span: callee.span });
+                } else {
+                    self.items.insert(self.pos, (Item::Tok(Tok::WordRun(tail.words.clone())), callee.span));
+                    first_expr = Some(self.additive()?);
+                }
+            } else if self.starts_additive() {
+                first_expr = Some(self.additive()?);
+            }
+            if let Some(value) = first_expr {
+                if self.peek_kw() == Some(Kw::At) {
+                    self.bump();
+                    let target = if matches!(self.peek().0, Item::Tok(Tok::WordRun(_)))
+                        && (matches!(self.peek_at(1).0, Item::Kw(Kw::With))
+                            || self.line_ends_after_one())
+                    {
+                        let (w, tspan) = match self.peek() {
+                            (Item::Tok(Tok::WordRun(w)), span) => (w.clone(), span),
+                            _ => unreachable!(),
+                        };
+                        self.bump();
+                        Expr::Name { name: Name { words: w, span: tspan }, span: tspan }
+                    } else {
+                        self.additive()?
+                    };
+                    let target_span = expr_span(&target);
+                    let span = store_span.to(target_span);
+                    if self.peek_kw() == Some(Kw::With) {
+                        let ordering = self.parse_ordering_suffix()?;
+                        return Ok(Expr::AtomicStore {
+                            value: Box::new(value),
+                            target: Box::new(target),
+                            ordering,
+                            span,
+                        });
+                    }
+                    return Ok(Expr::RawStore {
+                        value: Box::new(value),
+                        pointer: Box::new(target),
+                        span,
+                    });
+                }
+                let first_span = expr_span(&value);
+                return self.finish_call_after_first(
+                    head,
+                    Some(Box::new(Arg { expr: Box::new(value), span: first_span })),
+                );
+            }
+            return self.finish_call_after_first(head, None);
+        }
+        if callee.words[0] == "reinterpret" {
+            let value = if callee.words.len() >= 2 {
+                let name = Name { words: callee.words[1..].to_vec(), span: callee.span };
+                Expr::Name { name: name.clone(), span: name.span }
+            } else {
+                self.additive()?
+            };
+            self.expect_kw(Kw::As, "the word `as` (reinterpret <pointer> as <type>)")?;
+            let to = self.parse_type("After `as`, write the pointer type.")?;
+            let span = callee.span.to(expr_span(&value));
+            return Ok(Expr::ReinterpretPointer { value: Box::new(value), to: Box::new(to), span });
+        }
+        // 14.3: `send note to messages` splits the bound value off the multi-word run
         if callee.words.len() >= 2 && callee.words[0] == "send" {
             let head = Name { words: vec![callee.words[0].clone()], span: callee.span };
             let value = Name { words: callee.words[1..].to_vec(), span: callee.span };
@@ -2703,9 +3051,7 @@ impl<'src> Parser<'src> {
             });
             return self.finish_call_after_first(head, Some(first));
         }
-        // 7.1/S-14: `say`/`ask` are ordinary standard-module functions whose readable sentence form puts the value after the head word.
-        // When a multi-word run starts with one of them and an infix operator follows (`say age plus 1`), the operator belongs to the argument itself: split the head off and let the additive ladder read the rest (say(age + 1)); `(say age) plus 1` is not a derivable reading because `say` returns nothing.
-        // A comparison, though, is exactly R-4's ambiguous spelling: report it as ambiguous, do not misparse.
+        // `say age plus 1`: split the head so `plus 1` is the argument
         if callee.words.len() >= 2
             && matches!(callee.words[0].as_str(), "say" | "ask")
             && matches!(
@@ -2753,10 +3099,8 @@ impl<'src> Parser<'src> {
             );
             return Err(());
         }
-        // no argument tokens follow → plain name
         if !self.starts_flowcall_argument() {
-            // 11.3's frozen method name `give next`: a dangling `next` after a head that opens no argument is not a loop keyword in expression position (`next round` is a statement), so it joins the name, the same resolution finish_call's prep loop applies.
-            // Without this join, `say give next of walk` names `give` and breaks on `next`.
+            // `give next`: a trailing `next` joins the name when no argument follows
             if self.peek_kw() == Some(Kw::Next) {
                 let next_span = self.peek().1;
                 self.bump();
@@ -2772,8 +3116,7 @@ impl<'src> Parser<'src> {
             let span = callee.span;
             return Ok(Expr::Name { name: callee, span });
         }
-        // R-3: `using`/`where` are the sentence's call suffixes.
-        // A multi-word run (`map xs using f` → run `map xs`) carries them, but a single-word value followed by `using` (`combine xs with start seen using f`: the run is just `seen`) is the with-labeled argument, and the suffix belongs to the enclosing sentence call, not to `seen`.
+        // a single-word value before `using`/`where` is a labeled argument, not the call
         let peek_using = self.peek_kw() == Some(Kw::Using) || self.peek_kw() == Some(Kw::Where);
         if callee.words.len() == 1 && peek_using && !self.starts_additive() {
             let span = callee.span;
@@ -2783,8 +3126,6 @@ impl<'src> Parser<'src> {
     }
 
     /// A type word used as a call head (`number from answer`, D-39).
-    /// If no argument follows, this is not a derivable expression: the type words are not names (7.0.3).
-    /// `try_call_from_head` is entered only from expression position, so an argument is required.
     fn try_call_from_head(&mut self) -> PResult<Expr> {
         let (item, span) = self.peek();
         let callee = match item {
@@ -2810,8 +3151,7 @@ impl<'src> Parser<'src> {
         self.finish_call(callee)
     }
 
-    /// The block lambda (11.1): `a function [taking n and m] ⏎ INDENT …body… DEDENT`.
-    /// The parameters come from the optional `taking` clause on the header line; the body is the indented block (7.15's funclit: "the block may open with takes/returns/can clauses (11.1: `twice`)"; those typed-clause forms are an M2 signature feature; M1 infers parameters).
+    /// Block lambda: optional `taking`, then an indented body (11.1).
     fn block_lambda(&mut self) -> PResult<Expr> {
         let start = self.peek().1;
         self.eat_kw(Kw::A);
@@ -2828,7 +3168,7 @@ impl<'src> Parser<'src> {
         Ok(Expr::Lambda { params, body: LambdaBody::Block(body.clone()), span: start.to(body.span) })
     }
 
-    /// The inline lambda (11.1/R-3): `taking <name> [and <name> …] giving back <comparison>`: the body is one comparison-level expression (bounded; boolean bodies use the block form).
+    /// Inline lambda: `taking n giving back <comparison>` (11.1).
     fn inline_lambda(&mut self) -> PResult<Expr> {
         let start = self.expect_kw(Kw::Taking, "the word `taking`")?;
         let mut params = vec![self.parse_name("`taking` must be followed by the parameter's name")?];
@@ -2845,7 +3185,7 @@ impl<'src> Parser<'src> {
         })
     }
 
-    /// The `using` argument (7.15's `lambda` production): a bare comparison (`using double` passes the function itself; `using it plus 5` is the implicit-`it` lambda: `it` and the preceding `with`-bound names are in scope) or the inline `taking … giving back …` form.
+    /// `using` argument: a bare comparison or an inline lambda (7.15).
     fn parse_lambda(&mut self) -> PResult<Expr> {
         if self.peek_kw() == Some(Kw::Taking) {
             self.inline_lambda()
@@ -2854,8 +3194,6 @@ impl<'src> Parser<'src> {
         }
     }
 
-    /// Construction (7.11 structlit): `a player with name "bo" and score 0`; the second+ `with` spells `and` (7.11).
-    /// Requires a user-type name.
     fn struct_lit(&mut self) -> PResult<Expr> {
         let start = self.peek().1;
         self.eat_kw(Kw::A);
@@ -2869,9 +3207,7 @@ impl<'src> Parser<'src> {
         Ok(Expr::StructLit { name, fields, span: start.to(end) })
     }
 
-    /// `a new <class> with <field> <value> [and <field> <value>]…` (10.2): the class-construction reader.
-    /// Field spelling, and-conjunction, and value-head splitting match `struct_lit`'s construction reader exactly.
-    /// The two differ only in the keyword that opens them (`a new` vs `a`) and the node they build.
+    /// `a new <class> with <field> <value> ...` (10.2).
     fn new_object(&mut self) -> PResult<Expr> {
         let start = self.bump().1;
         let name = self.parse_name("`a new` must be followed by the class's name")?;
@@ -2883,15 +3219,13 @@ impl<'src> Parser<'src> {
         Ok(Expr::NewObject { name, fields, span: start.to(end) })
     }
 
-    /// The `with <field> <value> [and <field> <value>]…` reader shared by struct (7.11) and class (10.2) construction.
-    /// Caller has consumed the article (and `new`) and read the type's name.
+    /// Shared `with <field> <value> [and ...]` reader for struct and class construction.
     fn construction_fields(&mut self, _name: &Name) -> PResult<Vec<(Name, Expr)>> {
         let mut fields: Vec<(Name, Expr)> = Vec::new();
         while self.peek_kw() == Some(Kw::With) || self.peek_kw() == Some(Kw::And) {
             let conj = self.peek_kw();
             self.bump();
             if conj == Some(Kw::With) && fields.is_empty() {
-                // first `with`
             } else if conj == Some(Kw::With) {
                 self.errors.push(Diagnostic::error(
                     "E0201",
@@ -2901,10 +3235,7 @@ impl<'src> Parser<'src> {
                 return Err(());
             }
             let fname = self.parse_name("this construction field needs a name")?;
-            // The field value's head word can be lexed into the field-name run (`a ok with label fields at 0`: the lexer merges `label fields` because both words are plain).
-            // Names and values never contain a flowcall preposition (`of/at/from/to` is a closed reserved set, 7.15), so when the run is followed by a prep the run's last word is provably the value's head: split it off and re-parse the value from there.
-            // The same holds when the run is followed by the keyword `and` (the next field's conjunction: `a good with filepath fp and folder "misc"`) or by the end of the line (`a broken with reason row`): a field value can never be empty, and a value can never start with `and` or end-of-line, so the last run word is the earliest provable value head.
-            // Deterministic, no backtracking (the value still must parse from that word).
+            // the value head can be merged into the field-name run; split the last word off before a prep, `and`, or line end
             let at_boundary = matches!(self.peek_kw(), Some(Kw::Of | Kw::At | Kw::From | Kw::To | Kw::And))
                 || matches!(self.peek().0, Item::Tok(Tok::Newline | Tok::Dedent | Tok::Eof));
             let fname = if fname.words.len() > 1 && at_boundary {
@@ -2913,8 +3244,6 @@ impl<'src> Parser<'src> {
                 let head_span_end = fname.span.end;
                 let word_len = head.len();
                 let head_span = Span { start: head_span_end - word_len, end: head_span_end };
-            // `fname` keeps the words before the value head (`label` in
-                // `label fields at 0`); the head word goes back on the stream so the value parses from it.
                 let rest = Name { words, span: fname.span };
                 let head_name = Name { words: vec![head], span: head_span };
                 self.push_back_name(head_name);
@@ -2932,15 +3261,11 @@ impl<'src> Parser<'src> {
                 return Err(());
             }
             let value = self.additive()?;
-            // The field value's own flowcall greedily consumed any `and` continuation (`a ok with name p at 0 and score q at 1`: the inner `p at 0` call holds `and score q at 1`).
-            // Inside a construction, an and-arg shaped like the next field (`and score 0`, 7.11's own exemplar) belongs to the construction, not the call: pop field-shaped leading and-args out into fields.
-            // Non-field-shaped and-args (`and ","`, like `split line and ","` as a value) stay the call's arguments.
+            // pull field-shaped `and` args back out of the value's call
             let (value, promoted) = split_field_continuation(value);
             fields.push((fname, value));
             fields.extend(promoted);
-            // After a field value, an `and` continues the construction only when it opens the next `name <additive>` field (7.11's exemplar: `a player with name "bo" and score 0`).
-            // An `and` followed by an additive without a name head belongs to the field value's own flowcall continuation (`… with label fields at 0 and num 2` is label = fields(0, num(2)) when `num` names nothing bound here; wait: that reading is ambiguous, so the tie-break is positional: `and <name> <additive>` where the name is a plain single-word run followed by an additive value is the next field; anything else (`and "x"`, `and (a plus b)`) is the call's argument list.
-            // This keeps the construction reading for exactly the shape the grammar's exemplar shows, and never re-binds an `and`-argument.
+            // an `and` continues the construction only before a single-word field name + additive value
             if self.peek_kw() == Some(Kw::And) {
                 let next_is_field = self.peek_and_then_field_name();
                 if !next_is_field {
@@ -2951,12 +3276,8 @@ impl<'src> Parser<'src> {
         Ok(fields)
     }
 
-    /// After `and` (already peeked): does a `name <additive>` field follow?
-    /// The lookahead is two tokens: a single-word run (the field name) then something additive-level.
-    /// Multi-word runs after `and` in a construction are call continuations (`a ok with label p and size of q`: `size of q` continues the `label` field's value only when `size` is a bound name, which the parser cannot know; the single-word field-name shape is the grammar's own exemplar form).
-    /// A known prep keyword opens the flowing-read value form (`and size of q` = the field `size` reading `q`), so preps also count as value openers.
+    /// True when `and` is followed by a single-word field name and an additive value.
     fn peek_and_then_field_name(&self) -> bool {
-        // self.items[self.pos] is the `and` keyword's item slot? peek_kw() saw `and` AT pos; the next item is pos+1.
         let name_item = self.items.get(self.pos + 1).map(|(i, _)| i);
         let value_item = self.items.get(self.pos + 2).map(|(i, _)| i);
         let single_word_name = matches!(
@@ -2967,7 +3288,6 @@ impl<'src> Parser<'src> {
             return false;
         }
         match value_item {
-            // Ints, floats, texts, parens open values; articles open nested constructions (`and width a number` is a value, not a field; `a list of …` also opens a value; both are additive).
             Some(Item::Tok(Tok::Int(_)))
             | Some(Item::Tok(Tok::Float(_)))
             | Some(Item::Tok(Tok::Text(_)))
@@ -2982,8 +3302,7 @@ impl<'src> Parser<'src> {
     }
 }
 
-/// Split a construction field value's trailing field-shaped and-args into (value, next_fields).
-/// See `struct_lit`'s call site for the rule.
+/// Move trailing field-shaped `and` args out of a call into construction fields.
 fn split_field_continuation(value: Expr) -> (Expr, Vec<(Name, Expr)>) {
     let Expr::Call(mut c) = value else { return (value, Vec::new()) };
     if c.using_arg.is_some() || c.where_expr.is_some() || !c.with_args.is_empty() {
@@ -3002,15 +3321,13 @@ fn split_field_continuation(value: Expr) -> (Expr, Vec<(Name, Expr)>) {
     (Expr::Call(c), promoted)
 }
 
-/// Is this and-arg shaped like the construction's next field?
-/// Two shapes (both the grammar exemplar's own: `a player with name "bo" and score 0`): `field value` (single-word callee + first positional: `num 2`) and `field valuehead rest…` (multi-word callee + prep: `score fields at 1`, the same value-head-rides-the-name-run rule as the field-name split).
+/// True when an `and` argument looks like the next construction field.
 fn field_shaped(e: &Expr) -> Option<(Name, Expr)> {
     let Expr::Call(c) = e else { return None };
     if c.using_arg.is_some() || c.where_expr.is_some() || !c.with_args.is_empty() || !c.and_args.is_empty() {
         return None;
     }
     if c.preps.is_empty() {
-        // `field value`: one-word callee, one positional value.
         if c.callee.words.len() == 1 {
             if let Some(first) = &c.first {
                 return Some((c.callee.clone(), first.expr.as_ref().clone()));
@@ -3018,7 +3335,6 @@ fn field_shaped(e: &Expr) -> Option<(Name, Expr)> {
         }
         return None;
     }
-    // `field valuehead rest…`: the field name rides the callee run's head; the remaining words + preps are the value (a prep-continuing call).
     if c.first.is_none() && c.callee.words.len() >= 2 {
         let mut words = c.callee.words.clone();
         let fname = words.remove(0);
@@ -3038,7 +3354,6 @@ fn field_shaped(e: &Expr) -> Option<(Name, Expr)> {
 }
 
 impl Parser<'_> {
-    /// additive-level values (R-4), prepositional (`of/at/from/to` + value, `name of p`, `random from 1 to 6`), or the `using`/`where` call suffixes (R-3: `map scores using double`, `keep scores where …`).
     fn starts_argument(&self) -> bool {
         self.starts_additive()
             || matches!(
@@ -3047,10 +3362,9 @@ impl Parser<'_> {
             )
     }
 
-    /// The unified call grammar (7.15, R-1): first positional arg, prepositional args, `and`-separated args, then `with`-labeled suffixes.
     fn finish_call(&mut self, callee: Name) -> PResult<Expr> {
         let first = if self.starts_additive() {
-            // R-4: arguments bind at the additive level; a comparison that follows belongs to the enclosing context (7.15: `check that double 2 is equal to 4` compares the whole call; `say (count is less than 3)` parenthesizes).
+            // arguments bind at additive level (R-4)
             let e = self.additive()?;
             let span = expr_span(&e);
             Some(Box::new(Arg { expr: Box::new(e), span }))
@@ -3060,7 +3374,6 @@ impl Parser<'_> {
         self.finish_call_after_first(callee, first)
     }
 
-    /// The prep/`and`/`with`/`using`/`where` tail, reused when the caller has already parsed the first argument (14.3's `send note to ch`).
     fn finish_call_after_first(
         &mut self,
         mut callee: Name,
@@ -3077,17 +3390,14 @@ impl Parser<'_> {
                 _ => break,
             };
             self.bump();
-            // §70's frozen method-call form `compare to of v with other "y"`: the method's name absorbs the prep word (`compare to`).
-            // With no first argument the prep would dangle (a call with no receiver), so the bare-prep shape cannot be a real argument position: the word joins the callee's name instead, and the NEXT prep is the argument's.
-            // (`set <name> to …` never reaches `finish_call`; a first positional argument or another prep always precedes any real `to` argument.)
+            // `compare to`: a leading `to` with no argument joins the callee name
             if prep == Prep::To && first.is_none() && preps.is_empty() {
                 let to_span = self.items[self.pos - 1].1;
                 callee.words.push("to".to_string());
                 callee.span = callee.span.to(to_span);
                 continue;
             }
-            // 11.3's frozen method name `give next`: with no argument and no prep yet open, a dangling `next` cannot start a value (`next` alone is the loop keyword, and `next round` is a statement), so it joins the head, the same resolution the `can` header took.
-            // `give next of walk` thus reads as method `give next` with prep `of walk`, not as a call to `give`.
+            // `give next`: a dangling `next` joins the callee name
             if first.is_none() && preps.is_empty() && self.peek_kw() == Some(Kw::Next) {
                 let next_span = self.peek().1;
                 self.bump();
@@ -3100,7 +3410,7 @@ impl Parser<'_> {
             preps.push((prep, Arg { expr: Box::new(e), span }));
         }
         let mut and_args = Vec::new();
-        // 5.1/S-1: the word operator `remainder of` reads call-shaped: `remainder of total and 2`, so it is parsed as the call form of the arithmetic operator (7.9: word operators have an infix and a call form; this one's infix form is `a remainder of b`).
+        // `remainder of a and b` is the call form of Rem (5.1/S-1)
         if self.peek_kw() == Some(Kw::RemainderOf) {
             self.bump();
             let second = self.additive()?;
@@ -3113,7 +3423,6 @@ impl Parser<'_> {
             });
         }
         loop {
-            // 7.9: the `and` form and the comma form are interchangeable argument separators, and may be mixed (`bigger of a, b`).
             let is_and = self.peek_kw() == Some(Kw::And);
             let is_comma = self.peek_tok() == Some(&Tok::Comma);
             if !is_and && !is_comma {
@@ -3125,8 +3434,7 @@ impl Parser<'_> {
             and_args.push(Arg { expr: Box::new(e), span });
         }
         let mut with_args = Vec::new();
-        // 7.9/7.11: a labeled-argument chain continues with `and` when the `and` opens the next `name <additive>` label, the construction exemplar's own shape (`greet with name "bo" and punctuation "!"`).
-        // Any other `and` (value continuation, bare argument) was already consumed by the and-loop above or ends the call.
+        // an `and` before the next `name <additive>` label continues the chain
         loop {
             let is_with = self.peek_kw() == Some(Kw::With);
             let is_and_next_label = self.peek_kw() == Some(Kw::And)
@@ -3137,9 +3445,7 @@ impl Parser<'_> {
             }
             self.bump();
             let label = self.parse_name("`with` must be followed by the argument's name")?;
-            // The label's value-head word can be lexed INTO the label run: `with start seen using …` reads the run as one name (`start seen`).
-            // A call argument can never be empty, so when the run is followed by a keyword boundary (`using`/`where`/`and`/prep or end-of-line), the run's last word is provably the value's head.
-            // Split it off (the same deterministic rule the construction fields use above).
+            // value head can be merged into the label run; split it off at a keyword boundary
             let label = if label.words.len() > 1 {
                 let after_value = matches!(
                     self.peek_kw(),
@@ -3172,14 +3478,11 @@ impl Parser<'_> {
             let span = expr_span(&e);
             with_args.push((label, Arg { expr: Box::new(e), span }));
         }
-        // `using <lambda>` (R-3/11.2): the function-valued argument, one per call, after every positional/prepositional/labeled argument.
         let mut using_arg = None;
         if self.peek_kw() == Some(Kw::Using) {
             self.bump();
             using_arg = Some(Box::new(self.parse_lambda()?));
         }
-        // `where <orexpr>` (R-3): the filter sugar.
-        // `keep scores where it is at least 80` is one desugaring rule in sema (`using taking it giving back <expr>`).
         let mut where_expr = None;
         if self.peek_kw() == Some(Kw::Where) {
             self.bump();
@@ -3198,7 +3501,7 @@ impl Parser<'_> {
         Ok(Expr::Call(Box::new(CallExpr { callee, first, preps, and_args, with_args, using_arg, where_expr, span: start.to(end) })))
     }
 
-    /// 7.9 (R-4): `bigger of a and b or c` is a compile error with a teaching diagnostic naming both readings, so the ambiguity is caught and not silently misparsed.
+    /// `bigger of a and b or c` is an error naming both readings (7.9).
     fn check_ambiguous_or(&mut self, callee: &Name) -> PResult<()> {
         if self.peek_kw() != Some(Kw::Or) {
             return Ok(());
@@ -3211,7 +3514,6 @@ impl Parser<'_> {
             .trim_end()
             .to_string();
         let rest = text.get(or_pos..).unwrap_or("").trim_end().to_string();
-        // Split the consumed call text at its last ` and ` so the two readings quote the user's own words (7.9: the diagnostic names both readings).
         let (reading1, reading2) = match head.rfind(" and ") {
             Some(pos) => {
                 let lhs = head[..pos].to_string();
@@ -3235,7 +3537,6 @@ impl Parser<'_> {
         Err(())
     }
 
-    /// Could an additive expression start at the current item?
     fn starts_additive(&self) -> bool {
         match self.peek().0 {
             Item::Tok(Tok::Int(_) | Tok::Float(_) | Tok::Text(_) | Tok::LParen | Tok::Minus) => true,
@@ -3255,7 +3556,6 @@ impl Parser<'_> {
                 | Kw::It
                 | Kw::Taking,
             ) => true,
-            // The block lambda opens an argument: `twice with f a function …`.
             Item::Kw(Kw::A) | Item::Kw(Kw::An)
                 if matches!(self.items.get(self.pos + 1), Some((Item::Kw(Kw::Function), _))) => true,
             Item::Tok(Tok::WordRun(_)) => true,
@@ -3263,8 +3563,6 @@ impl Parser<'_> {
         }
     }
 
-    /// Re-insert a Name's words into the token stream (the construction field-value split: after carving the value's head word off a merged run, the remaining words go back so the value re-parses from them).
-    /// Insertion order preserves the stream's left-to-right read.
     fn push_back_name(&mut self, name: Name) {
         let mut items: Vec<(Item, Span)> = Vec::with_capacity(name.words.len());
         for w in &name.words {
@@ -3275,8 +3573,7 @@ impl Parser<'_> {
         }
     }
 
-    /// Parse a Name: a WordRun (one or more words), or the standalone article `a`/`an` used as a one-word name.
-    /// §7.9's own example `bigger of a and b` uses `a` as a variable, so articles are contextual: they are articles in type/construction positions and names everywhere else.
+    /// A WordRun, or `a`/`an` as a name (`bigger of a and b`); articles are contextual (7.9).
     fn parse_name(&mut self, expecting: &str) -> PResult<Name> {        match self.peek() {
             (Item::Tok(Tok::WordRun(words)), span) => {
                 let words = words.clone();
@@ -3301,14 +3598,9 @@ impl Parser<'_> {
     }
 }
 
-// Helpers
+// helpers
 
-/// The container phrase a student wrote in the name slot of a `make` line.
-///
-/// `make list of stuff equal to …` reads as English ("make a list of stuff") but Lagom's line shape is `make <name> equal to <value>`: the phrase `a list of` describes a value, so it belongs after `equal to`.
-/// The name slot holds the phrase's first word and the phrase's connector follows.
-///
-/// Returns the phrase and the value it should have introduced.
+/// The container phrase written in a `make` line's name slot, with the value it should introduce.
 fn container_phrase_misplaced(
     name: &[String],
     next: Option<Kw>,
@@ -3322,8 +3614,6 @@ fn container_phrase_misplaced(
     }
 }
 
-/// The teaching diagnostic for a container phrase written where a name belongs.
-/// It names the phrase, says where the phrase belongs, and hands back the whole line in its Lagom shape (the fix is rendered as source).
 fn container_phrase_error(
     code: &'static str,
     span: Span,
@@ -3346,7 +3636,6 @@ fn container_phrase_error(
 fn ty_span(t: &TypeExpr) -> Span {
     match t {
         TypeExpr::User(n) => n.span,
-        // Compound types' inner spans are Box'd; the type starts at the inner head word in practice, but we only need an end anchor here.
         TypeExpr::List(t) | TypeExpr::Map(t, _) | TypeExpr::Pair(t, _) | TypeExpr::Channel(t) => {
             ty_span_b(t)
         }
@@ -3380,6 +3669,12 @@ fn expr_span(e: &Expr) -> Span {
         | Expr::VariantLit { span, .. }
         | Expr::SomeValue { span, .. }
         | Expr::Lambda { span, .. }
+        | Expr::Allocate { span, .. }
+        | Expr::RawStore { span, .. }
+        | Expr::ReinterpretPointer { span, .. }
+        | Expr::AtomicNew { span, .. }
+        | Expr::AtomicLoad { span, .. }
+        | Expr::AtomicStore { span, .. }
         | Expr::AttemptExpr { span, .. } => *span,
         Expr::Call(c) => c.span,
     }
@@ -3464,6 +3759,7 @@ fn kw_text(kw: Kw) -> &'static str {
         CString => "C string",
         AtCompileTime => "at compile time",
         CLibrary => "C library",
+        CStructure => "C structure",
         AChannelOf => "a channel of",
         Kind => "kind",
         Match => "match",
@@ -3530,8 +3826,7 @@ fn item_text(item: &Item) -> String {
     }
 }
 
-// Tests.
-// Derived from the frozen §7.15 grammar via docs/13, using the same
+// tests
 
 #[cfg(test)]
 mod tests {
@@ -3558,7 +3853,6 @@ mod tests {
         errs
     }
 
-    /// Render with a dummy source file so failures print like user output.
     fn render_student_for_test(src: &str, d: &Diagnostic) -> String {
         let f = SourceFile::new("test.lagom", src);
         lagom_diagnostics::render_student(&f, d)
@@ -3578,7 +3872,7 @@ mod tests {
         }
     }
 
-    // make / set / increase / decrease (7.2)
+    // make / set / change
 
     #[test]
     fn make_immutable_and_mutable() {
@@ -3633,7 +3927,7 @@ mod tests {
         let _ = first_stmt(&p);
     }
 
-    // M1: kinds, match, patterns, option types, lambdas (7.12, 11.1, 8.5)
+    // kinds, match, patterns, options, lambdas
 
     #[test]
     fn kind_decl_with_variants() {
@@ -3703,9 +3997,6 @@ mod tests {
 
     #[test]
     fn option_type_spellings_parse() {
-        // Compact: `T?`.
-        // Word: `a T or nothing`.
-        // One type, two spellings (R-18).
         let p = parse_ok("function maybe\n    returns text?\n    gives back nothing");
         match &p.items[0] {
             AstItem::Function(f) => match &f.returns {
@@ -3725,8 +4016,6 @@ mod tests {
 
     #[test]
     fn variant_construction_parses_like_structlit() {
-        // The reader shape is uniform (7.11/7.12): `a <name> with …`.
-        // The parser cannot know whether `circle` is a structure or a kind variant; sema reclassifies against the kind table.
         let p = parse_ok("make s equal to a circle with radius 5");
         match first_stmt(&p) {
             Stmt::Make { value: Expr::StructLit { name, fields, .. }, .. } => {
@@ -3740,8 +4029,6 @@ mod tests {
 
     #[test]
     fn inline_lambda_and_it() {
-        // The word run `map things` stays whole at the parser level; multi-word resolution is sema's job (7.0.3).
-        // The `using` suffix must land on the call either way.
         let p = parse_ok("make raised equal to map things using taking n giving back n times 2");
         match first_stmt(&p) {
             Stmt::Make { value: Expr::Call(c), .. } => {
@@ -3767,8 +4054,6 @@ mod tests {
 
     #[test]
     fn where_suffix_parses_full_expression() {
-        // `where` takes an orexpr (R-3): comparisons without parens.
-        // The callee word run stays whole (sema splits it).
         let p = parse_ok("make passing equal to keep scores where it is at least 80");
         match first_stmt(&p) {
             Stmt::Make { value: Expr::Call(c), .. } => {
@@ -3796,7 +4081,7 @@ mod tests {
         }
     }
 
-    // say / ask (7.7, 7.9 call forms)
+    // calls
 
     #[test]
     fn say_plain_and_interpolated() {
@@ -3818,7 +4103,7 @@ mod tests {
         }
     }
 
-    // the R-4 rule: and is an argument separator; ambiguous or is an error
+    // and is an argument separator; ambiguous or is an error
 
     #[test]
     fn divide_two_args() {
@@ -3886,13 +4171,10 @@ mod tests {
         }
     }
 
-    /// 7.9: `bigger of a and b or c` is a parse error with a teaching diagnostic.
-    /// The ambiguity is caught; it is never silently misparsed.
     #[test]
     fn and_ambiguity_is_error_with_teaching_diagnostic() {
         let errs = parse_err("make x equal to bigger of a and b or c", "E0209");
         let d = errs.iter().find(|e| e.code == "E0209").unwrap();
-        // The diagnostic must name both readings (7.9).
         assert!(
             d.message.contains("bigger of a and") && d.message.contains("b or c"),
             "diagnostic must name both readings, got: {}",
@@ -3900,9 +4182,8 @@ mod tests {
         );
     }
 
-    // remainder of (5.1/S-1): infix and call forms
+    // remainder of
 
-    /// The leading call form from the spec's own example: `remainder of total and 2` parses as the Rem operator over its two operands.
     #[test]
     fn remainder_of_leading_call_form() {
         let p = parse_ok("make rest equal to remainder of total and 2");
@@ -3915,7 +4196,6 @@ mod tests {
         }
     }
 
-    /// The infix form keeps working: `7 remainder of 2`.
     #[test]
     fn remainder_of_infix_form() {
         let p = parse_ok("make r equal to 7 remainder of 2");
@@ -3925,7 +4205,6 @@ mod tests {
         }
     }
 
-    /// A call taking `remainder of` as a later argument keeps the operator reading: `text from remainder of a and b` is text(rem(a, b)); the `from` prepositional slot carries the operator expression.
     #[test]
     fn remainder_of_inside_call_argument() {
         let p = parse_ok("make s equal to text from remainder of a and b");
@@ -3942,7 +4221,6 @@ mod tests {
         }
     }
 
-    /// 7.9: a stray comma at line end (the word-run swallowed the call) is a teaching diagnostic naming the fix, not a bare end-of-line error.
     #[test]
     fn stray_comma_after_word_run_is_teaching_diagnostic() {
         let errs = parse_err("say greet who, \"!\"", "E0203");
@@ -3955,8 +4233,6 @@ mod tests {
         );
     }
 
-    /// `make list of stuff equal to …`: the container phrase landed in the name slot.
-    /// The diagnostic names the phrase and hands the line back in its Lagom shape instead of a bare "expected `equal to`".
     #[test]
     fn container_phrase_in_the_name_slot_teaches_the_make_line_shape() {
         let errs = parse_err("make list of stuff equal to a list of 1, 2, 3\n", "E0201");
@@ -3968,12 +4244,10 @@ mod tests {
         );
         let notes = d.notes.join(" | ");
         assert!(notes.contains("a list of"), "the note must name the phrase: {notes}");
-        // The causal footer says why the rewrite solves it (M2's rule).
         let fix_why = d.fix_why.as_deref().unwrap_or_default();
         assert!(fix_why.contains("a list of"), "{fix_why}");
     }
 
-    /// The whole phrase in the name slot (`make a list of 1, 2, 3`) is the same mistake, reported as the missing name it really is.
     #[test]
     fn container_phrase_as_the_whole_name_is_a_name_error() {
         let errs = parse_err("make a list of 1, 2, 3\n", "E0208");
@@ -3985,7 +4259,6 @@ mod tests {
         );
     }
 
-    /// A name that merely starts with a container word is not a phrase: `make list of` aside, `make list equal to 5` is an ordinary binding and must keep working.
     #[test]
     fn container_word_as_a_plain_name_still_binds() {
         let p = parse_ok("make list equal to 5\n");
@@ -3995,10 +4268,8 @@ mod tests {
         }
     }
 
-    /// Boolean arguments need parentheses: `say flag and other` parses as the boolean `and` (the call consumed only `flag`); inside a call, a bare `or` after `and`-args is the E0209 spelling.
     #[test]
     fn boolean_and_in_call_greedy_at_parser_level() {
-        // `say ready and other` lexes as WordRun("say ready"), Kw(And), WordRun("other"): at parse level the andexpr ladder sees one binary `and` between two names; splitting `say ready` into callee+arg is sema's 7.0.3 greedy job (the frozen division of labor).
         let (p, errs) = parse("say ready and other");
         assert!(errs.is_empty());
         match single_expr(&p) {
@@ -4007,7 +4278,7 @@ mod tests {
         }
     }
 
-    // comparison words (7.3)
+    // comparisons
 
     #[test]
     fn comparisons_all_forms() {
@@ -4030,7 +4301,7 @@ mod tests {
         parse_ok("make got equal to top score is something");
     }
 
-    // arithmetic ladder incl. word operators (7.3)
+    // arithmetic
 
     #[test]
     fn arithmetic_word_and_symbol_forms() {
@@ -4057,7 +4328,7 @@ mod tests {
         }
     }
 
-    // collections (7.6)
+    // collections
 
     #[test]
     fn list_literal() {
@@ -4090,7 +4361,7 @@ mod tests {
         }
     }
 
-    // control flow: if (7.4)
+    // if
 
     #[test]
     fn if_otherwise_if_otherwise() {
@@ -4112,7 +4383,7 @@ otherwise
         }
     }
 
-    // all three loop forms (7.5)
+    // loops
 
     #[test]
     fn repeat_count_times_using() {
@@ -4144,11 +4415,10 @@ otherwise
     fn stop_and_next() {
         let src = "repeat 10 times\n    if i is equal to 3\n        next\n    if i is greater than 8\n        stop\n";
         parse_ok(src);
-        // and `times` still multiplies in expression position (7.3)
         parse_ok("make area equal to width times height");
     }
 
-    // functions (7.8)
+    // functions
 
     #[test]
     fn function_takes_returns_body() {
@@ -4175,7 +4445,6 @@ function calculate average
         }
     }
 
-    /// 7.8: the beginner's signature: `takes number of correct answers` (type word, filler `of`, name `correct answers`).
     #[test]
     fn takes_filler_of_form() {
         let src = "\
@@ -4226,7 +4495,7 @@ function load config
         }
     }
 
-    // structs (7.11)
+    // structs
 
     #[test]
     fn structure_and_construction() {
@@ -4252,7 +4521,7 @@ increase score of p by 10
         }
     }
 
-    // modules (7.13)
+    // modules
 
     #[test]
     fn use_decl_forms() {
@@ -4271,11 +4540,10 @@ increase score of p by 10
         }
     }
 
-    // attempt & tails (13.1, R-20.1)
+    // attempt
 
     #[test]
     fn attempt_if_it_fails_otherwise() {
-        // 13.1's exact form: the tail is on the same line as the attempt.
         let src = "\
 attempt divide 10 and 0 if it fails then
     say problem
@@ -4294,7 +4562,6 @@ otherwise
 
     #[test]
     fn attempt_as_binding() {
-        // 13.1's `as` form, on one line: `attempt load config as problem`.
         let src = "\
 attempt load config as problem
     say \"failed: {problem}\"
@@ -4317,7 +4584,6 @@ attempt load config as problem
         }
     }
 
-    /// Expression-position attempt has no tail (7.15): `(attempt divide 10 and 0) plus 1` must parse, with the attempt as the left operand.
     #[test]
     fn attempt_as_expression_no_tail() {
         let p = parse_ok("make x equal to (attempt divide 10 and 0) plus 1");
@@ -4329,7 +4595,7 @@ attempt load config as problem
         }
     }
 
-    // tests & check that (5.1)
+    // tests
 
     #[test]
     fn test_block_with_check_that() {
@@ -4349,11 +4615,10 @@ test \"adds numbers\"
         }
     }
 
-    // docs comments & text features (7.7)
+    // doc comments and text
 
     #[test]
     fn doc_comment_attaches_as_item() {
-        // Doc comments are skipped as trivia at M0 (attachment is a later pass).
         let (p, errs) = parse("## Greets one person by name.\nfunction greet\n    takes text called name\n    say \"hi\"\n");
         assert!(errs.is_empty());
         assert_eq!(p.items.len(), 1); // the function (the doc line is trivia)
@@ -4362,12 +4627,11 @@ test \"adds numbers\"
 
     #[test]
     fn multiline_string_in_make() {
-        // G-5: an open string literal continues on the next line regardless of indentation (lexer rule); the parser just sees the joined text.
         let src = "make poem equal to \"line one\nline two\"\nsay poem\n";
         parse_ok(src);
     }
 
-    // conversion calls (D-39, docs/13 S-7)
+    // conversions
 
     #[test]
     fn number_from_text_call() {
@@ -4397,7 +4661,7 @@ test \"adds numbers\"
         }
     }
 
-    // error recovery & diagnostics for every major production
+    // error recovery
 
     #[test]
     fn missing_equal_to_in_make_is_diagnostic_not_panic() {
@@ -4441,8 +4705,6 @@ test \"adds numbers\"
 
     #[test]
     fn takes_needs_a_type() {
-        // `takes called x` has no type; smallest derivable shape gets a diagnostic, not a panic.
-        // (E0208: the type position needs a name if a usertype was meant.)
         let src = "function f\n    takes called x\n    say 1\n";
         let _ = parse_err(src, "E0208");
     }
@@ -4460,7 +4722,6 @@ test \"adds numbers\"
 
     #[test]
     fn recovery_keeps_parsing_following_items() {
-        // One bad line must not hide the good statement after it.
         let (p, errs) = parse("make bad ==== 3\nmake good equal to 5\n");
         assert!(!errs.is_empty());
         assert!(
@@ -4486,9 +4747,7 @@ test \"adds numbers\"
     }
 }
 
-// Additional mutation-sensitive parser coverage.
-// Every test asserts exact AST shapes, spans, or diagnostic codes so a small
-// logic change in the parser (a flipped comparison, branch, or operator) fails.
+// mutation-sensitive parser coverage
 
 #[cfg(test)]
 mod coverage_tests {
@@ -4589,7 +4848,7 @@ mod coverage_tests {
         }
     }
 
-    // Declarations and types
+    // declarations and types
 
     #[test]
     fn cover_empty_and_comment_only_programs() {
@@ -4749,14 +5008,16 @@ export function lagom add
 
     #[test]
     fn cover_export_refusals() {
-        let p = parse_err("export structure point\n    has x of type number\n", "E0201");
-        let _ = p;
         let errs = parse_err("export make x equal to 1\n", "E0201");
         assert!(errs[0].message.contains("export"), "{}", errs[0].message);
-        let q = parse("export structure point\n    has x of type number\n").0;
+    }
+
+    #[test]
+    fn cover_export_structure_parses_with_export_flag() {
+        let q = parse("export structure point\n    has x of type unsigned 16 bit number\n").0;
         assert!(
-            q.items.iter().any(|i| matches!(i, AstItem::Structure(s) if s.name.display() == "point")),
-            "the structure still parses after the refusal"
+            q.items.iter().any(|i| matches!(i, AstItem::Structure(s) if s.name.display() == "point" && s.exported && !s.is_c)),
+            "the exported structure keeps its export marker"
         );
     }
 
@@ -5713,7 +5974,7 @@ match first of xs
         parse_err("match x\n    when 1\n        say \"a\"\n    oops\n", "E0201");
     }
 
-    // Expressions: precedence, operators, and literals
+    // expressions
 
     #[test]
     fn cover_or_and_precedence() {
@@ -6207,7 +6468,6 @@ match first of xs
             }
             other => panic!("{other:?}"),
         }
-        // The field name run absorbed the value's head word; the parser splits it back off.
         let e = value_expr("a result with label fields at 0");
         match &e {
             Expr::StructLit { fields, .. } => {
@@ -6374,15 +6634,13 @@ match first of xs
     fn cover_lambda_errors_and_closing_dedent() {
         parse_err("make f equal to taking n giving back\n", "E0205");
         parse_err("make f equal to a function taking n\nsay 1\n", "E0202");
-        // A block lambda followed by another top-level statement: the closing dedent
-        // ends the make line, and the next statement still parses.
         let p = parse_ok("make f equal to a function taking n\n    gives back n\nsay f\n");
         assert_eq!(p.items.len(), 2, "items: {:?}", p.items.len());
         assert!(matches!(p.items[0], AstItem::Stmt(Stmt::Make { .. })));
         assert!(matches!(p.items[1], AstItem::Stmt(Stmt::ExprStmt { .. })));
     }
 
-    // Calls, conversions, and sentence forms
+    // calls and conversions
 
     #[test]
     fn cover_call_first_preps_and_args() {
@@ -6461,7 +6719,6 @@ match first of xs
             other => panic!("{other:?}"),
         }
 
-        // The innermost call consumes its own `with` suffix: `value with other "y"` is the prep argument.
         let e = value_expr("compare to of value with other \"y\"");
         let c = call_of(&e);
         assert_eq!(c.callee.display(), "compare to");
@@ -6474,7 +6731,6 @@ match first of xs
         assert_eq!(inner.with_args[0].0.display(), "other");
         assert!(matches!(inner.with_args[0].1.expr.as_ref(), Expr::Text { value, .. } if value == "y"));
         assert!(c.with_args.is_empty());
-        // With a positional-literal argument, the labeled suffix belongs to the outer call.
         let e = value_expr("greet \"hi\" with name \"bo\" and punctuation \"!\"");
         let c = call_of(&e);
         assert_eq!(c.callee.display(), "greet");
@@ -6628,7 +6884,7 @@ match first of xs
         assert!(matches!(stmts[1], Stmt::Make { .. }));
     }
 
-    // More error paths, spans, and whole-program structure
+    // error paths and spans
 
     #[test]
     fn cover_primary_and_operator_errors() {

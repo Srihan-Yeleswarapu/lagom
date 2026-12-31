@@ -1,8 +1,7 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! Diagnostics tests (26.2, the differentiator): the five-part student diagnostic (what, where with line and quoted source, why, fix, concept) and the expert mode.
-//! Every diagnostic the compiler emits must render source-aware: no crashes, no unexplained failures.
+//! Diagnostics rendering tests (26.2).
 
 use lagom_diagnostics::{render_expert, render_student, Diagnostic, SourceFile, Span, Verbosity};
 
@@ -10,7 +9,7 @@ fn rendered(src: &str, d: &Diagnostic) -> String {
     render_student(&SourceFile::new("prog.lagom", src), d)
 }
 
-// The five-part test (33.1.4): what / where / why / fix / concept
+// five-part diagnostic
 
 #[test]
 fn student_render_names_what_where_why_fix_concept() {
@@ -33,7 +32,6 @@ fn caret_points_at_the_right_column() {
     let src = "make a equal to 1\nsay b\n";
     let d = Diagnostic::error("E0344", "unknown name", Span::new(22, 23));
     let out = rendered(src, &d);
-    // The caret line aligns under `b` (4 spaces of indent + 4 for `say `).
     let caret_line = out.lines().find(|l| l.contains('^')).expect("caret line");
     assert_eq!(caret_line.trim_end().len(), caret_line.trim_end().trim_end_matches('^').len() + 1);
     assert!(out.contains("    say b"), "{out}");
@@ -78,7 +76,6 @@ fn line_col_is_one_based() {
     assert_eq!(f.line_col(8), (2, 3));
 }
 
-// End-to-end through the front end: real diagnostics, never a crash
 
 fn first_diagnostic(src: &str) -> Diagnostic {
     let (program, diags) = lagom_parser::parse(src);
@@ -95,8 +92,7 @@ fn first_diagnostic(src: &str) -> Diagnostic {
 
 #[test]
 fn parse_errors_carry_codes_spans_and_source() {
-    // E0203: expected end of line.
-    // The R-4 divergence case is a diagnostic, not a silent misparse (7.9).
+    // R-4 divergence: diagnostic, not a silent misparse (7.9)
     let d = first_diagnostic("say 1 then stop now");
     assert_eq!(d.code, "E0203");
     let out = rendered("say 1 then stop now", &d);
@@ -106,22 +102,17 @@ fn parse_errors_carry_codes_spans_and_source() {
 
 #[test]
 fn sema_errors_carry_codes_and_teaching_text() {
-    // Unknown name (E0344): the what/where/why lesson.
     let d = first_diagnostic("say mystery");
     assert_eq!(d.code, "E0344");
     assert!(d.message.contains("mystery"), "{}", d.message);
-    // Unhandled can-fail call (E0302): names the fix shapes.
-    // (E0333 is the missing-`gives back` rule; the unhandled-failure rule has always been E0302.
-    // See sema's `unhandled_can_fail_call_is_compile_error`.)
+    // E0302 is the unhandled-failure rule; E0333 is missing `gives back`
     let d = first_diagnostic(
         "function f\n    takes number called n\n    returns a number\n    can fail\n    fail with \"no\"\n\nmake x equal to f 1",
     );
     assert_eq!(d.code, "E0302");
     assert!(d.explanation.is_some(), "E0302 explains why");
-    // `fail with` without `can fail` (E0337).
     let d = first_diagnostic("function f\n    fail with \"no\"");
     assert_eq!(d.code, "E0337");
-    // Wrong arity (E0354).
     let d = first_diagnostic(
         "function add\n    takes number called a\n    takes number called b\n    returns a number\n    gives back a plus b\n\nsay add 1",
     );
@@ -130,7 +121,7 @@ fn sema_errors_carry_codes_and_teaching_text() {
 
 #[test]
 fn every_diagnostic_renders_without_panicking() {
-    // A battery of invalid programs: the compiler must answer each with a rendered diagnostic (the 33.1.4 contract), not a crash.
+    // invalid programs must render a diagnostic, never crash
     let bad = [
         "say 1 then stop now",
         "make equal to 3",
@@ -161,7 +152,7 @@ fn every_diagnostic_renders_without_panicking() {
 
 #[test]
 fn renderer_survives_multibyte_characters() {
-    // The em-dash regression from the campaign: caret math must count characters, not bytes, or the renderer panics on non-ASCII source.
+    // regression: caret math counts chars, not bytes (non-ASCII source)
     let src = "say \"café — the dash — here\"\nmake x equal to mystery\n";
     let d = Diagnostic::error("E0344", "unknown name", Span::new(44, 51));
     let out = rendered(src, &d); // must not panic
@@ -170,8 +161,7 @@ fn renderer_survives_multibyte_characters() {
 
 #[test]
 fn verbosity_modes_render_the_same_diagnostic_three_ways() {
-    // docs/14 G-23: the three §26.2 modes are selectable, and the shapes are distinct.
-    // Student carries the fix/concept footers, normal drops them, expert is the terse code-first one-liner.
+    // G-23: three modes, distinct shapes
     let src = "make x equal to mystery\n";
     let (program, parse_diags) = lagom_parser::parse(src);
     assert!(parse_diags.is_empty());
@@ -188,22 +178,17 @@ fn verbosity_modes_render_the_same_diagnostic_three_ways() {
     let normal = Verbosity::Normal.render(&file, d);
     let expert = Verbosity::Expert.render(&file, d);
 
-    // Student: full teaching format (what/where/why, then fix and concept).
     assert!(student.contains("ERROR on line"), "{student}");
     assert!(student.contains("Make it first"), "{student}");
-    // Normal: the teaching what/where/why, no fix footer, no concept link.
     assert!(normal.contains("ERROR on line"), "{normal}");
     assert!(!normal.contains("To fix, write:"), "{normal}");
     assert!(!normal.contains("Learn more"), "{normal}");
-    // Expert: terse, code-first.
     assert!(expert.starts_with(d.code), "{expert}");
     assert!(expert.contains("p.lagom:1:"), "{expert}");
 
-    // The parser helper resolves the flag spellings (and nothing else).
     assert_eq!(Verbosity::parse("student"), Some(Verbosity::Student));
     assert_eq!(Verbosity::parse("normal"), Some(Verbosity::Normal));
     assert_eq!(Verbosity::parse("expert"), Some(Verbosity::Expert));
     assert_eq!(Verbosity::parse("loud"), None);
-    // Student is the default (§26.2: default for new projects).
     assert_eq!(Verbosity::default(), Verbosity::Student);
 }

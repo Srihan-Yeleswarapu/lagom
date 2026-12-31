@@ -1,19 +1,12 @@
 // Copyright (c) 2026 Srihan Yeleswarapu.
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
-//! The Lagom lexer.
-//!
-//! Spec anchor: 00 §7.0 (lexical rules), §7.15 (phrase-tokens), doc 02 §2, docs/13 §1–2.
-//!
-//! Architecture (two passes):
-//! 1. Logical-line pass: physical lines are grouped into logical statements by the continuation rule (7.0.1). A line joins the previous statement iff the previous statement is incomplete at end-of-line (the token-tail check per the spec: "completeness is a property of the token at the line end") and the next line is indented deeper than the statement's start. Joined lines are re-lexed as one unit from a joined buffer, with spans mapped back to original file offsets.
-//! 2. Token pass: a simple scanner over each logical line. Keyword phrases (longest first) beat name words; name words accumulate into maximal `WordRun`s (multi-word names are the norm, 7.0.3; greedy resolution against bound names happens in sema).
-//!
-//! Phrase-tokens (`and pass the problem on`, `if it fails`, `wait for all tasks`) are single items so no name can collide with them (7.15 note) and the call grammar's greedy `and` can never consume into them.
+//! The Lagom lexer: logical lines first, then tokens.
+//! Spec: 00 §7.0, §7.15; docs/13 §1-2.
 
 use lagom_diagnostics::{Diagnostic, Span};
 
-// Token model
+// token model
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Tok {
@@ -24,11 +17,11 @@ pub enum Tok {
 
     Int(i64),
     Float(f64),
-    /// Text literal value; `{expr}` interpolation is kept verbatim (desugared in HIR, 7.7).
+    /// Text literal; `{expr}` stays verbatim until HIR (7.7).
     Text(String),
-    /// A doc-comment line (`## ...`), attached to the following item by the parser.
+    /// A `## ...` doc-comment line, attached to the next item by the parser.
     Doc(String),
-    /// A maximal run of one or more name words (`things`, `top score`, `square root`).
+    /// A maximal run of name words.
     WordRun(Vec<String>),
 
     Plus,
@@ -41,11 +34,10 @@ pub enum Tok {
     QuestionMark,
 }
 
-/// Keyword and reserved-phrase tokens.
-/// Keywords win lexically (7.0.3); user names may not collide with them.
+/// Keywords win lexically; user names may not collide with them (7.0.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kw {
-    // declarations & statements
+    // declarations and statements
     Make,
     Changing,
     EqualTo,
@@ -66,7 +58,6 @@ pub enum Kw {
     Stop,
     Next,
     Function,
-    /// `export` (17.3): a C-ABI entry-point declaration head.
     Export,
     Takes,
     Called,
@@ -86,51 +77,32 @@ pub enum Kw {
     Structure,
     Has,
     OfType,
-    /// `class` (10.2): a class declaration head.
     Class,
-    /// `can` (10.2): a method declaration head.
-    /// The phrase `can fail` wins over this in every context, so the function-clause spelling is safe.
+    /// `can fail` is matched first, so `can` stays safe for methods.
     Can,
-    /// `construction` (10.3): a named-constructor clause head.
     Construction,
-    /// `before last reference disappears` (10.4): the finalizer clause head.
     BeforeLastReferenceDisappears,
-    /// `extends` (10.5): single inheritance, the only inheritance word.
     Extends,
-    /// `interface` (10.6): the substitution-contract declaration head.
     Interface,
-    /// `does` (10.6): interface conformance on a class header.
     Does,
     StartTask,
     KeepGoing,
     WaitForAllTasks,
-    /// `unsafe` (18.1): the accountability region head.
-    /// Reserved so no name can be mistaken for an escape hatch.
+    /// 18.1; reserved so no name can be an escape hatch.
     Unsafe,
-    /// `because` (18.1): the required justification word.
-    /// A phrase-token so no name run can absorb it.
+    /// Phrase-token so no name run can absorb it.
     Because,
-    /// `shared` (14.4): a class field whose access is guarded for sharing across tasks.
     Shared,
-    /// `guarded` (14.4): the head of a shared field's guard clause.
     Guarded,
-    /// `within` (9.6): the ownership-region head.
     Within,
-    /// `owning` (9.6): the ownership region's tier word.
     Owning,
-    /// `owned` (9.6): an owning-tier parameter that takes the value.
     Owned,
-    /// `borrowed` (9.6): an owning-tier parameter that only loans it.
     Borrowed,
-    /// `C number` (17.2): the FFI integer type (`long long`).
     CNumber,
-    /// `C decimal` (17.2): the FFI floating type (`double`).
     CDecimal,
-    /// `C string` (17.2): a `const char *` the call may read.
     CString,
-    /// `C library` (17.2): the FFI declaration block's head.
     CLibrary,
-    /// `at compile time` (16.2): a compile-time evaluation region.
+    CStructure,
     AtCompileTime,
 
     // expressions
@@ -151,18 +123,17 @@ pub enum Kw {
     RemainderOf,
     Modulo,
 
-    // literals & collections
+    // literals and collections
     True,
     False,
     Nothing,
-    /// `a new <class> with …` (10.2/10.3): class construction.
-    /// A phrase so the article word can never be eaten as a plain name head.
+    /// Phrase so the article cannot start a plain name.
     ANew,
     AListOf,
     AMapFrom,
     AChannelOf,
     APairOf,
-    // types & conversion-call heads (dual context: type position vs `number from …` call)
+    // types and conversion-call heads
     Number,
     Decimal,
     Text,
@@ -170,17 +141,17 @@ pub enum Kw {
     Random,
     Try,
     Many,
-    // option comparisons (M0 basic options, 7.6/8.5/D-34)
+    // option comparisons
     IsNothing,
     IsSomething,
-    // prepositions (closed set, 7.15)
+    // prepositions
     Of,
     At,
     From,
     With,
     A,
     An,
-    // M1 (7.12 kinds/match, 11.1 lambdas, 8.5 options)
+    // M1
     Kind,
     Match,
     When,
@@ -189,10 +160,8 @@ pub enum Kw {
     Where,
     It,
     Something,
-    /// `something with value <pattern>`: the option destructuring pattern (8.5, 7.15's `pattern`).
     SomethingWithValue,
     IsA,
-    /// `or nothing`: the option-type tail word (`a text or nothing`, 8.5).
     OrNothing,
 }
 
@@ -209,13 +178,11 @@ pub struct Token {
 }
 
 pub struct LexOutput {
-    /// All items with spans (Indent/Dedent/Newline included), in source order.
+    /// Indent/Dedent/Newline included, in source order.
     pub items: Vec<(Item, Span)>,
     pub errors: Vec<Diagnostic>,
 }
 
-/// Lex `src` into the item stream.
-/// This is the lexer's public entry point.
 pub fn lex(src: &str) -> LexOutput {
     let mut errors = Vec::new();
     let lines = logical_lines(src, &mut errors);
@@ -228,7 +195,6 @@ pub fn lex(src: &str) -> LexOutput {
             items.push((Item::Tok(Tok::Newline), span));
             continue;
         }
-        // indentation events
         let cur = *indents.last().unwrap();
         if line.first_indent > cur {
             if line.first_indent - cur < 2 {
@@ -266,9 +232,8 @@ pub fn lex(src: &str) -> LexOutput {
                 ));
             }
         }
-        // tokens of the logical line
         let (line_items, line_errors) = scan_line(line);
-        // `scan_line` works in joined-buffer coordinates, so its error spans must be mapped back to file offsets before they are reported. otherwise a lexical error on line 5 points at line 5's first character (the buffer starts at 0 for every line).
+        // error spans are in joined coordinates; map them back to file offsets
         for mut d in line_errors {
             d.span = line.map(d.span);
             errors.push(d);
@@ -294,16 +259,15 @@ pub fn lex(src: &str) -> LexOutput {
     LexOutput { items, errors }
 }
 
-// Pass 1: logical lines (the continuation rule, 7.0.1)
+// pass 1: logical lines (7.0.1)
 
 struct LogicalLine {
     first_indent: usize,
-    /// The joined text of all segments, separated by " " (or "\n"+indent inside strings).
+    /// Segments joined by spaces (or newline + indent inside strings).
     joined: String,
-    /// Per segment: (original byte start, original byte end).
-    /// Segment i starts at `seg_joined_start(i)` in `joined`.
+    /// (original start, original end) per segment.
     segs: Vec<(usize, usize)>,
-    /// Separator inserted before each segment ("" for the first).
+    /// Text inserted before each segment; empty for the first.
     seps: Vec<String>,
     is_doc: bool,
     doc_text: String,
@@ -319,9 +283,7 @@ impl LogicalLine {
         pos
     }
 
-    /// Map a span in `joined` coordinates back to a file span.
-    /// Segment `i` occupies joined [s, e]; the separator after it occupies [e, s_next).
-    /// Boundary positions clamp to the segment they fall in.
+    /// Map joined coordinates back to file spans; boundary positions clamp.
     fn map(&self, jspan: Span) -> Span {
         let map_one = |jp: usize| -> usize {
             if self.segs.is_empty() {
@@ -342,9 +304,7 @@ impl LogicalLine {
     }
 }
 
-/// Words that leave a statement incomplete when they are the last word of a line (the token-tail check of 7.0.1).
-/// Type words (`number`/`decimal`/`text`/`boolean`) are deliberately excluded.
-/// See docs/14 G-6.
+/// Words that leave a statement incomplete at end of line (7.0.1); type words excluded.
 const INCOMPLETE_TAIL_WORDS: &[&str] = &[
     "and", "as", "at", "attempt", "back", "by", "called", "changing", "check",
     "decrease", "divided", "each", "evenly", "for", "from", "function", "gives",
@@ -352,19 +312,17 @@ const INCOMPLETE_TAIL_WORDS: &[&str] = &[
     "modulo", "most", "not", "of", "or", "plus", "remainder", "repeat", "returns", "set",
     "structure", "takes", "test", "that", "than", "to", "use", "using",
     "while", "with",
-    // `type` is deliberately not a tail word: no complete line ends in bare `type` except a 12.1/12.2 type read (`returns some type`), where continuation is exactly wrong and made that clause unparseable.
-    // M1: multi-word forms' heads/tails (7.12/11.1/8.5).
-    // `taking`, `giving`, `where` are statement/expression openers that end before their body; `match` may continue into its pattern line.
-    // `something` is not a tail word: `if maybe is something` is complete (8.5's bare-something test) Only `something with value` (one phrase-token) continues, and the `with` tail already covers it.
+    // bare `type` only ends a complete line in `returns some type`, which must not continue
+    // M1 heads and tails
+    // taking/giving/where end before their body; match may continue into its pattern
+    // `something` ends a line; only `something with value` continues
     "giving", "match", "taking", "where",
 ];
 
-/// Build logical lines: skip blanks and comments, join continuations, collect docs.
 fn logical_lines(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<LogicalLine> {
     let mut out: Vec<LogicalLine> = Vec::new();
     let mut pos = 0usize;
     while pos <= src.len() {
-        // find end of this physical line
         let rest = &src[pos..];
         if rest.is_empty() {
             break;
@@ -373,7 +331,6 @@ fn logical_lines(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<LogicalLine> {
         let line_end = nl.unwrap_or(src.len());
         let text = &src[pos..line_end];
 
-        // measure indent
         let mut indent = 0usize;
         let tb = text.as_bytes();
         while indent < tb.len() && tb[indent] == b' ' {
@@ -385,7 +342,6 @@ fn logical_lines(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<LogicalLine> {
                     .with_explanation("Lagom blocks are indented with spaces; 4 per level is the canonical form.")
                     .with_fix("Replace the tab with 4 spaces."),
             );
-            // treat the tab as indentation and continue
             while indent < tb.len() && (tb[indent] == b'\t' || tb[indent] == b' ') {
                 indent += 1;
             }
@@ -396,7 +352,7 @@ fn logical_lines(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<LogicalLine> {
         let is_comment = trimmed.starts_with('#') && !trimmed.starts_with("##");
 
         if is_blank || is_comment {
-            // skipped lines do not break a continuation and do not affect indentation
+            // blank and comment lines do not break a continuation
             pos = if let Some(e) = nl { e + 1 } else { src.len() + 1 };
             if pos > src.len() {
                 break;
@@ -405,7 +361,7 @@ fn logical_lines(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<LogicalLine> {
         }
 
         if trimmed.starts_with("##") {
-            // doc comment: its own logical line (indent-neutral)
+            // doc comments get their own logical line, indent-neutral
             let doc_text = trimmed[2..].trim().to_string();
             out.push(LogicalLine {
                 first_indent: indent,
@@ -422,16 +378,14 @@ fn logical_lines(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<LogicalLine> {
             continue;
         }
 
-        // start (or continue) a logical statement line
         let seg_start = pos + indent;
         let seg_end = line_end;
         let mut continuation_of_last = false;
         if let Some(last) = out.last() {
-            // A still-open string literal continues regardless of indent (7.7): string content is not statement syntax (docs/14 G-5).
+            // an open string literal continues regardless of indent (7.7)
             if !last.is_doc && last.string_open() {
                 continuation_of_last = true;
             } else if !last.is_doc && joins_previous(last, text) {
-                // otherwise the new line must be indented deeper than the statement's start
                 if indent <= last.first_indent {
                     let at = Span::new(seg_start, seg_end);
                     errors.push(
@@ -444,7 +398,6 @@ fn logical_lines(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<LogicalLine> {
                             "A statement continues onto the next line only when that line is indented deeper than the line the statement started on (7.0.1).",
                         ),
                     );
-                    // do not join; the parser will report the incomplete statement
                 } else {
                     continuation_of_last = true;
                 }
@@ -452,7 +405,7 @@ fn logical_lines(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<LogicalLine> {
         }
         if continuation_of_last {
             let last = out.last_mut().unwrap();
-            // separator: preserve newlines inside multi-line strings (docs/14 G-5: verbatim content, no stripping; pending doc 02's rule)
+            // keep newlines verbatim inside multi-line strings (G-5)
             let sep = if last.string_open() {
                 format!("\n{}", " ".repeat(indent))
             } else {
@@ -482,8 +435,6 @@ fn logical_lines(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<LogicalLine> {
 }
 
 impl LogicalLine {
-    /// Is a string literal still open at the end of the joined text?
-    /// (Multi-line strings, 7.7; content is verbatim, docs/14 G-5.)
     fn string_open(&self) -> bool {
         let mut open = false;
         let mut chars = self.joined.chars().peekable();
@@ -511,15 +462,14 @@ impl LogicalLine {
                 '"' => open = !open,
                 '(' if !open => bal += 1,
                 ')' if !open => bal -= 1,
-                '#' if !open => break, // comment starts: ignore the rest
+                '#' if !open => break,
                 _ => {}
             }
         }
         bal
     }
 
-    /// Is the statement still incomplete at end-of-line?
-    /// (7.0.1: completeness is a property of the token at the line end, approximated by the line's tail.)
+    /// True when the token at the end of the line leaves it incomplete (7.0.1).
     fn incomplete_tail(&self) -> bool {
         if self.string_open() {
             return true;
@@ -531,13 +481,11 @@ impl LogicalLine {
         if trimmed.is_empty() {
             return false;
         }
-        // last character operators
         if let Some(c) = trimmed.chars().last() {
             if matches!(c, '+' | '-' | '*' | '/' | ',' | '(') {
                 return true;
             }
         }
-        // last word
         let last_word: String = trimmed
             .chars()
             .rev()
@@ -546,7 +494,6 @@ impl LogicalLine {
             .into_iter()
             .rev()
             .collect();
-        // the take_while above stops at the first non-word char from the end; if the line ends with e.g. `5`, there is no trailing alpha word
         if last_word.is_empty()
             || last_word.chars().next().map_or(true, |c| c.is_ascii_digit())
         {
@@ -556,9 +503,8 @@ impl LogicalLine {
     }
 }
 
-/// Should `next_line_text` join `prev`?
 fn joins_previous(prev: &LogicalLine, _next_line_text: &str) -> bool {
-    // §70's frozen method form `can compare to` / `can compare to takes …`: a `can` header whose last word is the reserved `to` is a method name ending in `to` (the header's only legal continuation is a clause on its own line, never a `to`-phrase), so the continuation rule must not fire.
+    // `can compare to` ends a method header even though `to` is a tail word
     let joined = prev.joined.trim();
     if joined.starts_with("can ") && joined.ends_with(" to") {
         return false;
@@ -566,14 +512,13 @@ fn joins_previous(prev: &LogicalLine, _next_line_text: &str) -> bool {
     prev.incomplete_tail()
 }
 
-// Pass 2: scan one logical line
+// pass 2: scan one logical line
 
-/// Keyword phrases, longest first within the same starting word so the maximal phrase always wins (e.g.
-/// `is not equal to` before `not equal to` before `not`).
+/// Keyword phrases, longest first within the same starting word.
 const PHRASES: &[&[&str]] = &[
     &["and", "pass", "the", "problem", "on"],
     &["wait", "for", "all", "tasks"],
-    // 14.2: `start a task` and `keep going` are phrase-tokens too; no name run may absorb them, and the spawn's body-block is unambiguous.
+    // 14.2 phrase-tokens: no name run may absorb them
     &["start", "a", "task"],
     &["keep", "going"],
     &["a", "channel", "of"],
@@ -585,14 +530,14 @@ const PHRASES: &[&[&str]] = &[
     &["is", "at", "most"],
     &["is", "nothing"],
     &["is", "something"],
-    &[] as &[&str], // spacer
+    &[] as &[&str],
     &["not", "equal", "to"],
     &["divided", "evenly", "by"],
     &["otherwise", "if"],
     &["greater", "than"],
     &["less", "than"],
     &["equal", "to"],
-    // 16.2: value-level comptime (longest match before the `at` phrases).
+    // 16.2: longest match before the `at` phrases
     &["at", "compile", "time"],
     &["at", "least"],
     &["at", "most"],
@@ -607,22 +552,20 @@ const PHRASES: &[&[&str]] = &[
     &["if", "it", "fails"],
     &["of", "type"],
     &["for", "each"],
-    // M1 phrases (7.12/11.1/8.5) come before their single-word heads so the longest match wins (is a / with value / giving back over is/gives).
+    // longest match first: M1 phrases before single-word heads
     &["something", "with", "value"],
     &["giving", "back"],
     &["is", "a"],
     &["or", "nothing"],
-    // M2 classes (10.2): `a new` before the single-word `a` so the article belongs to the construction phrase; `can` after `can fail`.
     &["a", "new"],
-    // 10.4: the finalizer header is four plain words, matched as one phrase before any single-word head (10.2 comment applies: longest match wins).
+    // 10.4: the finalizer header is matched as one phrase first
     &["before", "last", "reference", "disappears"],
     &["unsafe"],
     &["because"],
-    // 14.4: the guarded-field vocabulary (a closed phrase set; the guard's subject is always the built-in `lock`, parsed by name).
+    // 14.4 guarded-field phrases
     &["shared"],
     &["guarded"],
-    // 9.6: ownership-region vocabulary.
-    // `owned`/`borrowed` are parameter modes, so they are reserved like every other clause word.
+    // 9.6 ownership words; `owned`/`borrowed` are reserved parameter modes
     &["within"],
     &["owning"],
     &["owned"],
@@ -744,7 +687,6 @@ fn phrase_kw(phrase: &[&str]) -> Kw {
         ["extends"] => Extends,
         ["interface"] => Interface,
         ["does"] => Does,
-        // 14.2 structured tasks: `start a task` is a phrase-token so no name run can absorb it; `wait for all tasks` already is one above.
         ["start", "a", "task"] => StartTask,
         ["keep", "going"] => KeepGoing,
         ["kind"] => Kind,
@@ -829,61 +771,47 @@ struct LineScan {
     errors: Vec<Diagnostic>,
 }
 
-/// The Lagom spelling for punctuation that arrives from another language.
-///
-/// A student who writes `[1, 2, 3]` is following another language's habit; the diagnostic should name the Lagom way (the teaching rule, 00 §26.2).
-/// So every common foreign character carries a hint in three parts: the rule (explanation), a one-statement rewrite (fix, rendered as Lagom source), and why the rewrite solves it (fix_why).
-/// The footer must not restate the explanation, because that teaches nothing.
-///
-/// Returns `None` for characters with no standard Lagom equivalent (the plain "I do not recognize this character" message then stands).
+/// Lagom spelling hint for punctuation from other languages; `None` if there is no equivalent.
 fn foreign_punctuation_hint(
     ch: char,
     next: Option<char>,
 ) -> Option<(&'static str, &'static str, &'static str)> {
     Some(match (ch, next) {
-        // `[1, 2, 3]`: the list literal of a dozen other languages.
         ('[', _) | (']', _) => (
             "Lagom has no square brackets.",
             "make stuff equal to a list of 1, 2, 3",
             "Lagom writes a list as the phrase `a list of 1, 2, 3`, so the brackets had nothing to stand in for.",
         ),
-        // `{"a": 1}`: the map/dict literal.
         ('{', _) | ('}', _) | (':', _) => (
             "Lagom has no curly braces.",
             "make ages equal to a map from \"ana\" to 12",
             "Lagom writes a map as the phrase `a map from \"ana\" to 12`, so the braces had nothing to stand in for.",
         ),
-        // `'hi'`: single-quoted text.
         ('\'', _) => (
             "Text in Lagom is written with double quotes.",
             "say \"hello\"",
             "A text value starts and ends with a double quote, so the single quotes left the text open.",
         ),
-        // `!=`: Python/C inequality.
         ('!', Some('=')) => (
             "Lagom has no `!=`.",
             "make different equal to score is not equal to 0",
             "Lagom writes comparison as the phrase `is not equal to`, so `!=` has no place in the grammar.",
         ),
-        // `!flag`: Python/C negation.
         ('!', _) => (
             "Lagom has no `!`.",
             "make ready equal to not done",
             "Lagom writes negation as the word `not`, so `!` has no place in the grammar.",
         ),
-        // `x = 1`: assignment.
         ('=', _) => (
             "Lagom has no `=`.",
             "make x equal to 1",
             "Lagom binds a name with the words `equal to`, so `=` has no place in the grammar.",
         ),
-        // `say "hi";`: statement separator.
         (';', _) => (
             "Lagom has no semicolons.",
             "say \"hello\"",
             "One Lagom statement is one line, so the semicolon separated nothing.",
         ),
-        // `<` / `>`: ordering.
         ('<', _) => (
             "Lagom has no `<`.",
             "make small equal to score is less than 10",
@@ -894,13 +822,11 @@ fn foreign_punctuation_hint(
             "make big equal to score is greater than 10",
             "Lagom writes ordering as the phrase `is greater than`, so `>` has no place in the grammar.",
         ),
-        // `%`: remainder.
         ('%', _) => (
             "Lagom has no `%`.",
             "make rest equal to remainder of total and 2",
             "Lagom writes the remainder as the phrase `remainder of`, so `%` has no place in the grammar.",
         ),
-        // `&&` / `||`: logic.
         ('&', _) => (
             "Lagom has no `&`.",
             "make ok equal to score is greater than 10 and count is less than 3",
@@ -915,10 +841,7 @@ fn foreign_punctuation_hint(
     })
 }
 
-/// `unsafe because <reason>`: the justification is free prose, not code.
-/// 18.1's own example contains a capital (`calling a C function …`), and a reason may carry punctuation no expression would accept.
-/// Recognizing the head here lets the rest of the line be one text token without teaching the identifier scanner to accept capitals or inventing a comment syntax.
-/// Returns `(line_lead, because_start, reason_start, line_end)`; `None` when the line is not an `unsafe because` header, when the reason is empty (the parser emits E0400), or when it is quoted (the normal scanner reads it, so escapes behave).
+/// Split an `unsafe because` header into byte offsets, or `None` if it is not one.
 fn unsafe_because_head(src: &str) -> Option<(usize, usize, usize, usize)> {
     let lead = src.len() - src.trim_start().len();
     let line = src.trim_end();
@@ -947,12 +870,12 @@ fn unsafe_because_head(src: &str) -> Option<(usize, usize, usize, usize)> {
     ))
 }
 
-/// The C type vocabulary is written with a capital `C` (17.2), which the identifier scanner deliberately refuses (words are lowercase).
-/// Recognize the fixed phrases before the unknown-character path so the FFI surface can spell `C number`, `C decimal`, and `from the C library` without teaching ordinary names to start with a capital.
+/// C types start with a capital `C`, which the identifier scanner rejects.
 fn match_c_type(src: &str, at: usize) -> Option<(Kw, usize)> {
     let rest = src.get(at..)?;
     for (text, kw) in [
         ("C library", Kw::CLibrary),
+        ("C structure", Kw::CStructure),
         ("C number", Kw::CNumber),
         ("C decimal", Kw::CDecimal),
         ("C string", Kw::CString),
@@ -976,7 +899,6 @@ fn scan_line(line: &LogicalLine) -> (Vec<(Item, Span)>, Vec<Diagnostic>) {
         items: Vec::new(),
         errors: Vec::new(),
     };
-    // 18.1: the accountability header is lexed as a head plus one prose token.
     if let Some((lead, because_start, reason_start, reason_end)) = unsafe_because_head(&line.joined) {
         sc.push_kw(Kw::Unsafe, lead, lead + "unsafe".len());
         sc.push_kw(
@@ -998,7 +920,7 @@ fn scan_line(line: &LogicalLine) -> (Vec<(Item, Span)>, Vec<Diagnostic>) {
         let b = bytes[pos];
         match b {
             b' ' | b'\t' | b'\r' | b'\n' => pos += 1,
-            b'#' => break, // trailing comment (should not occur post-join, but be safe)
+            b'#' => break, // trailing comment
             b'"' => scan_string(src, &mut pos, &mut sc),
             b'(' => {
                 sc.push_tok(Tok::LParen, pos, pos + 1);
@@ -1050,8 +972,7 @@ fn scan_line(line: &LogicalLine) -> (Vec<(Item, Span)>, Vec<Diagnostic>) {
                     format!("I do not recognize the character `{ch}`."),
                     Span::new(pos, end),
                 );
-                // A student arriving from another language writes that language's punctuation.
-                // Name the Lagom spelling instead of only refusing the character (the teaching rule, 00 §26.2).
+                // name the Lagom spelling instead of only refusing the character (00 §26.2)
                 if let Some((why, fix, fix_why)) = foreign_punctuation_hint(ch, next) {
                     diag = diag
                         .with_explanation(why)
@@ -1078,11 +999,11 @@ impl LineScan {
 
 fn scan_string(src: &str, pos: &mut usize, sc: &mut LineScan) {
     let start = *pos;
-    *pos += 1; // opening quote
+    *pos += 1;
     let mut value = String::new();
     loop {
         if *pos >= src.len() {
-            // Should not happen: logical-line joining keeps strings balanced.
+            // logical-line joining keeps strings balanced
             let span = Span::new(start, *pos);
             sc.errors.push(
                 Diagnostic::error("E0105", "This text is missing its closing quote.", span)
@@ -1107,7 +1028,7 @@ fn scan_string(src: &str, pos: &mut usize, sc: &mut LineScan) {
                         *pos += 1;
                     }
                     Some(b'r') => {
-                        // The CR escape (M2's sockets: HTTP headers end CRLF; a student writing an HTTP response cannot be told to "use the real carriage return").
+                        // CR escape: HTTP headers end with CRLF
                         value.push('\r');
                         *pos += 1;
                     }
@@ -1141,7 +1062,7 @@ fn scan_string(src: &str, pos: &mut usize, sc: &mut LineScan) {
                 }
             }
             b'\n' => {
-                // multi-line string (7.7): the newline is content (verbatim, G-5)
+                // newline is content in a multi-line string (7.7)
                 value.push('\n');
                 *pos += 1;
             }
@@ -1187,11 +1108,7 @@ fn scan_number(src: &str, pos: &mut usize, sc: &mut LineScan) {
     }
 }
 
-/// Scan a maximal word sequence, splitting it into keyword phrases and name runs.
-///
-/// Determinism (7.0.3): at each word start the longest keyword phrase wins; words that begin no phrase accumulate into the current `WordRun`.
-/// The run ends at any non-word character.
-/// Greedy resolution of a run against bound names happens in sema (the lexer hands the parser the raw run).
+/// Split words into keyword phrases and name runs; longest phrase wins.
 fn scan_words(src: &str, pos: &mut usize, sc: &mut LineScan) {
     let bytes = src.as_bytes();
     while *pos < bytes.len() && is_word_start(bytes[*pos]) {
@@ -1199,7 +1116,6 @@ fn scan_words(src: &str, pos: &mut usize, sc: &mut LineScan) {
         let mut run: Vec<String> = Vec::new();
         loop {
             let wstart = *pos;
-            // longest phrase at this position?
             if let Some((kw, len)) = match_phrase(src, wstart) {
                 if !run.is_empty() {
                     sc.push_tok(Tok::WordRun(std::mem::take(&mut run)), run_start, wstart);
@@ -1209,14 +1125,13 @@ fn scan_words(src: &str, pos: &mut usize, sc: &mut LineScan) {
                 *pos = end;
                 break;
             }
-            // plain word
             let mut wend = wstart;
             while wend < bytes.len() && is_word_cont(bytes[wend]) {
                 wend += 1;
             }
             run.push(src[wstart..wend].to_string());
             *pos = wend;
-            // continue the run across a single space if a word follows and neither the next word starts a phrase (checked next loop); we always peek:
+            // keep the run going across a space before the next word
             let mut peek = *pos;
             while peek < bytes.len() && bytes[peek] == b' ' {
                 peek += 1;
@@ -1231,16 +1146,12 @@ fn scan_words(src: &str, pos: &mut usize, sc: &mut LineScan) {
             let end = *pos;
             sc.push_tok(Tok::WordRun(run), run_start, end);
         }
-        // after a phrase we may be followed by more words (e.g.
-        // `make top score`)
         while *pos < bytes.len() && (bytes[*pos] == b' ' || bytes[*pos] == b'\t') {
             *pos += 1;
         }
     }
 }
 
-/// Match the longest keyword phrase at `at`.
-/// Returns the keyword and byte length.
 fn match_phrase(src: &str, at: usize) -> Option<(Kw, usize)> {
     let bytes = src.as_bytes();
     'outer: for phrase in PHRASES {
@@ -1260,7 +1171,6 @@ fn match_phrase(src: &str, at: usize) -> Option<(Kw, usize)> {
             }
             pos += w.len();
         }
-        // must end at a word boundary (not glued to more word characters)
         if pos < bytes.len() && is_word_cont(bytes[pos]) {
             continue;
         }
@@ -1277,7 +1187,7 @@ fn is_word_cont(b: u8) -> bool {
     b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'
 }
 
-// Tests: pinned to the frozen grammar (docs/13 §1–2) and §7.0.1's invariants
+// tests
 
 #[cfg(test)]
 mod tests {
@@ -1318,21 +1228,17 @@ mod tests {
         );
     }
 
-    /// §7.0.1 continuation: `plus` at end-of-line + deeper indent joins the lines.
     #[test]
     fn continuation_rule_plus() {
         let src = "make message equal to \"Hello, \" plus name plus\n    \"welcome to Lagom!\"\n";
         let t = toks(src);
-        // exactly one statement: no Newline between the two physical lines
         let newlines = t.iter().filter(|i| **i == Item::Tok(Tok::Newline)).count();
         assert_eq!(newlines, 1, "expected a single logical line, got {t:?}");
         assert!(!t.contains(&Item::Tok(Tok::Indent)));
-        // and the pieces are all present in order
         let joined = format!("{t:?}");
         assert!(joined.contains("welcome to Lagom!"));
     }
 
-    /// A line at the same indent does not join; the statement ended.
     #[test]
     fn continuation_no_join_same_indent() {
         let src = "make a equal to 1 plus 2\nsay a\n";
@@ -1342,7 +1248,6 @@ mod tests {
         assert!(!t.contains(&Item::Tok(Tok::Indent)));
     }
 
-    /// A continuation line must be indented deeper than the statement's start (E0108).
     #[test]
     fn continuation_requires_deeper_indent() {
         let src = "make a equal to 1 plus\n2\n";
@@ -1352,7 +1257,6 @@ mod tests {
         let _ = t;
     }
 
-    /// The canonical example (§6.2): indentation produces Indent/Dedent.
     #[test]
     fn canonical_example_blocks() {
         let src = "make age equal to 15\n\nif age is greater than 13\n    say \"You can join!\"\notherwise\n    say \"Sorry, come back later.\"\n";
@@ -1366,14 +1270,12 @@ mod tests {
                 _ => ".",
             })
             .collect();
-        // make-line (4 items), if-line (4), INDENT say (2), DEDENT otherwise (1), INDENT say (2), DEDENT; one Newline per logical line, Eof last
         assert_eq!(
             kinds,
             vec![".", ".", ".", ".", "NL", ".", ".", ".", ".", "NL", "INDENT", ".", ".", "NL", "DEDENT", ".", "NL", "INDENT", ".", ".", "NL", "DEDENT", "."]
         );
     }
 
-    /// Blank lines and comments never affect indentation (7.0).
     #[test]
     fn blank_and_comment_lines_skipped() {
         let src = "make a equal to 1\n\n# a comment\n\nif a is greater than 0\n    # inside\n    say a\n";
@@ -1381,14 +1283,12 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         let has_indent = t.contains(&Item::Tok(Tok::Indent));
         assert!(has_indent);
-        // exactly one indent/dedent pair for the if-block
         let indents = t.iter().filter(|i| **i == Item::Tok(Tok::Indent)).count();
         let dedents = t.iter().filter(|i| **i == Item::Tok(Tok::Dedent)).count();
         assert_eq!(indents, 1);
         assert_eq!(dedents, 1);
     }
 
-    /// Multi-word keyword phrases are single items; none may be split.
     #[test]
     fn phrase_tokens() {
         assert_eq!(
@@ -1402,19 +1302,17 @@ mod tests {
         );
         assert_eq!(
             kws("attempt divide 10 and 0 and pass the problem on\n"),
-            // the first `and` is the call grammar's argument separator (flowcall's `{ "and" additive }`); the phrase-token ends the statement (7.15)
+            // first `and` is the call argument separator; the phrase-token ends the statement
             vec![Kw::Attempt, Kw::And, Kw::AndPassTheProblemOn]
         );
         assert_eq!(
             kws("attempt divide 10 and 0 if it fails then\n    say problem\n"),
             vec![Kw::Attempt, Kw::And, Kw::IfItFails, Kw::Then]
         );
-        // `is not equal to` beats `not equal to` beats `not`
         assert_eq!(
             kws("if x is not equal to 0\n"),
             vec![Kw::If, Kw::CmpNotEqualTo]
         );
-        // collection phrases
         assert_eq!(
             kws("make t equal to a list of 1, 2\n"),
             vec![Kw::Make, Kw::EqualTo, Kw::AListOf]
@@ -1425,17 +1323,14 @@ mod tests {
         );
         assert_eq!(
             kws("make p equal to a pair of 3 and 4\n"),
-            // the `and` belongs to the pair literal's grammar (a pair of X and Y)
             vec![Kw::Make, Kw::EqualTo, Kw::APairOf, Kw::And]
         );
-        // `gives back`, `fail with`, `can fail`, `check that`
         assert_eq!(kws("gives back total\n"), vec![Kw::GiveBack]);
         assert_eq!(kws("fail with \"no\"\n"), vec![Kw::FailWith]);
         assert_eq!(kws("function f\n    can fail\n"), vec![Kw::Function, Kw::CanFail]);
         assert_eq!(kws("check that 1 is less than 2\n"), vec![Kw::CheckThat, Kw::CmpLessThan]);
     }
 
-    /// Numbers, floats, strings, escapes; interpolation braces stay in the value.
     #[test]
     fn literals() {
         let t = toks("make x equal to 3.5\nmake y equal to 42\n");
@@ -1446,7 +1341,6 @@ mod tests {
             Item::Tok(Tok::Text(v)) => assert_eq!(v, "a\"b{n}c"),
             other => panic!("{other:?}"),
         }
-        // multi-line string (7.7): newline is content; the string continues regardless of indent (string content is not statement syntax)
         let t = toks("make long equal to \"line one\nline two\"\n");
         match &t[3] {
             Item::Tok(Tok::Text(v)) => assert_eq!(v, "line one\nline two"),
@@ -1454,12 +1348,10 @@ mod tests {
         }
     }
 
-    /// Multi-word names are one WordRun; keywords split runs.
     #[test]
     fn multi_word_names() {
         let t = toks("make top score equal to 0\n");
         assert!(t.contains(&Item::Tok(Tok::WordRun(vec!["top".into(), "score".into()]))));
-        // keyword + name + keyword sequence
         let t = toks("make high score equal to 5\n");
         assert_eq!(
             t.iter().filter(|i| **i == Item::Kw(Kw::Make)).count(),
@@ -1468,7 +1360,6 @@ mod tests {
         assert!(t.contains(&Item::Tok(Tok::WordRun(vec!["high".into(), "score".into()]))));
     }
 
-    /// The text→number conversion call derives: `number from answer` (D-39).
     #[test]
     fn number_from_conversion() {
         let t = toks("attempt number from answer if it fails then\n    say \"That was not a number!\"\notherwise\n    say \"You picked {result}.\"\n");
@@ -1477,7 +1368,6 @@ mod tests {
         let _ = t;
     }
 
-    /// `random from 1 to 6`: two prepositional args on one flowcall (S-7).
     #[test]
     fn random_from_to() {
         assert_eq!(
@@ -1486,7 +1376,6 @@ mod tests {
         );
     }
 
-    /// `say`/`ask` are ordinary function names, not keywords (§7.1).
     #[test]
     fn say_ask_are_names() {
         let t = toks("make answer equal to ask \"What is your name?\"\n");
@@ -1494,7 +1383,6 @@ mod tests {
         assert!(!t.iter().any(|i| matches!(i, Item::Kw(Kw::A)) && false));
     }
 
-    /// Doc comments become Doc items (attached to the next item by the parser).
     #[test]
     fn doc_comments() {
         let t = toks("## Greets one person.\nfunction greet\n");
@@ -1504,7 +1392,6 @@ mod tests {
         );
     }
 
-    /// Parens spanning lines join (unbalanced paren = incomplete statement).
     #[test]
     fn paren_continuation() {
         let src = "make x equal to (1 plus\n    2)\n";
@@ -1513,7 +1400,6 @@ mod tests {
         assert_eq!(newlines, 1);
     }
 
-    /// EOF emits the trailing dedents.
     #[test]
     fn eof_dedents() {
         let src = "if true\n    if true\n        say 1\n";
@@ -1523,7 +1409,6 @@ mod tests {
         assert_eq!(*t.last().unwrap(), Item::Tok(Tok::Eof));
     }
 
-    /// Tabs are rejected (E0101); unknown characters are rejected (E0104).
     #[test]
     fn lexical_errors() {
         let (_, errors) = toks_with_errors("make x equal to 1\n\t\tsay x\n");
@@ -1532,8 +1417,7 @@ mod tests {
         assert!(errors.iter().any(|e| e.code == "E0104"), "{errors:?}");
     }
 
-    /// A lexical error on a later line points at that line.
-    /// The scanner works in joined-buffer coordinates (each logical line restarts at 0), so its error spans must be mapped back to file offsets; otherwise every error after the first line was reported on line 1, pointing at the wrong text entirely.
+    /// Regression: scanner coordinates must map back or later errors report line 1.
     #[test]
     fn lexical_error_spans_point_at_their_own_line() {
         let src = "make x equal to 1\nmake y equal to 2\nsay 'hi'\n";
@@ -1547,14 +1431,12 @@ mod tests {
             src.find('\'').expect("a quote in the source"),
             "the span must point at the offending quote"
         );
-        // And the rendered page names the line the student wrote.
         let file = lagom_diagnostics::SourceFile::new("test.lagom", src);
         let page = lagom_diagnostics::render_student(&file, e);
         assert!(page.contains("ERROR on line 3"), "{page}");
         assert!(page.contains("say 'hi'"), "{page}");
     }
 
-    /// Punctuation from another language carries the Lagom spelling: the diagnostic says what to write instead of only refusing the character.
     #[test]
     fn foreign_punctuation_names_the_lagom_spelling() {
         let (_, errors) = toks_with_errors("make xs equal to [1, 2, 3]\n");
@@ -1566,13 +1448,11 @@ mod tests {
         assert!(why.contains("square brackets"), "{why}");
         let fix = e.fix.as_deref().unwrap_or_default();
         assert!(fix.contains("a list of"), "{fix}");
-        // The causal footer says why the rewrite works (M2's rule) and is not a restatement of the explanation.
         let fix_why = e.fix_why.as_deref().unwrap_or_default();
         assert!(fix_why.contains("a list of"), "{fix_why}");
         assert_ne!(fix_why, why, "the footer must not repeat the explanation");
     }
 
-    /// The single-quote hint points at the double-quoted text form.
     #[test]
     fn single_quote_hint_points_at_double_quotes() {
         let (_, errors) = toks_with_errors("say 'hi'\n");
@@ -1587,7 +1467,6 @@ mod tests {
         );
     }
 
-    /// Targets, field access, indexing, and struct construction lex per the grammar.
     #[test]
     fn m0_statement_shapes() {
         assert_eq!(
@@ -1623,18 +1502,16 @@ mod tests {
             kws("use math for square root, floor\n"),
             vec![Kw::Use, Kw::For]
         );
-        // `true`/`false`/`nothing` are literals
         assert_eq!(
             kws("make flag equal to true\n"),
             vec![Kw::Make, Kw::EqualTo, Kw::True]
         );
     }
 
-    // M1 phrase-tokens (7.12 kinds/match, 11.1 lambdas, 8.5 options)
+    // M1 phrase-tokens
 
     #[test]
     fn m1_phrase_tokens() {
-        // `something with value` beats the `with` preposition; `giving back` beats a bare `gives`; `is a` beats a bare `is`.
         assert_eq!(
             kws("when something with value name\n"),
             vec![Kw::When, Kw::SomethingWithValue]
@@ -1649,8 +1526,6 @@ mod tests {
         assert_eq!(kws("keep scores where it is at least 80\n"), vec![Kw::Where, Kw::It, Kw::CmpAtLeast]);
     }
 
-    /// `a shape or nothing`: the word-spelled option type (8.5).
-    /// The article and `or nothing` must not fuse into other phrases.
     #[test]
     fn option_type_words() {
         assert_eq!(
@@ -1659,7 +1534,6 @@ mod tests {
         );
     }
 
-    /// M1 block headers end complete (7.0.1): the block-lambda body and the `match` arms arrive through block structure (Indent), not continuation.
     #[test]
     fn m1_block_structure() {
         let t = toks("make f equal to a function taking n\n    gives back n times 2\n");

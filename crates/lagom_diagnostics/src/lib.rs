@@ -2,14 +2,9 @@
 // Licensed under the Apache License, Version 2.0 (LICENSE.md).
 
 //! Diagnostic core: spans, diagnostics, error codes, student-mode rendering.
-//!
-//! Spec anchors: 00 §21.4 (diagnostics pipeline), §26.2 (teaching diagnostics).
-//! Every stage attaches spans from the first token it consumes.
-//! Spans were first-class from day one (implementation brief).
 
 use std::fmt;
 
-/// A byte range in a single source file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub struct Span {
     pub start: usize,
@@ -21,7 +16,6 @@ impl Span {
         Span { start, end }
     }
 
-    /// Smallest span covering both.
     pub fn to(self, other: Span) -> Span {
         Span {
             start: self.start.min(other.start),
@@ -34,25 +28,18 @@ impl Span {
     }
 }
 
-/// A diagnostic, with the five-part teaching shape available (what/where/why/fix/concept).
+/// Five-part teaching diagnostic (00 §26.2)
 #[derive(Clone, Debug)]
 pub struct Diagnostic {
     pub code: &'static str,
     pub severity: Severity,
     pub message: String,
     pub span: Span,
-    /// The "why": a plain-words explanation of the rule behind the error.
     pub explanation: Option<String>,
-    /// The "fix": a concrete suggested rewrite, rendered as lagom source.
     pub fix: Option<String>,
-    /// The M2 causal guarantee: why the fix solves the original problem.
-    /// The renderer never prints a bare "this makes it compile".
-    /// When this is absent, it falls back to the explanation, and student mode never invents a justification the checker cannot back.
+    /// Why the fix works; falls back to the explanation.
     pub fix_why: Option<String>,
-    /// The "concept": the `lagom explain` code the error links to.
     pub concept: Option<&'static str>,
-    /// Secondary spans with labels (e.g.
-    /// "created here as text").
     pub labels: Vec<(Span, String)>,
     pub notes: Vec<String>,
 }
@@ -107,9 +94,6 @@ impl Diagnostic {
         self
     }
 
-    /// Attach the causal justification for the suggested fix.
-    /// M2's rule: a suggestion ships only with the reason it solves the original problem, so the student can verify it.
-    /// That also makes a fix-after-fix cycle visible before it starts.
     pub fn with_fix_why(mut self, why: impl Into<String>) -> Self {
         self.fix_why = Some(why.into());
         self
@@ -131,11 +115,10 @@ impl Diagnostic {
     }
 }
 
-/// A source file being diagnosed: holds the text so the renderer can quote it.
 pub struct SourceFile {
     pub name: String,
     pub text: String,
-    /// Byte offset of the start of each line, for span → line/col mapping.
+    /// Line start offsets, for span -> line/col.
     line_starts: Vec<usize>,
 }
 
@@ -155,14 +138,14 @@ impl SourceFile {
         }
     }
 
-    /// 1-based line/column (column in characters, for humans).
+    /// 1-based line/column; column counts characters.
     pub fn line_col(&self, offset: usize) -> (usize, usize) {
         let line = match self.line_starts.binary_search(&offset) {
             Ok(l) => l,
             Err(l) => l - 1,
         };
         let start = self.line_starts[line];
-        // Clamp the offset to a char boundary (a span may end inside a multi-byte character) and to the text length.
+        // clamp to char boundary and text length
         let mut end = offset.min(self.text.len());
         while end > start && !self.text.is_char_boundary(end) {
             end -= 1;
@@ -172,7 +155,6 @@ impl SourceFile {
     }
 }
 
-/// Render a diagnostic in student mode: the five-part teaching format (00 §26.2).
 pub fn render_student(file: &SourceFile, d: &Diagnostic) -> String {
     let mut out = String::new();
     let (line, _col) = file.line_col(d.span.start);
@@ -200,14 +182,11 @@ pub fn render_student(file: &SourceFile, d: &Diagnostic) -> String {
         out.push_str("\nTo fix, write:\n\n    ");
         out.push_str(fix);
         out.push_str("\n");
-        // The fix-why footer (M2): every suggestion carries the reason it addresses the root cause.
-        // Without it, a suggestion that merely silences the error would look identical to one that repairs it.
+        // fix-why footer: only printed when it says more than the error
         if let Some(why) = &d.fix_why {
             let _ = fmt::Write::write_fmt(&mut out, format_args!("\nThis fixes it because: {why}\n"));
         } else if let Some(why) = &d.explanation {
-            // Fall back to the rule itself.
-            // That is still a causal statement, not the empty "the compiler stops complaining".
-            // Skip it when it only restates the error line above: a tautology teaches nothing, so no footer prints at all.
+            // fall back to the rule; skip if it restates the error
             let norm = |t: &str| -> String {
                 t.chars()
                     .map(|c| if c.is_alphanumeric() { c } else { ' ' })
@@ -235,7 +214,6 @@ pub fn render_student(file: &SourceFile, d: &Diagnostic) -> String {
     out
 }
 
-/// Quote the source line(s) for a span with a caret marker.
 fn quote_span(out: &mut String, file: &SourceFile, span: Span, primary: bool) {
     let (line, col) = file.line_col(span.start);
     let (end_line, _) = file.line_col(span.end.saturating_sub(1).max(span.start));
@@ -266,7 +244,7 @@ fn quote_span(out: &mut String, file: &SourceFile, span: Span, primary: bool) {
 fn span_len_chars(file: &SourceFile, span: Span, line_start: usize) -> usize {
     let s = span.start.max(line_start);
     let e = span.end.min(file.text.len());
-    // Spans can end inside a multi-byte character (a diagnostic may cover a whole line); clamp both ends to char boundaries before slicing.
+    // clamp both ends to char boundaries before slicing
     let mut end = e;
     while end > s && !file.text.is_char_boundary(end) {
         end -= 1;
@@ -278,7 +256,6 @@ fn span_len_chars(file: &SourceFile, span: Span, line_start: usize) -> usize {
     file.text[start..end].chars().count().clamp(1, 40)
 }
 
-/// Render in expert mode: terse, code-first (00 §26.2).
 pub fn render_expert(file: &SourceFile, d: &Diagnostic) -> String {
     let (line, col) = file.line_col(d.span.start);
     format!(
@@ -287,21 +264,16 @@ pub fn render_expert(file: &SourceFile, d: &Diagnostic) -> String {
     )
 }
 
-/// A diagnostic verbosity mode (00 §26.2: `student`/`normal`/`expert`).
-/// Student mode is the default for new projects; the mode is per-invocation via `--student`/`--normal`/`--expert` and per-project via `Lagom.toml`.
+/// Diagnostic verbosity (00 §26.2); student is the default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Verbosity {
-    /// The full five-part teaching format (what/where/why/fix/concept).
     #[default]
     Student,
-    /// The teaching format's what/where, with no fix suggestion or concept link.
     Normal,
-    /// Terse, code-first: `E0003: message at file:line:col`.
     Expert,
 }
 
 impl Verbosity {
-    /// Parse a `--diagnostics` flag value.
     pub fn parse(name: &str) -> Option<Verbosity> {
         match name {
             "student" => Some(Verbosity::Student),
@@ -311,7 +283,6 @@ impl Verbosity {
         }
     }
 
-    /// Render one diagnostic in this mode.
     pub fn render(self, file: &SourceFile, d: &Diagnostic) -> String {
         match self {
             Verbosity::Student => render_student(file, d),
@@ -321,8 +292,7 @@ impl Verbosity {
     }
 }
 
-/// Render in normal mode: the teaching format's what/where without the fix/concept footers. doc 09 names the mode but leaves the exact shape open (its open-questions list defers the default-mode policy to M1 with user data).
-/// This is the smallest reading that fits: same teaching prose, minus the two footers (see docs/14 G-30).
+/// Teaching what/where without the fix/concept footers (docs/14 G-30).
 pub fn render_normal(file: &SourceFile, d: &Diagnostic) -> String {
     let mut out = String::new();
     let (line, _col) = file.line_col(d.span.start);
@@ -352,7 +322,6 @@ pub fn render_normal(file: &SourceFile, d: &Diagnostic) -> String {
     out
 }
 
-/// The diagnostic bundle for one compilation.
 #[derive(Default)]
 pub struct Diagnostics {
     pub items: Vec<Diagnostic>,
